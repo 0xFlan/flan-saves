@@ -5447,9 +5447,9 @@ void editor_draw(Surface &s, const Surface &background)
         }
         draw_rows(s);
         draw_focus(s);
-        if (game && game->kind == GameKind::Gta6)
+        if (game)
         {
-            draw_footer(s);
+            draw_footer(s); // the change count, Save, and Triangle to save: every game's editor
         }
     }
     g_dx = 0.0f;

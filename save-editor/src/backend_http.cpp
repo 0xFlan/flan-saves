@@ -255,13 +255,13 @@ int http_request(const char *method, const char *path, const char *body, char *r
 // Data model
 // ---------------------------------------------------------------------------
 
-// Minimal POST to PLDMGR on 127.0.0.1:8084 (needs its X-PLDMGR-Request header).
-bool pldmgr_post(const char *path)
+// A request to Payload Manager on 127.0.0.1:8084 (its X-PLDMGR-Request header): the reply's bytes, -1 on failure
+int pldmgr_request(const char *method, const char *path, char *reply, int capacity)
 {
     const int socket = sceNetSocket("flan-saves-pldmgr", kAfInet, kSockStream, 0);
     if (socket < 0)
     {
-        return false;
+        return -1;
     }
     SockAddrIn address{};
     address.length = sizeof address;
@@ -271,27 +271,41 @@ bool pldmgr_post(const char *path)
     if (sceNetConnect(socket, &address, sizeof address) != 0)
     {
         sceNetSocketClose(socket);
-        return false;
+        return -1;
     }
-    char request[256];
-    char *at = append_text(request, request + sizeof request, "POST ");
+    char request[384];
+    char *at = append_text(request, request + sizeof request, method);
+    at = append_text(at, request + sizeof request, " ");
     at = append_text(at, request + sizeof request, path);
     at = append_text(at, request + sizeof request,
                      " HTTP/1.1\r\nHost: 127.0.0.1\r\nX-PLDMGR-Request: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     const bool sent = send_all(socket, request, static_cast<int>(at - request));
-    char reply[64] = {0};
+    int got = 0;
     set_nonblocking(socket);
-    for (int i = 0; i < 200 && sent; ++i)
+    for (int i = 0; i < 300 && sent && got < capacity - 1; ++i)
     {
-        const int n = sceNetRecv(socket, reply, sizeof reply - 1, 0);
-        if (n > 0 || n == 0)
+        const int n = sceNetRecv(socket, reply + got, capacity - 1 - got, 0);
+        if (n > 0)
+        {
+            got += n;
+            continue;
+        }
+        if (n == 0)
         {
             break;
         }
         sceKernelUsleep(10000);
     }
+    reply[got] = '\0';
     sceNetSocketClose(socket);
-    return sent && find_text(reply, reply + sizeof reply, " 200") != nullptr;
+    return sent ? got : -1;
+}
+
+bool pldmgr_post(const char *path)
+{
+    char reply[256];
+    const int n = pldmgr_request("POST", path, reply, sizeof reply);
+    return n > 0 && find_text(reply, reply + n, " 200") != nullptr;
 }
 
 int get(const char *path, int idle_ms, int *status)
@@ -326,7 +340,31 @@ void error_from(const char *body, int length, int status, char *out, int capacit
 
 bool api_start_backend()
 {
-    // Payload Manager's API by the catalog id (any console), then a copy uploaded by hand
+    // the installed copy Payload Manager knows as flan-saves (from a source, or uploaded by hand), by its slot
+    static char reply[4096];
+    const int n = pldmgr_request("GET", "/api/v1/status?id=flan-saves", reply, sizeof reply);
+    const char *key = n > 0 ? find_text(reply, reply + n, "\"slot\":\"") : nullptr;
+    if (key)
+    {
+        char path[160];
+        char *at = append_text(path, path + sizeof path, "/api/v1/launch?slot=");
+        for (const char *c = key + 8; c < reply + n && *c && *c != '"' && at < path + sizeof path - 4; ++c)
+        {
+            if (*c == '/' || *c == '@')
+            {
+                at = append_text(at, path + sizeof path, *c == '/' ? "%2F" : "%40");
+            }
+            else
+            {
+                *at++ = *c;
+                *at = '\0';
+            }
+        }
+        if (pldmgr_post(path))
+        {
+            return true;
+        }
+    }
     return pldmgr_post("/api/v1/launch?id=flan-saves") || pldmgr_post("/loadpayload:local/flan-saves");
 }
 
@@ -578,6 +616,19 @@ bool api_save_meta(SaveList &list)
         return false; // older Save Manager without the route: labels still work
     }
     merge_save_meta(list, g_body, n);
+    const char *off = find_text(g_body, g_body + n, "\"utc_offset\":");
+    if (off)
+    {
+        const char *c = off + 13;
+        const bool negative = *c == '-';
+        c += negative ? 1 : 0;
+        long long v = 0;
+        while (*c >= '0' && *c <= '9')
+        {
+            v = v * 10 + (*c++ - '0');
+        }
+        set_utc_offset(negative ? -v : v);
+    }
     return true;
 }
 

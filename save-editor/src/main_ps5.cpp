@@ -233,12 +233,33 @@ bool file_write(const char *name, const char *buffer, int length)
     return n == length;
 }
 
+namespace
+{
+long long g_utc_offset = 0;
+bool g_has_offset = false;
+} // namespace
+
+void set_utc_offset(long long seconds)
+{
+    g_utc_offset = seconds;
+    g_has_offset = true;
+}
+
 long long to_local_time(long long utc)
 {
+    if (g_has_offset)
+    {
+        return utc + g_utc_offset;
+    }
     long long local = 0;
-    int tz[2] = {0, 0};
+    int tz[4] = {0, 0, 0, 0};
     int dst = 0;
-    return sceKernelConvertUtcToLocaltime(utc, &local, tz, &dst) == 0 ? local : utc;
+    // a conversion that lands more than 14 hours away isn't a time zone
+    if (sceKernelConvertUtcToLocaltime(utc, &local, tz, &dst) == 0 && local - utc <= 14 * 3600 && utc - local <= 14 * 3600)
+    {
+        return local;
+    }
+    return utc;
 }
 } // namespace se
 

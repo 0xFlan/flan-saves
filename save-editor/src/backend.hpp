@@ -52,6 +52,8 @@ bool file_write(const char *name, const char *buffer, int length);
 int file_read_at(const char *name, long long offset, char *buffer, int length);
 // Converts UTC Unix seconds to the console's local time (same scale).
 long long to_local_time(long long utc);
+// the console's offset from UTC in seconds, as Flan Saves reports it with the save times (used by to_local_time)
+void set_utc_offset(long long seconds);
 
 // --- Jobs ---
 enum class JobKind

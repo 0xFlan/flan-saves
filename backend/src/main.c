@@ -7446,7 +7446,31 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          size_t cap = 65536, pos = 0;
          char *resp = malloc(cap);
          if (!resp) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
-         pos += snprintf(resp + pos, cap - pos, "{\"ok\":true,\"uid\":\"%s\",\"saves\":[", uid_hex);
+         /* the console's time zone, for the app to show the times (UTC here) as the console's clock does */
+         long utc_off = 0;
+         int off_src = 0;
+         {
+             time_t now = time(NULL);
+             int (*conv)(time_t, time_t *, void *, int *) = (int (*)(time_t, time_t *, void *, int *))dlsym(RTLD_DEFAULT, "sceKernelConvertUtcToLocaltime");
+             time_t local = 0;
+             int tzb[4] = {0}, dst = 0;
+             if (conv && conv(now, &local, tzb, &dst) == 0) {
+                 long d = (long)(local - now);
+                 if (d >= -14 * 3600 && d <= 14 * 3600 && d % 900 == 0) { utc_off = d; off_src = 1; }
+             }
+             if (!off_src) {
+                 void *ss = dlopen("libSceSystemService.sprx", RTLD_LAZY);
+                 int (*param)(int, int *) = ss ? (int (*)(int, int *))dlsym(ss, "sceSystemServiceParamGetInt") : NULL;
+                 int tzm = 0, summer = 0;
+                 if (param && param(4, &tzm) == 0 && tzm >= -14 * 60 && tzm <= 14 * 60) {   /* time zone, minutes */
+                     if (param(5, &summer) != 0) summer = 0;                                   /* summer time */
+                     utc_off = (long)tzm * 60 + (summer ? 3600 : 0);
+                     off_src = 2;
+                 }
+             }
+         }
+         pos += snprintf(resp + pos, cap - pos, "{\"ok\":true,\"uid\":\"%s\",\"utc_offset\":%ld,\"offset_from\":\"%s\",\"saves\":[", uid_hex,
+                         utc_off, off_src == 1 ? "kernel" : off_src == 2 ? "settings" : "none");
          const char *db_types[] = {"savedata_prospero", "savedata"};
          int first = 1;
          for (int dt = 0; dt < 2; dt++) {

@@ -189,6 +189,12 @@ static int u16_from(const char *s, uint16_t *out, int cap) {
 #define NAME_UNITS 16      /* the pilot's name: 16 characters and a 0 in 34 bytes */
 #define NAME_BYTES 34
 
+/* a used inventory record: handle type byte 0x?8 with the part ID's type bits, last word 0 */
+static int inv_record(const uint8_t *r) {
+    uint32_t h = rd_le32(r), id = rd_le32(r + 4);
+    return ((h >> 24) & 0x0F) == 0x08 && (h >> 28) == (id >> 28) && id != 0xFFFFFFFFu && rd_le32(r + 12) == 0;
+}
+
 static int ac6_load(rd_arena *a, const rd_file *game, const rd_file *sys, ac6_doc *d, char *err, size_t err_sz) {
     memset(d, 0, sizeof *d);
     d->a = a;
@@ -212,14 +218,19 @@ static int ac6_load(rd_arena *a, const rd_file *game, const rd_file *sys, ac6_do
     }
     const fs_sec *ps = d->nssec ? fs_find(d->ssec, d->nssec, "ProfileSummary", 0x10 + NAME_BYTES) : NULL;
     if (ps) d->summary = (long)ps->data;
-    /* the inventory: PlayerGameData's own data before its nested block, 72 bytes then whole records */
-    const fs_sec *pg = fs_find(d->gsec, d->ngsec, "PlayerGameData", 0x48 + 16);
+    /* the inventory: PlayerGameData's own data before its nested block, records of 16 bytes {handle, (type << 28) |
+     * part ID, count, 0} where the handle's type byte is 0x?8 with the part ID's type bits. Where the table starts moves
+     * as the pilot owns more (empty slots are 0xFF), so the first record decides it; whole records up to the block. */
+    const fs_sec *pg = fs_find(d->gsec, d->ngsec, "PlayerGameData", 32);
     if (pg) {
         const uint8_t *nb = find_mark(d->g + pg->data, pg->size, FS_BEGIN);
         size_t end = nb ? (size_t)(nb - d->g) : 0;
-        if (end > pg->data + 0x48 && (end - pg->data - 0x48) % 16 == 0) {
-            d->inv = (long)(pg->data + 0x48);
-            d->ninv = (int)((end - pg->data - 0x48) / 16);
+        for (size_t q = pg->data; end && q + 16 <= end; q += 4) {
+            if (!inv_record(d->g + q)) continue;
+            if ((end - q) % 16) break;                 /* not a table that ends at the block */
+            d->inv = (long)q;
+            d->ninv = (int)((end - q) / 16);
+            break;
         }
     }
     return 0;
@@ -291,7 +302,7 @@ static int build_fields(ac6_doc *d) {
     for (int r = 0; d->inv >= 0 && r < d->ninv; r++) {
         const uint8_t *rec = g + d->inv + (size_t)r * 16;
         uint32_t h = rd_le32(rec), full = rd_le32(rec + 4);
-        if (h == 0xFFFFFFFFu || full == 0xFFFFFFFFu || !full) continue;
+        if (h == 0xFFFFFFFFu || full == 0xFFFFFFFFu || !full || !inv_record(rec)) continue;
         int s = slot_of(full);
         const char *nm = part_name(full & 0x0FFFFFFFu);
         const char *id = rd_printf(a, "ac6.part.%d", r);

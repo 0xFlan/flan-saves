@@ -223,6 +223,7 @@ bool file_write(const char *name, const char *buffer, int length)
 }
 bool cache_write(const char *buffer, int length) { g_cache_len = length < 4096 ? length : 4096; std::memcpy(g_cache, buffer, g_cache_len); return true; }
 long long to_local_time(long long utc) { return utc - 5 * 3600; }
+void set_utc_offset(long long) {}
 void sleep_ms(int) {}
 void log_text(const char *text) { std::fputs(text, stderr); }
 } // namespace se
