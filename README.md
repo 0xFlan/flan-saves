@@ -4,7 +4,7 @@
 
 Flan Saves edits PS5 and PS4 game saves on the PS5 itself. It runs on a jailbroken PS5 on firmware 14.42.
 
-Based on Save Garage by NotHGM (https://github.com/NotHGM/save-garage). Parts of this build are a modified version of
+Parts of this build are a modified version of
 Save Garage. Support Save Garage: https://savegarage.dev/support
 
 ![Flan Saves home screen](screenshots/home.jpg)
