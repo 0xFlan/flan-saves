@@ -128,10 +128,11 @@ typedef struct {
     size_t ngsec, nssec;
     long basic, osr, summary;  /* data offsets, -1 none */
     long counters[4];
+    long misc;                 /* GameData_Misc's data (+0x24 the play time in seconds), -1 none */
     long inv;                  /* the first inventory record, -1 none */
     int ninv;
     gf_list fields;
-    gf_listdef lists[AC6_NSLOTS];
+    gf_listdef lists[AC6_NSLOTS * 2];
     size_t nlists;
 } ac6_doc;
 
@@ -202,7 +203,7 @@ static int ac6_load(rd_arena *a, const rd_file *game, const rd_file *sys, ac6_do
     d->gn = game->len;
     d->s = sys ? sys->data : NULL;
     d->sn = sys ? sys->len : 0;
-    d->basic = d->osr = d->summary = d->inv = -1;
+    d->basic = d->osr = d->summary = d->inv = d->misc = -1;
     for (int i = 0; i < 4; i++) d->counters[i] = -1;
     if (d->gn < 64 || memcmp(d->g, FS_BEGIN, 16)) return rd_fail(err, err_sz, "not_ac6: %s isn't an Armored Core VI save", game->key);
     fs_walk(d->g, 0, d->gn, 0, d->gsec, &d->ngsec);
@@ -216,6 +217,8 @@ static int ac6_load(rd_arena *a, const rd_file *game, const rd_file *sys, ac6_do
         const fs_sec *c = fs_find(d->gsec, d->ngsec, COUNTER_SECS[i], 4);
         if (c && c->size == 4) d->counters[i] = (long)c->data;
     }
+    const fs_sec *mi = fs_find(d->gsec, d->ngsec, "GameData_Misc", 0x28);
+    if (mi) d->misc = (long)mi->data;
     const fs_sec *ps = d->nssec ? fs_find(d->ssec, d->nssec, "ProfileSummary", 0x10 + NAME_BYTES) : NULL;
     if (ps) d->summary = (long)ps->data;
     /* the inventory: PlayerGameData's own data before its nested block, records of 16 bytes {handle, (type << 28) |
@@ -269,6 +272,8 @@ static int build_fields(ac6_doc *d) {
     f->vkind = GV_TEXT;
     f->sval = rd_printf(a, "%u", rd_le32(g + d->basic + 0x0C));
     f->desc = "The AC's armour points, from its parts.";
+    if (d->misc >= 0 && !add_int(d, "ac6.playtime", "Pilot", "Play Time (seconds)", rd_le32(g + d->misc + 0x24), 0, 999999999, NULL,
+                                 "The play time the save shows, in seconds (3,600 an hour).")) return -1;
     /* OS tuning */
     for (size_t i = 0; d->osr >= 0 && i < sizeof AC6_OS / sizeof AC6_OS[0]; i++) {
         uint32_t v = rd_le32(g + d->osr + AC6_OS[i].off);
@@ -348,6 +353,42 @@ static int build_fields(ac6_doc *d) {
             if (ff->list && !strcmp(ff->list, d->lists[d->nlists - 1].id)) { ff->opts = opt; ff->n_opts = k; }
         }
     }
+    /* parts to add: every weapon and frame part of each kind, and all of them at once */
+    for (size_t s = 0; d->inv >= 0 && s < AC6_NSLOTS; s++) {
+        const ac6_slot *sl = &AC6_SLOTS[s];
+        if (sl->type > 1 || !strcmp(sl->key, "expansion")) continue;
+        size_t n = 0;
+        for (size_t i = 0; i < sizeof AC6_PARTS / sizeof AC6_PARTS[0]; i++) if (slot_of(((uint32_t)sl->type << 28) | AC6_PARTS[i].id) == (int)s) n++;
+        gf_option *opt = rd_alloc(a, (n + 2) * sizeof *opt);
+        if (!opt) return -1;
+        size_t k = 0;
+        opt[k++] = (gf_option){"0", "Choose a part to add", NULL};
+        for (size_t i = 0; i < sizeof AC6_PARTS / sizeof AC6_PARTS[0]; i++) {
+            uint32_t full = ((uint32_t)sl->type << 28) | AC6_PARTS[i].id;
+            if (slot_of(full) != (int)s) continue;
+            opt[k++] = (gf_option){rd_printf(a, "%u", full), AC6_PARTS[i].name, NULL};
+        }
+        const char *lid = rd_printf(a, "ac6.add.%s", sl->key);
+        d->lists[d->nlists++] = (gf_listdef){lid, opt, k};
+        f = gf_add(a, &d->fields, lid, "Add Parts", rd_printf(a, "Add %s", sl->label), NULL);
+        if (!f) return -1;
+        f->kind = GF_CHOICE;
+        f->vkind = GV_CHOICE;
+        f->sval = "0";
+        f->list = lid;
+        f->opts = opt;
+        f->n_opts = k;
+        f->desc = "Puts one more of this part in the pilot's parts, ready in the garage.";
+        f->experimental = 1;
+    }
+    if (d->inv >= 0) {
+        f = gf_add(a, &d->fields, "ac6.addall", "Add Parts", "Add Every Part", NULL);
+        if (!f) return -1;
+        f->kind = GF_ACTION;
+        f->vkind = GV_ACTION;
+        f->desc = "Every weapon and frame part the pilot doesn't own yet, one of each.";
+        f->experimental = 1;
+    }
     /* counters whose meaning isn't confirmed */
     for (int i = 0; i < 4; i++) {
         if (d->counters[i] < 0) continue;
@@ -408,6 +449,9 @@ int ac6_apply_json(const rd_file *game, const rd_file *sys, const char *body, si
         if (!g2 || (sys && !s2)) rc = rd_fail(err, err_sz, "out_of_memory");
         else { memcpy(g2, game->data, game->len); if (sys) memcpy(s2, sys->data, sys->len); }
     }
+    uint32_t *adds = calloc(1024, sizeof *adds);
+    size_t nadd = 0;
+    if (!adds && !rc) rc = rd_fail(err, err_sz, "out_of_memory");
     for (size_t i = 0; !rc && i < ed.n; i++) {
         const char *id = ed.v[i].id, *t = ed.v[i].text;
         const gf_field *f = gf_find(&d->fields, id);
@@ -435,6 +479,27 @@ int ac6_apply_json(const rd_file *game, const rd_file *sys, const char *body, si
             else if (!choice_ok(f, t) || rd_parse_int(t, &v) < 0) { rc = rd_fail(err, err_sz, "bad_value: %s", f->label); break; }
             rd_put32(g2 + d->osr + AC6_OS[k].off, (uint32_t)v);
             gch = 1;
+        } else if (!strcmp(id, "ac6.playtime")) {
+            if (d->misc < 0 || rd_parse_int(t, &v) < 0 || v < f->min || v > f->max) { rc = rd_fail(err, err_sz, "out_of_range: %s", f->label); break; }
+            rd_put32(g2 + d->misc + 0x24, (uint32_t)v);
+            gch = 1;
+        } else if (!strncmp(id, "ac6.add.", 8)) {
+            if (!strcmp(t, "0")) continue;
+            if (!choice_ok(f, t) || rd_parse_int(t, &v) < 0) { rc = rd_fail(err, err_sz, "bad_value: %s", f->label); break; }
+            if (nadd < 1024) adds[nadd++] = (uint32_t)v;
+        } else if (!strcmp(id, "ac6.addall")) {
+            /* every weapon and frame part not owned */
+            for (size_t q = 0; q < sizeof AC6_PARTS / sizeof AC6_PARTS[0] && nadd < 1024; q++) {
+                for (uint32_t ty = 0; ty < 2; ty++) {
+                    uint32_t full = ty << 28 | AC6_PARTS[q].id;
+                    int sl = slot_of(full);
+                    if (sl < 0 || AC6_SLOTS[sl].type != (int)ty || !strcmp(AC6_SLOTS[sl].key, "expansion")) continue;
+                    int owned = 0;
+                    for (int r = 0; r < d->ninv && !owned; r++) owned = inv_record(d->g + d->inv + (size_t)r * 16) && rd_le32(d->g + d->inv + (size_t)r * 16 + 4) == full;
+                    for (size_t z = 0; z < nadd && !owned; z++) owned = adds[z] == full;
+                    if (!owned) adds[nadd++] = full;
+                }
+            }
         } else if (!strncmp(id, "ac6.part.", 9)) {
             int r = atoi(id + 9);
             if (f->kind != GF_CHOICE || r < 0 || r >= d->ninv || !choice_ok(f, t) || rd_parse_int(t, &v) < 0) { rc = rd_fail(err, err_sz, "bad_value: %s", f->label); break; }
@@ -444,6 +509,33 @@ int ac6_apply_json(const rd_file *game, const rd_file *sys, const char *body, si
             gch = 1;
         } else {
             rc = rd_fail(err, err_sz, "read_only: %s can't be changed", f ? f->label : id);
+        }
+    }
+    /* the added parts: records after the last one, each with the next handle (the game numbers them again when it
+     * saves), the count 100 the game writes */
+    int used = 0;
+    if (!rc && nadd) {
+        if (d->inv < 0) rc = rd_fail(err, err_sz, "read_only: this save has no parts list");
+        int last = -1;
+        uint32_t top = 0;
+        for (int r = 0; !rc && r < d->ninv; r++) {
+            const uint8_t *rec = d->g + d->inv + (size_t)r * 16;
+            if (!inv_record(rec)) continue;
+            used++;
+            last = r;
+            if ((rd_le32(rec) & 0xFFFFFFu) > top) top = rd_le32(rec) & 0xFFFFFFu;
+        }
+        int at = last + 1;
+        for (size_t k = 0; !rc && k < nadd; k++) {
+            while (at < d->ninv && rd_le32(g2 + d->inv + (size_t)at * 16) != 0xFFFFFFFFu) at++;
+            if (at >= d->ninv) { rc = rd_fail(err, err_sz, "out_of_range: the parts list is full"); break; }
+            uint8_t *rec = g2 + d->inv + (size_t)at * 16;
+            rd_put32(rec, ((adds[k] >> 28) << 28) | 0x08000000u | (++top & 0xFFFFFFu));
+            rd_put32(rec + 4, adds[k]);
+            rd_put32(rec + 8, 100);
+            rd_put32(rec + 12, 0);
+            at++;
+            gch = 1;
         }
     }
     if (!rc && !gch && !sch) rc = rd_fail(err, err_sz, "no_change: nothing to write");
@@ -457,7 +549,19 @@ int ac6_apply_json(const rd_file *game, const rd_file *sys, const char *body, si
         if (!rc && sch && d2->summary >= 0 && memcmp(s2 + d2->summary + 0x10, g2 + d2->basic + 0x80, NAME_BYTES)) rc = rd_fail(err, err_sz, "verify_failed: the load screen's name");
         gj_buf ch;
         gj_buf_init(&ch);
-        if (!rc) rc = rd_generic_verify(&d->fields, &d2->fields, &ed, &ch, err, err_sz);
+        /* the adds are checked by the records they made, the rest by the values read back */
+        rd_edits rest = ed;
+        rest.v = rd_alloc(&a, (ed.n + 1) * sizeof *rest.v);
+        rest.n = 0;
+        for (size_t i = 0; rest.v && i < ed.n; i++)
+            if (strncmp(ed.v[i].id, "ac6.add.", 8) && strcmp(ed.v[i].id, "ac6.addall")) rest.v[rest.n++] = ed.v[i];
+        if (!rc && nadd) {
+            int now = 0;
+            for (int r = 0; r < d2->ninv; r++) now += inv_record(d2->g + d2->inv + (size_t)r * 16);
+            if (now != used + (int)nadd) rc = rd_fail(err, err_sz, "verify_failed: the added parts didn't read back");
+        }
+        if (!rc && rest.n) rc = rd_generic_verify(&d->fields, &d2->fields, &rest, &ch, err, err_sz);
+        if (!rc && nadd) gj_buf_printf(&ch, "%s\"%zu part%s added\"", ch.len ? "," : "", nadd, nadd == 1 ? "" : "s");
         if (!rc) {
             gj_buf_puts(json, "{\"ok\":true,\"snapshot\":null,\"changed\":[");
             if (ch.len) gj_buf_put(json, ch.data, ch.len);
@@ -467,6 +571,7 @@ int ac6_apply_json(const rd_file *game, const rd_file *sys, const char *body, si
     }
     if (!rc && gch) { game_out->key = strdup(game->key); game_out->data = g2; game_out->len = game->len; g2 = NULL; }
     if (!rc && sch) { sys_out->key = strdup(sys->key); sys_out->data = s2; sys_out->len = sys->len; s2 = NULL; }
+    free(adds);
     free(g2);
     free(s2);
     free(d);

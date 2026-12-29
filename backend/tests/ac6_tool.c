@@ -59,6 +59,7 @@ int main(int argc, char **argv) {
             "{\"confirm\":true,\"edits\":[{\"id\":\"ac6.coam\",\"value\":5000000}]}",
             "{\"confirm\":true,\"edits\":[{\"id\":\"ac6.pilot\",\"value\":\"RAVEN\"},{\"id\":\"ac6.os.kinetic\",\"value\":\"5\"}]}",
             "{\"confirm\":true,\"edits\":[{\"id\":\"ac6.part.1\",\"value\":\"10000000\"},{\"id\":\"ac6.os.boostkick\",\"value\":true}]}",
+            "{\"confirm\":true,\"edits\":[{\"id\":\"ac6.addall\",\"value\":true},{\"id\":\"ac6.add.head\",\"value\":\"318435456\"}]}",
         };
         for (long r = 0; r < rounds; r++) {
             size_t g2l = gl, s2l = sl;
@@ -75,7 +76,7 @@ int main(int argc, char **argv) {
             }
             gj_buf_free(&o);
             gj_buf_init(&o);
-            const char *b = BODIES[rnd() % 3];
+            const char *b = BODIES[rnd() % 4];
             rd_file go, so;
             if (ac6_apply_json(&g, s0 ? &s : NULL, b, strlen(b), &go, &so, &o, err, sizeof err) == 0) {
                 free((void *)go.key); free(go.data); free((void *)so.key); free(so.data);

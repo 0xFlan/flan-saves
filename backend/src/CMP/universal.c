@@ -286,6 +286,44 @@ static size_t count_values(const unode *n, int depth) {
     return c;
 }
 
+/* A writable Unreal string that holds a whole settings file (INI / key = value) or JSON: read as its own tree under
+ * the string's node (an object of type "nested"), its values offered like any other and written back through the
+ * string (uv_apply). The nested values' places are in the string's text (n->str). */
+static void nest_texts(utree *t, unode *n, int depth) {
+    if (depth > 48) return;
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        unode *c = n->kids[i];
+        if (c->kind == UN_OBJ || c->kind == UN_ARR) { nest_texts(t, c, depth + 1); continue; }
+        if (c->kind != UN_STR || c->enc != UE_FSTR || c->readonly || !c->str) continue;
+        size_t l = strlen(c->str);
+        if (l < 24 || l > 256 * 1024) continue;
+        const uint8_t *d = (const uint8_t *)c->str;
+        int ascii = 1;
+        for (size_t q = 0; q < l && ascii; q++) ascii = d[q] < 0x80;
+        if (!ascii) continue;
+        utree t2;
+        memset(&t2, 0, sizeof t2);
+        t2.a = t->a;
+        t2.limit = t->limit > t->count ? t->limit - t->count : 0;
+        int ok = 0;
+        if (uv_looks_json(d, l) && (d[0] == '{' || d[0] == '[')) ok = uv_read_json(&t2, d, l) == 0;
+        if (!ok && uv_kv_count(d, l) >= 3) {             /* "[Section]" starts an INI file as well as a JSON array */
+            memset(&t2, 0, sizeof t2);
+            t2.a = t->a;
+            t2.limit = t->limit > t->count ? t->limit - t->count : 0;
+            ok = uv_read_kv(&t2, d, l) == 0;
+        }
+        if (!ok || !t2.root || !t2.root->nkids) continue;
+        c->kind = UN_OBJ;
+        c->type = "nested";
+        c->kids = t2.root->kids;
+        c->nkids = t2.root->nkids;
+        c->kcap = t2.root->kcap;
+        for (uint32_t k = 0; k < c->nkids; k++) c->kids[k]->parent = c;
+        t->count += t2.count;
+    }
+}
+
 static void read_file(uscan *s, ufile *u) {
     unwrap(u);
     utree *t = &u->tree;
@@ -298,7 +336,11 @@ static void read_file(uscan *s, ufile *u) {
     t->limit = NODE_LIMIT;
     if (n >= 4 && !memcmp(d, "GVAS", 4)) {
         tried = 1;
-        if (uv_read_gvas(t, d, n) == 0) { u->fmt = UF_GVAS; u->what = t->engine ? rd_printf(&s->a, "Unreal save (%s)", t->engine) : "Unreal save"; }
+        if (uv_read_gvas(t, d, n) == 0) {
+            u->fmt = UF_GVAS;
+            u->what = t->engine ? rd_printf(&s->a, "Unreal save (%s)", t->engine) : "Unreal save";
+            if (t->root) nest_texts(t, t->root, 0);
+        }
         else { RESET(); u->what = "Unreal save"; u->note = "Its layout couldn't be read; Find a Value can search it."; }
     }
     if (!u->fmt && !tried && uv_looks_json(d, n)) {
@@ -1796,6 +1838,8 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
     size_t *nwants = calloc(s.nf + 1, sizeof *nwants);
     if (!work || !ted || !wants || !nwants) rc = rc ? rc : rd_fail(err, err_sz, "out_of_memory");
     for (size_t i = 0; i < s.nf && ted; i++) gj_edits_init(&ted[i]);
+    struct { unode *host; int file; gj_edits e; } nest[16];
+    size_t nnest = 0;
     int first = 1;
     for (size_t i = 0; i < ne && !rc; i++) {
         unode *nd = ed[i].n;
@@ -1862,7 +1906,20 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         case UE_JSTR: {
             gj_buf tok;
             gj_buf_init(&tok);
-            if (text_token(&tok, nd, u->data, is_intbool, nv, nb, ns) < 0 || gj_edits_add(&ted[fidx], nd->off, nd->end, tok.data, tok.len) < 0) {
+            /* inside a nested document: an edit of its text, written through its string below */
+            unode *host = NULL;
+            for (unode *p2 = nd->parent; p2 && !host; p2 = p2->parent) if (p2->type && !strcmp(p2->type, "nested")) host = p2;
+            gj_edits *into = &ted[fidx];
+            const uint8_t *content = u->data;
+            if (host) {
+                size_t h = 0;
+                while (h < nnest && nest[h].host != host) h++;
+                if (h == nnest && nnest < 16) { nest[nnest].host = host; nest[nnest].file = fidx; gj_edits_init(&nest[nnest].e); nnest++; }
+                if (h == 16) { gj_buf_free(&tok); rc = rd_fail(err, err_sz, "read_only: %s can't be changed", lab); break; }
+                into = &nest[h].e;
+                content = (const uint8_t *)host->str;
+            }
+            if (text_token(&tok, nd, content, is_intbool, nv, nb, ns) < 0 || gj_edits_add(into, nd->off, nd->end, tok.data, tok.len) < 0) {
                 gj_buf_free(&tok);
                 rc = rd_fail(err, err_sz, "read_only: %s can't be changed", lab);
                 break;
@@ -1919,6 +1976,25 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         else if (nd->kind == UN_STR) { gj_buf_puts(changed, " -> "); gj_buf_esc(changed, ns); gj_buf_puts(changed, "\""); }
         else if (nd->kind == UN_FLOAT) gj_buf_printf(changed, " %.6g -> %.6g\"", nd->num, stored);
         else gj_buf_printf(changed, " %.0f -> %.0f\"", nd->num, stored);
+    }
+    /* nested documents: their text with its edits, written back as the string that holds it */
+    for (size_t h = 0; h < nnest; h++) {
+        if (!rc) {
+            unode *host = nest[h].host;
+            int fidx = nest[h].file;
+            uint8_t *nt = NULL;
+            size_t nl = 0;
+            if (gj_edits_apply(&nest[h].e, (const uint8_t *)host->str, strlen(host->str), &nt, &nl) < 0) rc = rd_fail(err, err_sz, "out_of_memory");
+            gj_buf fb;
+            gj_buf_init(&fb);
+            if (!rc && (nl > 256 * 1024 || fstr_put(&fb, (const char *)nt, nl) < 0)) rc = rd_fail(err, err_sz, "bad_value: the settings text is too long");
+            long long delta = (long long)fb.len - (long long)(host->end - host->off);
+            if (!rc && fix_sizes(host, work[fidx], s.f[fidx].len, delta) < 0) rc = rd_fail(err, err_sz, "read_only: these settings can't be changed");
+            if (!rc && gj_edits_add(&ted[fidx], host->off, host->end, fb.data, fb.len) < 0) rc = rd_fail(err, err_sz, "out_of_memory");
+            gj_buf_free(&fb);
+            free(nt);
+        }
+        gj_edits_free(&nest[h].e);
     }
     rd_file *o = calloc(s.nf + 1, sizeof *o);
     size_t no = 0;
