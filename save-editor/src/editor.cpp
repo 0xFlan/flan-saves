@@ -950,33 +950,6 @@ Row &add_row(RowKind kind, RowId id, int index, const char *label)
     return r;
 }
 
-// About Flan Saves: what it is, where it comes from and the notices its licences ask to show
-void about_row(const char *label, const char *value, const char *desc)
-{
-    Row &r = add_row(RowKind::Info, RowId::None, 0, label);
-    copy_text(r.value, sizeof r.value, value);
-    copy_text(r.desc, sizeof r.desc, desc);
-    r.enabled = false;
-}
-
-void build_about_rows()
-{
-    // every line short enough to be shown whole (the attribution may not be shortened)
-    about_row("Flan Saves", "PPSA99801", "Edits PS5 and PS4 saves on the console. The Flan Saves payload does the save work.");
-    add_row(RowKind::Header, RowId::None, 0, "Credits").enabled = false;
-    about_row("Save Garage", "", "Based on Save Garage by NotHGM (https://github.com/NotHGM/save-garage)");
-    about_row("Modified version", "", "Not the official Save Garage. NotHGM doesn't make, check or support it.");
-    about_row("Support the original", "", "https://savegarage.dev/support");
-    about_row("garlic-savemgr", "", "Save handling built on garlic-savemgr by earthonion (GPL-3.0).");
-    about_row("Armored Core VI", "", "Save layout and part names from The Grand Archives' ARMORED CORE VI table (GPL-3.0).");
-    about_row("Ready or Not, Dragon's Dogma 2", "", "Ported from 0xFlan/ps5-save-editor.");
-    about_row("Dragon's Dogma 2 names", "", "xyzkljl1's MyDD2Mod, HamboneGames equipment list, Fextralife wiki.");
-    about_row("Game catalogs", "", "Read from your own installed game on your console. Nothing is downloaded.");
-    add_row(RowKind::Header, RowId::None, 0, "Licences").enabled = false;
-    about_row("GNU GPL version 3", "", "Free software with Save Garage's additional terms (NOTICE). No warranty.");
-    about_row("Not affiliated", "", "Not made or endorsed by Sony, Rockstar Games, Take-Two, VOID Interactive or Capcom.");
-}
-
 void build_home_rows()
 {
     if (!g.loaded)
@@ -994,11 +967,6 @@ void build_home_rows()
         return;
     }
     const Game &game = g.games[g.home_nav];
-    if (same_text(game.title_id, "ABOUT"))
-    {
-        build_about_rows();
-        return;
-    }
     const bool editable = game_editable(game.kind);
     for (int i = 0; i < game.count; ++i)
     {
@@ -4506,16 +4474,7 @@ void handle_result(JobResult &r)
         if (r.ok)
         {
             g.saves = r.saves;
-            g.game_count = build_games(g.saves, g.games, kMaxGames - 1);
-            {
-                // the last entry: About Flan Saves (version, credits and the licence notices)
-                Game &about = g.games[g.game_count++];
-                about = Game{};
-                copy_text(about.title_id, sizeof about.title_id, "ABOUT");
-                copy_text(about.title_name, sizeof about.title_name, "About Flan Saves");
-                about.kind = GameKind::Unknown;
-                about.count = 0;
-            }
+            g.game_count = build_games(g.saves, g.games, kMaxGames);
             bool changed = false;
             for (int h = 0; h < g.hours_count; ++h)
             {
@@ -4888,6 +4847,16 @@ void draw_footer(Surface &s)
     button(s, X(bx), kFooterY, bw, bh, "Save", g.column == Column::Footer, changes > 0);
     const Hint hints[] = {{PadGlyph::Triangle, "Save"}, {PadGlyph::Circle, "Back"}};
     hint_bar(s, X(bx) - 36.0f, baseline, hints, 2);
+}
+
+// the open-source credits at the foot of the home screen (Save Garage's line as its licence asks: whole)
+void draw_home_credits(Surface &s)
+{
+    const Color c = with_alpha(theme::kDim, 0.85f);
+    draw_text(s, Weight::Light, 19.0f, X(theme::kNavLabelX), 1024.0f,
+              "Based on Save Garage by NotHGM (https://github.com/NotHGM/save-garage), modified  \xC2\xB7  GPL-3.0", c);
+    draw_text(s, Weight::Light, 19.0f, X(theme::kNavLabelX), 1052.0f,
+              "Includes open-source software: garlic-savemgr by earthonion  \xC2\xB7  Support Save Garage: savegarage.dev/support", c);
 }
 
 void draw_home_hints(Surface &s)
@@ -5423,6 +5392,7 @@ void editor_draw(Surface &s, const Surface &background)
         {
             draw_focus(s);
         }
+        draw_home_credits(s);
         draw_home_hints(s);
     }
     else
