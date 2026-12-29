@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Saves in the universal editor's binary formats, as games write them (every value invented).
 
-    python3 make_bin_fixtures.py OUTDIR
+    python3 make_bin_fixtures.py OUTDIR [GVAS_FILE]
 
 unity_bf.dat       .NET BinaryFormatter (MS-NRBF) of a Unity [Serializable] class: auto-property members
                    (<gold>k__BackingField), a string, a bool, an int[] and a class member by reference, an object
@@ -11,12 +11,24 @@ unity_mp_keys.sav  MessagePack arrays by index ([Key(0)], [Key(1)] ...)
 unity_mp.lz4       the map in an LZ4 frame (made by the lz4 command, compressed blocks and a content checksum)
 save.plist         a binary property list (plistlib), shared true/false objects included
 progress.db        a SQLite save: player, inventory, unlocks, and a WITHOUT ROWID settings table
+hdr_gvas.sav       a game's 16-byte header ("MYSV", version, payload length, a field) in front of a GVAS save
+                   (GVAS_FILE, or the UE 5.4 one make_uv_fixtures.py writes)
+ue_chunks.sav      the same GVAS in Unreal's chunked compression (128 KB zlib chunks)
+xor5a.json         a JSON save XOR'd with 0x5A
+gsav.sav           "GSAV", the zlib length (big-endian), the JSON in zlib
+save_json_L*.zst   the JSON in Zstandard (made by the zstd command, if there is one): levels 1, 3, 19, --long, --no-check
+save_gvas_L*.zst   the GVAS in Zstandard
+zip_deflate.zip    a zip (Python's zipfile, deflated): a JSON, an INI, a GVAS and a JSON in a subfolder
+zip_stored.zip     the same, stored
+zip_cli.zip        the same, made by /usr/bin/zip (if there is one)
 """
+import json
 import os
 import shutil
 import struct
 import subprocess
 import sys
+import zlib
 
 
 # ---------------------------------------------------------------- MessagePack
@@ -102,6 +114,59 @@ def nrbf():
     return out
 
 
+GAME_JSON = {"version": 4, "player": {"name": "Wren", "gold": 7310, "level": 21, "hp": 88.5, "hardcore": False},
+             "inventory": [{"id": "sword_steel", "count": 1}, {"id": "arrow", "count": 64}, {"id": "potion_hp", "count": 5}],
+             "flags": {"metKing": True, "bridgeOpen": False}, "playSeconds": 18420.25}
+
+
+def game_json():
+    return json.dumps(GAME_JSON, indent=2).encode()
+
+
+def wrapped(out, gvas, js):
+    """The wrapped saves: a header, Unreal chunks, XOR, a header with zlib."""
+    w = lambda n, d: open(os.path.join(out, n), "wb").write(d)
+    w("hdr_gvas.sav", b"MYSV" + struct.pack("<III", 2, len(gvas), 0x1234ABCD) + gvas)
+    chunk = 131072
+    parts = [zlib.compress(gvas[i:i + chunk]) for i in range(0, len(gvas), chunk)]
+    head = struct.pack("<QQQQ", 0x9E2A83C1, chunk, sum(map(len, parts)), len(gvas))
+    head += b"".join(struct.pack("<QQ", len(z), min(chunk, len(gvas) - i * chunk)) for i, z in enumerate(parts))
+    w("ue_chunks.sav", head + b"".join(parts))
+    w("xor5a.json", bytes(b ^ 0x5A for b in js))
+    z = zlib.compress(js)
+    w("gsav.sav", b"GSAV" + struct.pack(">I", len(z)) + z)
+
+
+def zstd_and_zip(out, gvas, js):
+    w = lambda n, d: open(os.path.join(out, n), "wb").write(d)
+    zs = shutil.which("zstd")
+    if zs:
+        tmp = os.path.join(out, "_zsrc")
+        for name, data in (("save_json", js), ("save_gvas", gvas)):
+            open(tmp, "wb").write(data)
+            for tag, opts in (("L1", ["-1"]), ("L3", ["-3"]), ("L19", ["-19"]), ("long", ["-3", "--long"]), ("nocheck", ["-19", "--no-check"])):
+                subprocess.run([zs, "-q", "-f"] + opts + [tmp, "-o", os.path.join(out, "%s_%s.zst" % (name, tag))], check=True)
+        os.remove(tmp)
+    import zipfile
+    ini = b"[Video]\r\nFOV=90\r\nVSync=True\r\n[Player]\r\nName=\"Kestrel\"\r\nCoins = 300\r\n"
+    entries = (("settings.json", js), ("options.ini", ini), ("SaveSlot_54.sav", gvas), ("profiles/slot2/data.json", json.dumps({"coins": 12, "gems": 3}).encode()))
+    for name, comp in (("zip_deflate.zip", zipfile.ZIP_DEFLATED), ("zip_stored.zip", zipfile.ZIP_STORED)):
+        with zipfile.ZipFile(os.path.join(out, name), "w", comp) as z:
+            for n, d in entries:
+                z.writestr(zipfile.ZipInfo(n, (2026, 12, 1, 12, 0, 0)), d, comp)
+    if shutil.which("zip"):
+        src = os.path.join(out, "_zipsrc")
+        shutil.rmtree(src, ignore_errors=True)
+        for n, d in entries:
+            os.makedirs(os.path.dirname(os.path.join(src, n)), exist_ok=True)
+            open(os.path.join(src, n), "wb").write(d)
+        target = os.path.abspath(os.path.join(out, "zip_cli.zip"))
+        if os.path.exists(target):
+            os.remove(target)
+        subprocess.run(["zip", "-q", "-r", "-X", target, "."], cwd=src, check=True)
+        shutil.rmtree(src)
+
+
 def main():
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
@@ -137,6 +202,15 @@ INSERT INTO unlocks VALUES('chapter1',1,1700000000.5),('chapter2',0,NULL);""")
     if lz:
         src = os.path.join(out, "unity_mp.sav")
         subprocess.run([lz, "-q", "-f", "--content-size", src, os.path.join(out, "unity_mp.lz4")], check=True)
+    if len(sys.argv) > 2:
+        gvas = open(sys.argv[2], "rb").read()
+    else:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import make_uv_fixtures
+        gvas = make_uv_fixtures.ue54()
+    js = game_json()
+    wrapped(out, gvas, js)
+    zstd_and_zip(out, gvas, js)
     print("wrote binary fixtures to", out)
 
 

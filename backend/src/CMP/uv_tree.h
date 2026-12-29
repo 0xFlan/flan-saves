@@ -29,6 +29,8 @@ typedef enum {
                    * arrays count elements, not bytes, so nothing around it changes) */
     UE_NRSTR,     /* a .NET BinaryFormatter string [off, end): 7-bit length prefix and UTF-8, written at any length */
     UE_BE,        /* big-endian binary at off, width bytes (ints, floats 4/8): binary plists */
+    UE_PAD4,      /* a Godot string [off, end): u32 length + UTF-8 + zeros to 4 bytes, written at any length (store_var frames: size_at) */
+    UE_REBUILD,   /* a protobuf varint / string or a GameMaker ds real / string: the file is written again from its tree (uv_rebuild) */
     UE_SQL        /* a SQLite cell: its column is the key, its row (parent) holds the rowid in inum, the table is the
                    * row's parent's key (uv_sql.c writes it) */
 } un_enc;
@@ -80,6 +82,18 @@ int uv_looks_msgpack(const uint8_t *d, size_t n);
 int uv_read_bplist(utree *t, const uint8_t *d, size_t n);
 /* the new bytes of a MessagePack / BinaryFormatter value (UE_MPACK, UE_NRSTR): 0 ok */
 int uv_bin_encode(gj_buf *o, const unode *n, int is_bool, double nv, int nb, const char *ns);
+int uv_read_godotvar(utree *t, const uint8_t *d, size_t n);   /* uv_godot.c: var_to_bytes / store_var, Godot 3 and 4 */
+int uv_read_gmds(utree *t, const uint8_t *d, size_t n);       /* uv_gm.c: ds_map_write / ds_list_write bytes */
+int uv_read_pb(utree *t, const uint8_t *d, size_t n);         /* uv_pb.c: protobuf wire format, schema-less (strict) */
+/* GameMaker: a hex text that decodes to a ds_map / ds_list (malloc'ed bytes, *upper: written A-F); 0 ok */
+int uv_gm_unhex(const uint8_t *s, size_t n, uint8_t **bin, size_t *bn, int *upper);
+int uv_gm_hex(gj_buf *o, const uint8_t *bin, size_t n, int upper);
+void uv_gm_nest(utree *t, unode *n, int depth);               /* hex values of a text tree become trees of their own (type "gmhex") */
+/* an edit of a UE_REBUILD value: the number, or the text (str) */
+typedef struct { unode *n; double num; const char *str; } uv_redit;
+/* the file's bytes written again with the edits (each tree's own format); the tree's offsets refer to src; 0 ok */
+int uv_pb_rebuild(unode *root, const uint8_t *src, size_t len, const uv_redit *e, size_t ne, gj_buf *out);
+int uv_gm_rebuild(unode *root, const uint8_t *src, size_t len, const uv_redit *e, size_t ne, gj_buf *out);
 /* text checks used by detection */
 int uv_looks_json(const uint8_t *d, size_t n);
 int uv_looks_xml(const uint8_t *d, size_t n);

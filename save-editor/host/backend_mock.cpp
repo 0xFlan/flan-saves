@@ -33,6 +33,19 @@ const MockSave kSaves[] = {
     {"PPSA09663", "Dragon's Dogma 2", "sdimg_SAVESERVICE-LINE-0-4Slot", false},
     {"PPSA09663", "Dragon's Dogma 2", "sdimg_SAVESERVICE-LINE-0-0", false},
 };
+// FLAN_DEMO=1: neutral made-up titles for README screenshots
+const MockSave kDemo[] = {
+    {"PPSA90001", "Starfall Frontier", "sdimg_SaveSlot_01", false},
+    {"PPSA90001", "Starfall Frontier", "sdimg_SaveSlot_02", false},
+    {"PPSA90001", "Starfall Frontier", "sdimg_Settings", false},
+    {"PPSA90002", "Harbor Kingdoms", "sdimg_Profile", false},
+    {"PPSA90002", "Harbor Kingdoms", "sdimg_World_A", false},
+    {"PPSA90003", "Neon Drift Racing", "sdimg_Garage", false},
+    {"PPSA90003", "Neon Drift Racing", "sdimg_Career", false},
+    {"PPSA90004", "Pixel Farmstead", "sdimg_Farm1", false},
+    {"PPSA90004", "Pixel Farmstead", "sdimg_sce_bu_Farm1", true},
+};
+bool demo() { return std::getenv("FLAN_DEMO") != nullptr; }
 bool g_mounted = false;
 bool g_offline = false;
 int g_applies = 0;
@@ -46,8 +59,11 @@ bool api_list_saves(SaveList &out)
     if (g_offline) return false;
     out.online = true;
     int i = 0;
-    for (const MockSave &m : kSaves)
+    const MockSave *list = demo() ? kDemo : kSaves;
+    const int count = demo() ? int(sizeof kDemo / sizeof *kDemo) : int(sizeof kSaves / sizeof *kSaves);
+    for (int k = 0; k < count; ++k)
     {
+        const MockSave &m = list[k];
         SaveEntry &e = out.items[out.count++];
         copy_text(e.title_id, sizeof e.title_id, m.title_id);
         copy_text(e.title_name, sizeof e.title_name, m.title_name);
@@ -110,6 +126,17 @@ bool api_gta_restore(const char *, char *, int) { return true; }
 bool api_start_backend() { return false; }
 bool api_save_meta(SaveList &list)
 {
+    if (demo())
+    {
+        const char *d = "{\"ok\":true,\"utc_offset\":0,\"saves\":["
+            "{\"title_id\":\"PPSA90001\",\"dir\":\"SaveSlot_01\",\"subtitle\":\"Chapter 4 - The Long Road\",\"mtime\":\"2026-12-27T21:14:05.00Z\"},"
+            "{\"title_id\":\"PPSA90001\",\"dir\":\"SaveSlot_02\",\"subtitle\":\"Chapter 2 - Outpost\",\"mtime\":\"2026-12-20T18:02:41.00Z\"},"
+            "{\"title_id\":\"PPSA90002\",\"dir\":\"World_A\",\"subtitle\":\"Year 3, Spring\",\"mtime\":\"2026-12-26T09:45:12.00Z\"},"
+            "{\"title_id\":\"PPSA90003\",\"dir\":\"Career\",\"subtitle\":\"Season 2\",\"mtime\":\"2026-12-24T16:30:00.00Z\"},"
+            "{\"title_id\":\"PPSA90004\",\"dir\":\"Farm1\",\"subtitle\":\"Day 112\",\"mtime\":\"2026-12-28T11:05:33.00Z\"}]}";
+        merge_save_meta(list, d, static_cast<int>(std::strlen(d)));
+        return true;
+    }
     const char *body = "{\"ok\":true,\"saves\":["
         "{\"title_id\":\"PPSA01547\",\"dir\":\"SAVEDATASARC0000\",\"subtitle\":\"Afternoon Delight\",\"mtime\":\"2026-12-01T02:17:53.00Z\"},"
         "{\"title_id\":\"PPSA01547\",\"dir\":\"SAVEDATASARC0001\",\"subtitle\":\"Afternoon Delight\",\"mtime\":\"2026-11-22T18:51:18.00Z\"},"

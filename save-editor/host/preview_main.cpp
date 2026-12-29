@@ -255,6 +255,23 @@ int main(int argc, char **argv)
         {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "s3-node"}, {kBtnDown, nullptr},
         {kBtnCross, "s4-deeper"}, {kBtnDown, nullptr}, {kBtnCross, "s5-picked"}, {kBtnCircle, nullptr}, {kBtnCircle, "s6-pane"},
     };
+    // README shots (run with FLAN_DEMO=1)
+    const Step readme_script[] = {
+        {0, "readme-1-home"}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnRight, "readme-2-editor"},
+        {kBtnCross, nullptr}, {kBtnUp, "readme-3-number"}, {kBtnCross, "readme-4-pending"},
+        {kBtnLeft, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "readme-5-character"}, {kBtnCross, "readme-6-keyboard"},
+    };
+    if (argc > 3 && std::strcmp(argv[3], "readme") == 0)
+    {
+        char rp[1024];
+        for (const Step &st : readme_script)
+        {
+            editor_input(st.button);
+            for (int i = 0; i < 36; ++i) editor_update(1.0f / 60.0f);
+            if (st.shot) { editor_draw(s, bg); std::snprintf(rp, sizeof rp, "%s/%s.ppm", argv[2], st.shot); ps5ui_host::write_ppm(rp, s); }
+        }
+        return 0;
+    }
     const bool raw_mode = argc > 3 && std::strcmp(argv[3], "raw") == 0;
     const bool wx_mode = argc > 3 && std::strcmp(argv[3], "worldx") == 0;
     const bool cmp_mode = argc > 3 && std::strcmp(argv[3], "completion") == 0;

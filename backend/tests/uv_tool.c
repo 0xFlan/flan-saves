@@ -236,6 +236,29 @@ int main(int argc, char **argv) {
                 if (uv_apply(&one, 1, body, strlen(body), &outs, &no, &ch, &ne, err, sizeof err) == 0) rd_files_free(outs, no);
                 gj_buf_free(&ch);
             }
+            /* and a field picked at random, as a number and as longer text (strings written again, lengths fixed) */
+            if (g.data) {
+                size_t nids = 0;
+                for (const char *q = g.data; (q = strstr(q, "\"id\":\"u.")) != NULL; q += 8) nids++;
+                for (int pass = 0; pass < 2 && nids; pass++) {
+                    size_t pick = rnd() % nids, k = 0;
+                    const char *q = g.data;
+                    while ((q = strstr(q, "\"id\":\"u.")) != NULL && k++ < pick) q += 8;
+                    char idb[48] = {0};
+                    if (!q) break;
+                    sscanf(q + 6, "%47[^\"]", idb);
+                    char body[200];
+                    if (pass) snprintf(body, sizeof body, "{\"edits\":[{\"id\":\"%s\",\"value\":\"fuzzed text, longer than before\"}]}", idb);
+                    else snprintf(body, sizeof body, "{\"edits\":[{\"id\":\"%s\",\"value\":%u}]}", idb, rnd() % 100000);
+                    rd_file *outs = NULL;
+                    size_t no = 0;
+                    int ne;
+                    gj_buf ch;
+                    gj_buf_init(&ch);
+                    if (uv_apply(&one, 1, body, strlen(body), &outs, &no, &ch, &ne, err, sizeof err) == 0) rd_files_free(outs, no);
+                    gj_buf_free(&ch);
+                }
+            }
             gj_buf_free(&g);
             gj_buf_free(&a);
             gj_buf_free(&b);

@@ -1,9 +1,13 @@
+<img src="screenshots/icon.png" width="128" alt="Flan Saves tile icon">
+
 # Flan Saves
 
 Flan Saves edits PS5 and PS4 game saves on the PS5 itself. It runs on a jailbroken PS5 on firmware 14.42.
 
 Based on Save Garage by NotHGM (https://github.com/NotHGM/save-garage). Parts of this build are a modified version of
 Save Garage. Support Save Garage: https://savegarage.dev/support
+
+![Flan Saves home screen](screenshots/home.png)
 
 ## Contents
 
@@ -49,8 +53,17 @@ To have Flan Saves ready after every jailbreak, turn on **Autoload** for it in P
 2. Open Flan Saves. The left column lists every game that has saves on the console.
 3. Select the game, then the save.
 4. Pick a group on the left (Money, Character, Inventory and so on), then pick a value on the right.
+
+   ![Editor groups and values](screenshots/editor.png)
+
 5. Change the value. Numbers open a number pad, lists open a picker, switches turn on and off.
+
+   ![Number pad](screenshots/number.png)
+
 6. Press **Triangle** to save. The footer shows how many changes are ready.
+
+   ![Changes ready to save](screenshots/save.png)
+
 7. Start the game and load that save.
 
 Flan Saves writes each change into the save's own files, reads every file back to check it, and keeps a backup of each
@@ -74,11 +87,15 @@ Flan Saves reads the save files of any game in these formats:
 
 - Unreal Engine 4 and 5 saves
 - Unity saves: .NET BinaryFormatter, MessagePack and JSON
+- Godot saves: binary variants (`store_var`) and ConfigFile text
+- GameMaker saves: ds_map and ds_list strings, INI and JSON
 - RPG Maker MV and MZ saves
+- Protocol Buffers messages
 - SQLite databases
 - JSON, XML, property lists (text and binary), INI, key=value and Lua tables
-- any of these packed in gzip, zlib, LZ4, LZString, Unreal Engine compression or base64, XOR-encoded, or behind the
-  game's own file header
+- zip archives: each file inside is edited like its own save
+- any of these packed in gzip, zlib, Zstandard, LZ4, LZString, Unreal Engine compression, hex or base64,
+  XOR-encoded, or behind the game's own file header
 
 The values are listed by name in groups: Money, Character, Inventory, Progress, Stats, World and Settings.
 
@@ -88,6 +105,9 @@ The values are listed by name in groups: Money, Character, Inventory, Progress, 
 - **Game settings**: settings files kept inside a save (graphics, audio, controls, field of view) are listed setting by
   setting.
 - **Save Data**: every value of every file in the save, in the order the game stores it.
+
+  ![Save Data browser](screenshots/save-data.png)
+
 - **Find a Value**: works on any save. Enter a number you see in the game (money, ammo, a count) and press Triangle.
   Change the number in the game, save there, and search again for the new number until one place is left. Then set the
   value you want.

@@ -310,6 +310,13 @@ static int kv_line(const uint8_t *t, size_t ls, size_t le, size_t *ks, size_t *k
             if ((t[i] == ';' || t[i] == '#') && i > v0 && (t[i - 1] == ' ' || t[i - 1] == '\t')) { v1 = i; break; }
         while (v1 > v0 && (t[v1 - 1] == ' ' || t[v1 - 1] == '\t' || t[v1 - 1] == ',' || t[v1 - 1] == ';')) v1--;
     }
+    if (v1 > v0 && v1 - v0 > 256 && v1 - v0 <= 4u * 1024 * 1024) {
+        /* a long run of hex digits (GameMaker's ds_map_write kept as text, in quotes or not) is still one value */
+        size_t a2 = v0 + (t[v0] == '"' || t[v0] == '\''), b2 = v1 - (a2 > v0);
+        int hex = b2 > a2 && b2 - a2 >= 24 && !((b2 - a2) & 1);
+        for (size_t q = a2; q < b2 && hex; q++) hex = (t[q] >= '0' && t[q] <= '9') || (t[q] >= 'a' && t[q] <= 'f') || (t[q] >= 'A' && t[q] <= 'F');
+        if (hex) { *ks = a; *ke = b; *vs = v0; *ve = v1; return 2; }
+    }
     if (v1 <= v0 || v1 - v0 > 256 || t[v0] == '{') return 0;
     *ks = a; *ke = b; *vs = v0; *ve = v1;
     return 2;
@@ -361,12 +368,295 @@ static void text_value(utree *t, unode *n, const uint8_t *d, size_t vs, size_t v
     n->str = rd_strndup(t->a, tok, len);
 }
 
+/* ---------------------------------------------------------------- Godot ConfigFile / project.godot values
+ * "key=value" where a value is a Godot literal: numbers, true / false, "text", &"StringName", [arrays], { "dictionaries" }
+ * (over several lines), and constructors: Vector2(1, 2), Color(1, 0, 0, 1), PackedInt32Array(1, 2) ... Numbers, booleans and
+ * text inside them are edited in place (UE_TEXT; text escaped as Godot writes it); other calls (ExtResource("1_a") ...) are
+ * shown as they are. Only for files that show they are Godot's (gd_mode): other INI files read as before. */
+typedef struct { utree *t; const uint8_t *b; size_t n, p; } gp;
+
+static void gws(gp *g) { while (g->p < g->n && (g->b[g->p] == ' ' || g->b[g->p] == '\n' || g->b[g->p] == '\r' || g->b[g->p] == '\t')) g->p++; }
+static int gident(uint8_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+
+/* the constructors whose arguments are the parts of one value: names of the parts */
+static const char *gd_parts(const char *name, int *np, int *flt) {
+    static const struct { const char *n; int k; const char *p; } T[] = {
+        {"Vector2", 2, "x y"}, {"Vector2i", 2, "x y"}, {"Vector3", 3, "x y z"}, {"Vector3i", 3, "x y z"}, {"Vector4", 4, "x y z w"}, {"Vector4i", 4, "x y z w"},
+        {"Color", 4, "r g b a"}, {"Rect2", 4, "x y width height"}, {"Rect2i", 4, "x y width height"}, {"Plane", 4, "x y z d"}, {"Quaternion", 4, "x y z w"},
+        {"AABB", 6, "x y z width height depth"}, {"Transform2D", 6, "xx xy yx yy ox oy"}, {"Basis", 9, "m00 m01 m02 m10 m11 m12 m20 m21 m22"},
+        {"Transform3D", 12, "m00 m01 m02 m10 m11 m12 m20 m21 m22 ox oy oz"}, {"Projection", 16, "m00 m01 m02 m03 m10 m11 m12 m13 m20 m21 m22 m23 m30 m31 m32 m33"}};
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
+        if (!strcmp(name, T[i].n)) { *np = T[i].k; *flt = name[strlen(name) - 1] != 'i'; return T[i].p; }
+    return NULL;
+}
+
+static int gd_value(gp *g, unode *parent, const char *key, int32_t index, int flt, int depth);
+
+/* the end of a balanced (...) / [...] / {...} group starting at p (strings skipped); 0 if it doesn't close */
+static size_t gd_skip_group(gp *g, size_t p) {
+    int depth = 0;
+    for (; p < g->n; p++) {
+        uint8_t c = g->b[p];
+        if (c == '"') { p++; while (p < g->n && g->b[p] != '"') { if (g->b[p] == '\\') p++; p++; } if (p >= g->n) return 0; continue; }
+        if (c == '(' || c == '[' || c == '{') depth++;
+        else if (c == ')' || c == ']' || c == '}') { if (--depth == 0) return p + 1; }
+    }
+    return 0;
+}
+
+static unode *gd_text(gp *g, unode *parent, const char *key, int32_t index, size_t s, size_t e, const char *type) {
+    unode *n = un_new(g->t, parent, key, index, UN_STR);
+    if (!n) return NULL;
+    n->off = s;
+    n->end = e;
+    n->readonly = 1;
+    n->str = rd_strndup(g->t->a, (const char *)g->b + s, e - s);
+    n->type = type;
+    return n;
+}
+
+static int gd_value(gp *g, unode *parent, const char *key, int32_t index, int flt, int depth) {
+    if (depth > 24) return -1;
+    gws(g);
+    if (g->p >= g->n) return -1;
+    uint8_t c = g->b[g->p];
+    const char *type = NULL;
+    if ((c == '&' || c == '^') && g->p + 1 < g->n && g->b[g->p + 1] == '"') { type = c == '&' ? "StringName" : "NodePath"; g->p++; c = '"'; }
+    if (c == '"') {
+        jp j = {g->t, g->b, g->n, g->p, 0, NULL};
+        size_t s = g->p;
+        const char *str = jstring(&j);
+        if (!str) return -1;
+        unode *n = un_new(g->t, parent, key, index, UN_STR);
+        if (!n) return -1;
+        n->str = str;
+        n->enc = UE_TEXT;
+        n->off = s;
+        n->end = j.p;
+        n->quoted = '"';
+        n->bit = 1;
+        n->type = type;
+        g->p = j.p;
+        return 0;
+    }
+    if (c == '[' || c == '{') {
+        int isd = c == '{';
+        unode *n = un_new(g->t, parent, key, index, isd ? UN_OBJ : UN_ARR);
+        if (!n) return -1;
+        n->type = isd ? "dict" : "array";
+        g->p++;
+        int32_t i = 0;
+        for (;;) {
+            gws(g);
+            if (g->p >= g->n) return -1;
+            if (g->b[g->p] == (isd ? '}' : ']')) { g->p++; return 0; }
+            if (isd) {
+                const char *k = NULL;
+                if (g->b[g->p] == '"') {
+                    jp j = {g->t, g->b, g->n, g->p, 0, NULL};
+                    k = jstring(&j);
+                    if (!k) return -1;
+                    g->p = j.p;
+                } else {
+                    size_t s = g->p;
+                    while (g->p < g->n && (gident(g->b[g->p]) || g->b[g->p] == '-' || g->b[g->p] == '.')) g->p++;
+                    if (g->p == s) return -1;
+                    k = rd_strndup(g->t->a, (const char *)g->b + s, g->p - s);
+                }
+                if (!k) return -1;
+                if (!*k) k = "(empty)";
+                jkey_unique(g->t, n, &k);
+                gws(g);
+                if (g->p >= g->n || g->b[g->p] != ':') return -1;
+                g->p++;
+                if (gd_value(g, n, k, -1, 0, depth + 1) < 0) return -1;
+            } else if (gd_value(g, n, NULL, i++, flt, depth + 1) < 0) return -1;
+            gws(g);
+            if (g->p < g->n && g->b[g->p] == ',') g->p++;
+            else if (g->p >= g->n || g->b[g->p] != (isd ? '}' : ']')) return -1;
+        }
+    }
+    if (gident(c) && !(c >= '0' && c <= '9')) {
+        size_t s = g->p;
+        while (g->p < g->n && gident(g->b[g->p])) g->p++;
+        size_t l = g->p - s;
+        const uint8_t *id = g->b + s;
+        if ((l == 4 && !memcmp(id, "true", 4)) || (l == 5 && !memcmp(id, "false", 5))) {
+            unode *n = un_new(g->t, parent, key, index, UN_BOOL);
+            if (!n) return -1;
+            n->enc = UE_TEXT;
+            n->off = s;
+            n->end = g->p;
+            n->num = id[0] == 't';
+            return 0;
+        }
+        if ((l == 4 && !memcmp(id, "null", 4)) || (l == 3 && (!memcmp(id, "inf", 3) || !memcmp(id, "nan", 3)))) {
+            unode *n = gd_text(g, parent, key, index, s, g->p, NULL);
+            if (!n) return -1;
+            if (id[0] == 'n' && id[1] == 'u') { n->kind = UN_NULL; n->str = NULL; }
+            return 0;
+        }
+        char name[40];
+        if (l >= sizeof name) return -1;
+        memcpy(name, id, l);
+        name[l] = 0;
+        size_t save = g->p;
+        gws(g);
+        if (g->p < g->n && g->b[g->p] == '[') {                    /* Array[int]([1, 2]) / Dictionary[String, int]({...}) */
+            size_t e = gd_skip_group(g, g->p);
+            if (!e) return -1;
+            g->p = e;
+            gws(g);
+        }
+        if (g->p >= g->n || g->b[g->p] != '(') { g->p = save; return -1; }
+        if (!strcmp(name, "Array") || !strcmp(name, "Dictionary")) {
+            g->p++;
+            if (gd_value(g, parent, key, index, 0, depth + 1) < 0) return -1;
+            gws(g);
+            if (g->p >= g->n || g->b[g->p] != ')') return -1;
+            g->p++;
+            return 0;
+        }
+        int np = 0, pf = 0;
+        const char *parts = gd_parts(name, &np, &pf);
+        int packed = !strncmp(name, "Packed", 6) && strcmp(name, "PackedByteArray") && strcmp(name, "PackedStringArray") ? 1 : 0;
+        int pstr = !strcmp(name, "PackedStringArray");
+        if (!parts && !packed && !pstr) {                           /* another call: shown as it was written */
+            size_t e = gd_skip_group(g, g->p);
+            if (!e) return -1;
+            unode *n = gd_text(g, parent, key, index, s, e, NULL);
+            if (!n) return -1;
+            g->p = e;
+            return 0;
+        }
+        unode *n = un_new(g->t, parent, key, index, parts ? UN_OBJ : UN_ARR);
+        if (!n) return -1;
+        n->type = rd_strndup(g->t->a, name, l);
+        g->p++;
+        int32_t i = 0;
+        int fl = parts ? pf : (strstr(name, "Float") || strstr(name, "Vector") || strstr(name, "Color"));
+        for (;;) {
+            gws(g);
+            if (g->p >= g->n) return -1;
+            if (g->b[g->p] == ')') { g->p++; break; }
+            const char *pk = NULL;
+            if (parts) {
+                if (i >= np) return -1;
+                const char *a = parts;
+                for (int q = 0; q < i; q++) { while (*a && *a != ' ') a++; if (*a) a++; }
+                const char *b2 = a;
+                while (*b2 && *b2 != ' ') b2++;
+                pk = rd_strndup(g->t->a, a, (size_t)(b2 - a));
+            }
+            if (gd_value(g, n, pk, parts ? -1 : i, fl, depth + 1) < 0) return -1;
+            i++;
+            gws(g);
+            if (g->p < g->n && g->b[g->p] == ',') g->p++;
+            else if (g->p >= g->n || g->b[g->p] != ')') return -1;
+        }
+        if (parts && i != np) return -1;
+        return 0;
+    }
+    /* a number */
+    size_t s = g->p;
+    if (c == '-' && g->p + 1 < g->n && g->b[g->p + 1] == 'i') {      /* -inf */
+        while (g->p < g->n && (gident(g->b[g->p]) || g->b[g->p] == '-')) g->p++;
+        return gd_text(g, parent, key, index, s, g->p, NULL) ? 0 : -1;
+    }
+    while (g->p < g->n && ((g->b[g->p] >= '0' && g->b[g->p] <= '9') || g->b[g->p] == '-' || g->b[g->p] == '+' || g->b[g->p] == '.' || g->b[g->p] == 'e' || g->b[g->p] == 'E')) g->p++;
+    if (g->p == s) return -1;
+    unode *n = un_new(g->t, parent, key, index, UN_INT);
+    if (!n) return -1;
+    n->off = s;
+    n->end = g->p;
+    n->enc = UE_TEXT;
+    if (num_token((const char *)g->b + s, g->p - s, n) < 0) return -1;
+    if (flt && n->kind == UN_INT) { n->kind = UN_FLOAT; n->is_signed = 0; n->unum = 0; n->inum = 0; }
+    n->bit = 1;                                   /* a Godot number: written with every digit it is given */
+    return 0;
+}
+
+/* does this file show it is Godot's: a "config_version" line, the engine's header comment, a Godot constructor or a
+ * dictionary written as Godot does */
+static int gd_mode(const uint8_t *d, size_t n) {
+    static const char *const C[] = {"Vector2(", "Vector2i(", "Vector3(", "Vector3i(", "Vector4(", "Color(", "Rect2(", "Rect2i(", "Transform2D(", "Transform3D(", "Basis(", "Quaternion(", "Plane(", "AABB(",
+                                    "PackedStringArray(", "PackedInt32Array(", "PackedInt64Array(", "PackedFloat32Array(", "PackedFloat64Array(", "PackedByteArray(", "PackedVector2Array(",
+                                    "PackedVector3Array(", "PackedColorArray(", "ExtResource(", "SubResource(", "NodePath(", "Array[", "Dictionary[", "Object(", "Projection("};
+    size_t m = n < 65536 ? n : 65536, i = 0;
+    while (i < m) {
+        size_t ls = i;
+        while (i < m && d[i] != '\n') i++;
+        size_t le = i++;
+        while (ls < le && (d[ls] == ' ' || d[ls] == '\t')) ls++;
+        if (le - ls >= 15 && !memcmp(d + ls, "config_version=", 15)) return 1;
+        if (le - ls >= 28 && !memcmp(d + ls, "; Engine configuration file.", 28)) return 1;
+        if (ls >= le || d[ls] == ';' || d[ls] == '#' || d[ls] == '[') continue;
+        size_t q = ls;
+        int inq = 0;
+        while (q < le && (inq || d[q] != '=')) { if (d[q] == '"') inq = !inq; q++; }
+        if (q >= le) continue;
+        q++;
+        while (q < le && (d[q] == ' ' || d[q] == '\t')) q++;
+        if (q >= le) continue;
+        if ((d[q] == '&' || d[q] == '^') && q + 1 < le && d[q + 1] == '"') return 1;
+        for (size_t k = 0; k < sizeof C / sizeof C[0]; k++) if (le - q >= strlen(C[k]) && !memcmp(d + q, C[k], strlen(C[k]))) return 1;
+        if (d[q] == '{' && q + 1 == le) {                           /* { then a line of "key": value */
+            size_t a = le + 1;
+            while (a < m && (d[a] == ' ' || d[a] == '\t' || d[a] == '\r' || d[a] == '\n')) a++;
+            if (a < m && d[a] == '"') {
+                size_t b = a + 1;
+                while (b < m && d[b] != '"' && d[b] != '\n') { if (d[b] == '\\') b++; b++; }
+                if (b + 1 < m && d[b] == '"' && d[b + 1] == ':') return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* a "key=value" line in a Godot file at i: the value read as a Godot literal under sec; 1 done (i after it), 0 not one */
+static int gd_line(utree *t, const uint8_t *d, size_t n, size_t *pi, unode *sec) {
+    size_t i = *pi, le = i;
+    while (le < n && d[le] != '\n') le++;
+    size_t ls = i;
+    while (ls < le && (d[ls] == ' ' || d[ls] == '\t')) ls++;
+    if (ls >= le || d[ls] == ';' || d[ls] == '#' || d[ls] == '[' || d[ls] == '\r') return 0;
+    size_t eq = ls;
+    int inq = 0;
+    while (eq < le && (inq || d[eq] != '=')) { if (d[eq] == '"') inq = !inq; else if (inq && d[eq] == '\\') eq++; eq++; }
+    if (eq >= le || eq == ls) return 0;
+    size_t a = ls, b = eq;
+    while (b > a && (d[b - 1] == ' ' || d[b - 1] == '\t')) b--;
+    if (b - a >= 2 && d[a] == '"' && d[b - 1] == '"') { a++; b--; }
+    if (b <= a || b - a > 120) return 0;
+    const char *key = rd_strndup(t->a, (const char *)d + a, b - a);
+    if (!key) return 0;
+    jkey_unique(t, sec, &key);
+    uint32_t keep = sec->nkids;
+    gp g = {t, d, n, eq + 1};
+    size_t before = t->count;
+    if (gd_value(&g, sec, key, -1, 0, 0) < 0 || t->truncated) {
+        sec->nkids = keep;                         /* not a literal this reads: the line goes the plain way */
+        t->count = before;
+        return 0;
+    }
+    size_t e = g.p;
+    while (e < n && d[e] != '\n') {
+        if (d[e] == ';') { while (e < n && d[e] != '\n') e++; break; }
+        if (d[e] != ' ' && d[e] != '\t' && d[e] != '\r') { sec->nkids = keep; t->count = before; return 0; }
+        e++;
+    }
+    *pi = e < n ? e + 1 : e;
+    return 1;
+}
+
 int uv_read_kv(utree *t, const uint8_t *d, size_t n) {
     unode *root = un_new(t, NULL, NULL, -1, UN_OBJ);
     if (!root) return -1;
     unode *sec = root;
     size_t i = 0;
+    int gm = gd_mode(d, n);
     while (i < n) {
+        if (gm && gd_line(t, d, n, &i, sec)) continue;
         size_t ls = i;
         while (i < n && d[i] != '\n') i++;
         size_t le = i;

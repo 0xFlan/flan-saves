@@ -10,9 +10,11 @@
 #include "uv_lzs.h"
 #include "uv_sql.h"
 #include "uv_tree.h"
+#include "uv_zip.h"
+#include "uv_zstd.h"
 
-enum { UF_NONE, UF_GVAS, UF_JSON, UF_XML, UF_KV, UF_MSGPACK, UF_NRBF, UF_SQLITE, UF_BPLIST };
-enum { UC_GZIP = 1, UC_ZLIB, UC_B64, UC_LZ4, UC_LZS, UC_PREFIX, UC_UECHUNK, UC_XOR };
+enum { UF_NONE, UF_GVAS, UF_JSON, UF_XML, UF_KV, UF_MSGPACK, UF_NRBF, UF_SQLITE, UF_BPLIST, UF_GODOT, UF_GM, UF_PB };
+enum { UC_GZIP = 1, UC_ZLIB, UC_B64, UC_LZ4, UC_LZS, UC_PREFIX, UC_UECHUNK, UC_XOR, UC_ZSTD, UC_HEX };
 
 typedef struct {
     int kind;
@@ -35,15 +37,30 @@ typedef struct {
     const char *what;                    /* what the file is */
     const char *note;                    /* why it can't be edited here */
     size_t values;                       /* editable values */
+    int zip1;                            /* an entry of zip (index + 1) number zip1 - 1 of the scan; 0: a file of its own */
+    size_t zent;                         /* its entry in that zip */
 } ufile;
+
+/* a zip read: its entries are the scan's files first .. first + count - 1 (src: each entry's file, key "zip/name") */
+typedef struct {
+    uv_zip z;
+    const rd_file *src;
+    rd_file *vf;
+    size_t first, count;
+} uzip;
 
 typedef struct {
     rd_arena a;
     ufile *f;
     size_t nf;
+    uzip *zips;
+    size_t nz;
+    size_t zbytes;                       /* bytes of entries unpacked so far */
 } uscan;
 
 #define NODE_LIMIT 400000
+/* every way a text value is stored */
+#define STR_ENC(e) ((e) == UE_TEXT || (e) == UE_JSTR || (e) == UE_FSTR || (e) == UE_SOFT || (e) == UE_MPACK || (e) == UE_NRSTR || (e) == UE_SQL || (e) == UE_PAD4 || (e) == UE_REBUILD)
 
 /* ---------------------------------------------------------------- small helpers */
 static uint32_t crc32_of(const uint8_t *d, size_t n) {
@@ -163,7 +180,18 @@ static int meaningful(const uint8_t *d, size_t n) {
     if (n >= 4 && !memcmp(d, "GVAS", 4)) return 1;
     if (n > 18 && d[0] == 0x1f && d[1] == 0x8b) return 1;
     if (n > 6 && d[0] == 0x78 && ((d[0] << 8) | d[1]) % 31 == 0) return 1;
-    return printable(d, n) && (uv_looks_json(d, n) || uv_looks_xml(d, n) || uv_kv_count(d, n) >= 2);
+    if (printable(d, n) && (uv_looks_json(d, n) || uv_looks_xml(d, n) || uv_kv_count(d, n) >= 2)) return 1;
+    /* a binary format that reads whole (Godot Variants, GameMaker ds data, protobuf) */
+    rd_arena a;
+    rd_arena_init(&a);
+    utree t;
+    memset(&t, 0, sizeof t);
+    t.a = &a;
+    t.limit = 100000;
+    int ok = uv_read_godotvar(&t, d, n) == 0 || (memset(&t, 0, sizeof t), t.a = &a, t.limit = 100000, uv_read_gmds(&t, d, n) == 0) ||
+             (memset(&t, 0, sizeof t), t.a = &a, t.limit = 100000, uv_read_pb(&t, d, n) == 0);
+    rd_arena_free(&a);
+    return ok;
 }
 
 /* ---------------------------------------------------------------- LZ4 frames */
@@ -293,6 +321,7 @@ static int known_magic(const uint8_t *d, size_t n) {
     if (n >= 4 && d[0] == 0x04 && d[1] == 0x22 && d[2] == 0x4D && d[3] == 0x18) return 1;
     if (n >= 3 && d[0] == 0x1f && d[1] == 0x8b && d[2] == 8) return 1;
     if (n >= 8 && rd_le32(d) == 0x9E2A83C1u && rd_le32(d + 4) == 0) return 1;
+    if (n >= 8 && rd_le32(d) == 0xFD2FB528u) return 1;
     return 0;
 }
 
@@ -409,10 +438,11 @@ static int ue_chunks_encode(const uint8_t *c, size_t n, const ulayer *L, uint8_t
     return rc;
 }
 
-/* text hidden by XOR with one byte: the key that makes it a JSON or XML document */
-static int xor_key(const uint8_t *d, size_t n) {
-    if (n < 16 || printable(d, n < 256 ? n : 256)) return -1;
-    for (int k = 1; k < 256; k++) {
+/* text hidden by XOR with one byte: the next key from "from" that makes its start look like a JSON or XML document (a small
+ * key leaves the bytes looking like text, so that can't be ruled out first) */
+static int xor_key(const uint8_t *d, size_t n, int from) {
+    if (n < 16) return -1;
+    for (int k = from; k < 256; k++) {
         uint8_t c0 = d[0] ^ (uint8_t)k;
         if (c0 != '{' && c0 != '[' && c0 != '<') continue;
         size_t m = n < 512 ? n : 512;
@@ -422,6 +452,38 @@ static int xor_key(const uint8_t *d, size_t n) {
         return k;
     }
     return -1;
+}
+
+/* d XOR'd with key xk, only when that really reads as JSON or XML (zeros turned into text look like it); else NULL */
+static uint8_t *xor_apply(const uint8_t *d, size_t n, int xk) {
+    uint8_t *o = malloc(n);
+    if (!o) return NULL;
+    for (size_t i = 0; i < n; i++) o[i] = d[i] ^ (uint8_t)xk;
+    rd_arena ta;
+    rd_arena_init(&ta);
+    utree tt;
+    memset(&tt, 0, sizeof tt);
+    tt.a = &ta;
+    tt.limit = NODE_LIMIT;
+    int reads = (uv_looks_json(o, n) && uv_read_json(&tt, o, n) == 0) || (uv_looks_xml(o, n) && uv_read_xml(&tt, o, n) == 0);
+    rd_arena_free(&ta);
+    if (!reads) { free(o); return NULL; }
+    return o;
+}
+
+/* the first key that makes d JSON or XML: that key, with the text in *o (malloc'ed); -1 if none does */
+static int xor_find(const uint8_t *d, size_t n, uint8_t **o) {
+    for (int xk = xor_key(d, n, 1); xk > 0; xk = xor_key(d, n, xk + 1))
+        if ((*o = xor_apply(d, n, xk)) != NULL) return xk;
+    return -1;
+}
+
+/* the file starts like a long run of hex digits (cheap test before decoding) */
+static int hex_head(const uint8_t *d, size_t n) {
+    for (size_t i = 0; i < 24 && i < n; i++) if (!((d[i] >= '0' && d[i] <= '9') || (d[i] >= 'a' && d[i] <= 'f') || (d[i] >= 'A' && d[i] <= 'F'))) return 0;
+    size_t e = n;
+    if (d[e - 1] == '\n') e -= e > 1 && d[e - 2] == '\r' ? 2 : 1;       /* at most one line ending, after the digits */
+    return e && ((d[e - 1] >= '0' && d[e - 1] <= '9') || (d[e - 1] >= 'a' && d[e - 1] <= 'f') || (d[e - 1] >= 'A' && d[e - 1] <= 'F'));
 }
 
 static void unwrap(ufile *u) {
@@ -465,6 +527,17 @@ static void unwrap(ufile *u) {
             o = lz4_frame_decode(d, n, &on, &L);
             if (!o) break;
             L.kind = UC_LZ4;
+        } else if (n > 8 && (rd_le32(d) == 0xFD2FB528u || (rd_le32(d) & 0xFFFFFFF0u) == 0x184D2A50u)) {
+            int ck = 0;
+            o = uv_zstd_decode(d, n, &on, &ck);
+            if (!o) break;
+            L.kind = UC_ZSTD;
+            L.hdr = (size_t)ck;
+        } else if (n >= 24 && hex_head(d, n) && uv_gm_unhex(d, n, &o, &on, &L.line) == 0) {
+            /* GameMaker's ds_map_write / ds_list_write as hex text (kept in its case, and its line ending) */
+            L.kind = UC_HEX;
+            L.trail_nl = d[n - 1] == '\n';
+            L.crlf = L.trail_nl && n > 1 && d[n - 2] == '\r';
         } else if (printable(d, n) && !uv_looks_json(d, n) && !uv_looks_xml(d, n) &&
                    (o = uv_lzs_decode_b64(d, n, &on)) != NULL && on && uv_looks_json(o, on)) {
             /* LZString (RPG Maker MV's .rpgsave, many JavaScript game ports) */
@@ -472,16 +545,22 @@ static void unwrap(ufile *u) {
         } else if (printable(d, n) && !uv_looks_json(d, n) && !uv_looks_xml(d, n)) {
             free(o);
             o = b64_decode(d, n, &on, &L);
-            if (!o) break;
-            if (!meaningful(o, on)) { free(o); break; }
-            L.kind = UC_B64;
+            if (o && !meaningful(o, on)) { free(o); o = NULL; }
+            if (!o) {
+                /* not base64: a text a small XOR key left looking like text */
+                int xk = xor_find(d, n, &o);
+                if (xk < 0) break;
+                on = n;
+                L.kind = UC_XOR;
+                L.hdr = (size_t)xk;
+            } else L.kind = UC_B64;
         } else {
             /* a game's own header in front of a format this editor reads (kept, its length field updated) */
             size_t k = 0;
             if (!known_magic(d, n) && !uv_looks_json(d, n) && !uv_looks_xml(d, n))
                 for (size_t at = 1; at < 1024 && at + 16 < n && !k; at++)
                     if (known_magic(d + at, n - at) || (d[at] == 0x78 && zlib_to_end(d + at, n - at))) k = at;
-            int xk = k ? -1 : xor_key(d, n);
+            int xk = k ? -1 : xor_find(d, n, &o);
             if (k) {
                 o = malloc(n - k);
                 if (!o) break;
@@ -490,20 +569,7 @@ static void unwrap(ufile *u) {
                 L.kind = UC_PREFIX;
                 L.hdr = k;
             } else if (xk > 0) {
-                o = malloc(n);
-                if (!o) break;
-                for (size_t i = 0; i < n; i++) o[i] = d[i] ^ (uint8_t)xk;
                 on = n;
-                /* only when the text really reads as JSON or XML (zeros turned into text look like it) */
-                rd_arena ta;
-                rd_arena_init(&ta);
-                utree tt;
-                memset(&tt, 0, sizeof tt);
-                tt.a = &ta;
-                tt.limit = NODE_LIMIT;
-                int reads = (uv_looks_json(o, on) && uv_read_json(&tt, o, on) == 0) || (uv_looks_xml(o, on) && uv_read_xml(&tt, o, on) == 0);
-                rd_arena_free(&ta);
-                if (!reads) { free(o); break; }
                 L.kind = UC_XOR;
                 L.hdr = (size_t)xk;
             } else break;
@@ -522,7 +588,7 @@ static const char *layers_text(rd_arena *a, const ufile *u) {
     const char *s = "";
     for (int i = 0; i < u->nl; i++) {
         const char *k = u->layers[i].kind == UC_GZIP ? "gzip" : u->layers[i].kind == UC_ZLIB ? "zlib" : u->layers[i].kind == UC_LZ4 ? "LZ4" : u->layers[i].kind == UC_LZS ? "LZString" : u->layers[i].kind == UC_PREFIX ? "a header" :
-                        u->layers[i].kind == UC_UECHUNK ? "Unreal compression" : u->layers[i].kind == UC_XOR ? "XOR" : "base64";
+                        u->layers[i].kind == UC_UECHUNK ? "Unreal compression" : u->layers[i].kind == UC_ZSTD ? "Zstandard" : u->layers[i].kind == UC_HEX ? "hex text" : u->layers[i].kind == UC_XOR ? "XOR" : "base64";
         s = rd_printf(a, "%s%s%s", s, *s ? " + " : "", k);
     }
     return rd_printf(a, " (in %s)", s);
@@ -534,11 +600,12 @@ static void identify(rd_arena *a, ufile *u) {
     size_t n = u->len;
     static const uint8_t NRBF[] = {0x00, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     if (!n) { u->what = "Empty file"; return; }
-    if (n >= 4 && !memcmp(d, "PK\x03\x04", 4)) { u->what = "Zip archive"; u->note = "Files packed in a zip aren't read yet."; return; }
+    if (n >= 4 && !memcmp(d, "PK\x03\x04", 4)) { u->what = "Zip archive"; u->note = "The files in this zip couldn't be read (empty, damaged, ZIP64 or inside another zip)."; return; }
     if (n >= 16 && !memcmp(d, "SQLite format 3", 15)) { u->what = "SQLite database"; u->note = "Databases aren't read yet; Find a Value can still search it."; return; }
     if (n >= 8 && !memcmp(d, "bplist00", 8)) { u->what = "Binary property list"; u->note = "Binary plists aren't read yet."; return; }
     if (n >= sizeof NRBF && !memcmp(d, NRBF, sizeof NRBF)) { u->what = ".NET BinaryFormatter data (Unity)"; u->note = "Use Find a Value for its numbers."; return; }
-    if (n >= 4 && d[0] == 0x28 && d[1] == 0xB5 && d[2] == 0x2F && d[3] == 0xFD) { u->what = "Zstandard-compressed data"; u->note = "Zstandard isn't unpacked yet."; return; }
+    if (n >= 4 && !memcmp(d, "GDEC", 4)) { u->what = "Godot encrypted file"; u->note = "It's encrypted with the game's own key (a Godot export password), which this editor doesn't have, so it can't be read or changed."; return; }
+    if (n >= 4 && d[0] == 0x28 && d[1] == 0xB5 && d[2] == 0x2F && d[3] == 0xFD) { u->what = "Zstandard-compressed data"; u->note = "It couldn't be unpacked (damaged, too big, or made with a dictionary)."; return; }
     if (n >= 4 && d[0] == 0x04 && d[1] == 0x22 && d[2] == 0x4D && d[3] == 0x18) { u->what = "LZ4-compressed data"; u->note = "LZ4 isn't unpacked yet."; return; }
     if (n == 131072 && d[0] == 'M' && d[1] == 'C') {
         /* a PlayStation memory card image: its saves' product codes */
@@ -649,6 +716,7 @@ static void read_file(uscan *s, ufile *u) {
     }
     if (!u->fmt && !tried && uv_looks_json(d, n)) {
         if (uv_read_json(t, d, n) == 0) { u->fmt = UF_JSON; u->what = "JSON"; }
+        else if (printable(d, n) && uv_kv_count(d, n) >= 2) RESET();          /* an INI file that starts with "[Section]" */
         else { RESET(); u->what = "JSON"; u->note = "It couldn't be read: damaged, or nested deeper than this editor goes."; tried = 1; }
     }
     if (!u->fmt && !tried && uv_looks_xml(d, n)) {
@@ -676,11 +744,26 @@ static void read_file(uscan *s, ufile *u) {
         if (uv_read_nrbf(t, d, n) == 0) { u->fmt = UF_NRBF; u->what = t->detail ? rd_printf(&s->a, "Unity save (.NET BinaryFormatter, %s)", t->detail) : "Unity save (.NET BinaryFormatter)"; }
         else { RESET(); u->what = ".NET BinaryFormatter data (Unity)"; u->note = "Its layout couldn't be read; Find a Value can search it."; }
     }
+    if (!u->fmt && !tried && n >= 12 && !printable(d, n)) {
+        if (uv_read_godotvar(t, d, n) == 0) { u->fmt = UF_GODOT; u->what = rd_printf(&s->a, "Godot save (Variant data, %s)", t->engine); }
+        else {
+            RESET();
+            if (uv_read_gmds(t, d, n) == 0) { u->fmt = UF_GM; u->what = "GameMaker data (ds_map / ds_list)"; }
+            else RESET();
+        }
+    }
     if (!u->fmt && !tried && uv_looks_msgpack(d, n)) {
         if (uv_read_msgpack(t, d, n) == 0) { u->fmt = UF_MSGPACK; u->what = "MessagePack"; }
         else RESET();
     }
+    /* last: any bytes can be parsed as protobuf some way, so only what nothing else reads */
+    if (!u->fmt && !tried && n >= 8 && !u->what) {
+        RESET();
+        if (uv_read_pb(t, d, n) == 0) { u->fmt = UF_PB; u->what = "Protocol Buffers data (no schema: fields by number)"; }
+        else RESET();
+    }
     if (!u->fmt && !u->what) identify(&s->a, u);
+    if ((u->fmt == UF_KV || u->fmt == UF_JSON) && t->root) uv_gm_nest(t, t->root, 0);
     if (u->fmt && t->root) {
         un_hash_all(t->root, seed_of(u->src->key));
         u->values = count_values(t->root, 0);
@@ -689,21 +772,93 @@ static void read_file(uscan *s, ufile *u) {
 #undef RESET
 }
 
+static ufile *scan_push(uscan *s, size_t *cap) {
+    if (s->nf == *cap) {
+        ufile *nf = realloc(s->f, *cap * 2 * sizeof *nf);
+        if (!nf) return NULL;
+        s->f = nf;
+        *cap *= 2;
+    }
+    ufile *u = &s->f[s->nf++];
+    memset(u, 0, sizeof *u);
+    return u;
+}
+
+/* A zip as one file per entry (key "archive.zip/inner/name"): each is read like a file of its own. Entries that can't be
+ * read here (encrypted, another method, damaged) are listed and stay as they are. 1 expanded, 0 not a zip this reads,
+ * -1 out of memory. */
+static int zip_expand(uscan *s, size_t *cap, const rd_file *src) {
+    uv_zip z;
+    if (uv_zip_open(&z, src->data, src->len) < 0) return 0;
+    size_t cnt = 0;
+    for (size_t i = 0; i < z.ne; i++) cnt += !z.e[i].dir;
+    uzip *nz = cnt ? realloc(s->zips, (s->nz + 1) * sizeof *nz) : NULL;
+    rd_file *vf = nz ? calloc(cnt, sizeof *vf) : NULL;
+    if (!vf) { uv_zip_close(&z); return nz ? -1 : 0; }
+    s->zips = nz;
+    size_t zi = s->nz++;
+    s->zips[zi].z = z;
+    s->zips[zi].src = src;
+    s->zips[zi].vf = vf;
+    s->zips[zi].first = s->nf;
+    s->zips[zi].count = 0;
+    size_t k = 0;
+    for (size_t i = 0; i < z.ne; i++) {
+        const uv_zip_ent *e = &s->zips[zi].z.e[i];
+        if (e->dir) continue;
+        char *nm = rd_alloc(&s->a, e->name_len + 1);
+        if (nm) for (size_t q = 0; q < e->name_len; q++) nm[q] = (unsigned char)e->name[q] < 32 || e->name[q] == 127 ? '_' : (char)e->name[q];
+        vf[k].key = rd_printf(&s->a, "%s/%s", src->key, nm ? nm : "?");
+        ufile *u = scan_push(s, cap);
+        if (!u) return -1;
+        u->src = &vf[k];
+        u->zip1 = (int)zi + 1;
+        u->zent = i;
+        size_t got = 0;
+        uint8_t *data = e->plain && s->zbytes + e->usize <= 256u * 1024 * 1024 ? uv_zip_extract(&s->zips[zi].z, i, &got) : NULL;
+        s->zips[zi].count = ++k;
+        if (data) {
+            vf[k - 1].data = data;
+            vf[k - 1].len = got;
+            s->zbytes += got;
+            read_file(s, u);
+        } else {
+            vf[k - 1].len = e->usize;
+            u->what = e->flags & 1 ? "Encrypted zip entry" : e->plain ? "Zip entry that couldn't be unpacked" : "Zip entry with a compression this editor doesn't read";
+            u->note = "It stays in the zip as it is.";
+        }
+    }
+    return 1;
+}
+
+static void scan_free(uscan *s);
+
 static int scan(const rd_file *files, size_t n, uscan *s) {
     memset(s, 0, sizeof *s);
     rd_arena_init(&s->a);
-    s->f = calloc(n ? n : 1, sizeof *s->f);
-    if (!s->f) return -1;
-    s->nf = n;
+    size_t cap = n + 8;
+    s->f = calloc(cap, sizeof *s->f);
+    if (!s->f) { rd_arena_free(&s->a); return -1; }
     for (size_t i = 0; i < n; i++) {
-        s->f[i].src = &files[i];
-        read_file(s, &s->f[i]);
+        int zr = uv_zip_sig(files[i].data, files[i].len) ? zip_expand(s, &cap, &files[i]) : 0;
+        if (zr < 0) { scan_free(s); return -1; }
+        if (zr) continue;
+        ufile *u = scan_push(s, &cap);
+        if (!u) { scan_free(s); return -1; }
+        u->src = &files[i];
+        read_file(s, u);
     }
     return 0;
 }
 
 static void scan_free(uscan *s) {
     for (size_t i = 0; i < s->nf; i++) for (int k = 0; k < s->f[i].nowned; k++) free(s->f[i].owned[k]);
+    for (size_t i = 0; i < s->nz; i++) {
+        for (size_t k = 0; k < s->zips[i].count; k++) free(s->zips[i].vf[k].data);
+        free(s->zips[i].vf);
+        uv_zip_close(&s->zips[i].z);
+    }
+    free(s->zips);
     free(s->f);
     rd_arena_free(&s->a);
 }
@@ -1474,7 +1629,7 @@ static void add_cands(ucands *cs, unode *n, int file, const char *fkey, int dept
         if (c->kind == UN_OBJ || c->kind == UN_ARR) { add_cands(cs, c, file, fkey, depth + 1); continue; }
         int editable = (c->kind == UN_INT || c->kind == UN_FLOAT || c->kind == UN_BOOL) && c->enc != UE_NONE && !c->readonly;
         /* a name someone may want to change (the hero, a squad member, the save): a text field */
-        if (!editable && c->kind == UN_STR && !c->readonly && (c->enc == UE_TEXT || c->enc == UE_JSTR || c->enc == UE_FSTR || c->enc == UE_MPACK || c->enc == UE_NRSTR || c->enc == UE_SQL) && c->key &&
+        if (!editable && c->kind == UN_STR && !c->readonly && STR_ENC(c->enc) && c->enc != UE_SOFT && c->key &&
             c->str && strlen(c->str) <= 64 && !strchr(c->str, '/') && !strstr(c->str, "::")) {
             char kw[64];
             key_word(c->key, kw, sizeof kw);
@@ -1488,7 +1643,7 @@ static void add_cands(ucands *cs, unode *n, int file, const char *fkey, int dept
         int asset = 0;
         aref ar;
         if (!editable && cs->assets && c->kind == UN_STR && !c->readonly && c->str &&
-            (c->enc == UE_FSTR || c->enc == UE_SOFT || c->enc == UE_JSTR || c->enc == UE_TEXT || c->enc == UE_MPACK || c->enc == UE_NRSTR || c->enc == UE_SQL) && asset_ref(c->str, &ar))
+            STR_ENC(c->enc) && asset_ref(c->str, &ar))
             editable = asset = 1;
         if (!editable) continue;
         if (cs->n == cs->cap) {
@@ -1627,7 +1782,7 @@ int uv_inspect_lists(const rd_file *files, size_t n, const uv_meta *meta, gj_buf
     cs.assets = lists != NULL;
     size_t total_values = 0;
     for (size_t i = 0; i < s.nf; i++) {
-        if (s.f[i].fmt && s.f[i].tree.root) add_cands(&cs, s.f[i].tree.root, (int)i, files[i].key, 0);
+        if (s.f[i].fmt && s.f[i].tree.root) add_cands(&cs, s.f[i].tree.root, (int)i, s.f[i].src->key, 0);
         total_values += s.f[i].values;
     }
     /* game references: a choice of the game's assets of the same kind, or left to Save Data when there is none */
@@ -1711,8 +1866,8 @@ int uv_inspect_lists(const rd_file *files, size_t n, const uv_meta *meta, gj_buf
         for (size_t a = 0; a < k; a++) {
             if (!dupf || !dupf[a]) continue;
             char fb[48];
-            const char *bn = strrchr(files[sorted[a]->file].key, '/');
-            snprintf(fb, sizeof fb, "%s", bn ? bn + 1 : files[sorted[a]->file].key);
+            const char *bn = strrchr(s.f[sorted[a]->file].src->key, '/');
+            snprintf(fb, sizeof fb, "%s", bn ? bn + 1 : s.f[sorted[a]->file].src->key);
             char *dot = strrchr(fb, '.');
             if (dot && dot != fb) *dot = 0;
             char l2[64];
@@ -1769,7 +1924,7 @@ int uv_inspect_lists(const rd_file *files, size_t n, const uv_meta *meta, gj_buf
         commas(kb, sizeof kb, (u->src->len + 1023) / 1024);
         const char *v = u->fmt ? rd_printf(&s.a, "%s, %s values, %s KB", u->what, (commas(tv, sizeof tv, u->values), tv), kb)
                                : rd_printf(&s.a, "%s, %s KB%s%s", u->what ? u->what : "Unknown", kb, u->note ? ". " : "", u->note ? u->note : "");
-        info_row(about, &first, rd_printf(&s.a, "file%zu", i), files[i].key, v);
+        info_row(about, &first, rd_printf(&s.a, "file%zu", i), u->src->key, v);
     }
     if (s.nf > 24) info_row(about, &first, "more", "More Files", rd_printf(&s.a, "%zu more", s.nf - 24));
     gj_buf_puts(about, "]}");
@@ -1871,8 +2026,8 @@ int uv_browse(const rd_file *files, size_t n, const char *section, const char *p
         gj_buf_puts(out, "{\"sections\":[");
         for (size_t i = 0; i < s.nf; i++) {
             gj_buf_printf(out, "%s{\"hash\":\"%zu\",\"name\":\"", i ? "," : "", i);
-            gj_buf_esc(out, files[i].key);
-            gj_buf_printf(out, "\",\"bytes\":%zu,\"readOnly\":\"", files[i].len);
+            gj_buf_esc(out, s.f[i].src->key);
+            gj_buf_printf(out, "\",\"bytes\":%zu,\"readOnly\":\"", s.f[i].src->len);
             if (!s.f[i].fmt) gj_buf_esc(out, s.f[i].note ? s.f[i].note : "This file's layout isn't one this editor reads.");
             gj_buf_puts(out, "\"}");
         }
@@ -1958,7 +2113,10 @@ static int text_token(gj_buf *o, const unode *n, const uint8_t *content, int is_
     if (n->kind == UN_FLOAT) {
         if (n->expf) return gj_buf_printf(o, "%.17g", nv);
         char b[64];
-        snprintf(b, sizeof b, "%.*f", n->decimals ? n->decimals : 1, nv);
+        int dec = n->decimals ? n->decimals : 1;
+        snprintf(b, sizeof b, "%.*f", dec, nv);
+        /* a Godot value keeps all the digits it is given (0.75 stays 0.75 where 0.5 was written with one) */
+        while (n->bit && dec < 9 && fabs(strtod(b, NULL) - nv) > 1e-9 * (fabs(nv) + 1)) snprintf(b, sizeof b, "%.*f", ++dec, nv);
         int had_f = n->end > n->off && (content[n->end - 1] == 'f' || content[n->end - 1] == 'F');
         gj_buf_puts(o, b);
         if (had_f) gj_buf_putc(o, (char)content[n->end - 1]);
@@ -1966,6 +2124,17 @@ static int text_token(gj_buf *o, const unode *n, const uint8_t *content, int is_
     }
     if (n->kind == UN_STR && ns) {
         if (n->enc == UE_JSTR) { gj_buf_putc(o, '"'); gj_buf_esc(o, ns); return gj_buf_putc(o, '"'); }
+        if (n->quoted && n->bit) {                       /* a Godot string: escaped as Godot writes it */
+            gj_buf_putc(o, (char)n->quoted);
+            for (const char *p = ns; *p; p++) {
+                if (*p == (char)n->quoted || *p == '\\') { gj_buf_putc(o, '\\'); gj_buf_putc(o, *p); }
+                else if (*p == '\n') gj_buf_puts(o, "\\n");
+                else if (*p == '\t') gj_buf_puts(o, "\\t");
+                else if (*p == '\r') gj_buf_puts(o, "\\r");
+                else gj_buf_putc(o, *p);
+            }
+            return gj_buf_putc(o, (char)n->quoted);
+        }
         if (n->quoted) {
             gj_buf_putc(o, (char)n->quoted);
             for (const char *p = ns; *p; p++) { if (*p == (char)n->quoted || *p == '\\') gj_buf_putc(o, '\\'); gj_buf_putc(o, *p); }
@@ -2044,6 +2213,16 @@ static int rewrap(const ufile *u, const uint8_t *content, size_t clen, uint8_t *
             if (uv_lzs_encode_b64(cur, cl, &next, &nl) < 0) next = NULL;
         } else if (L->kind == UC_LZ4) {
             if (lz4_frame_encode(cur, cl, L, &next, &nl) < 0) next = NULL;
+        } else if (L->kind == UC_ZSTD) {
+            if (uv_zstd_encode(cur, cl, (int)L->hdr, &next, &nl) < 0) next = NULL;
+        } else if (L->kind == UC_HEX) {
+            gj_buf hb;
+            gj_buf_init(&hb);
+            uv_gm_hex(&hb, cur, cl, L->line);
+            if (L->trail_nl) { if (L->crlf) gj_buf_putc(&hb, '\r'); gj_buf_putc(&hb, '\n'); }
+            next = malloc(hb.len + 1);
+            if (next) { memcpy(next, hb.data, hb.len); nl = hb.len; }
+            gj_buf_free(&hb);
         } else if (L->kind == UC_B64) {
             int padded = L->in_len && memchr(L->in, '=', L->in_len) != NULL;
             if (!padded) padded = cl % 3 == 0;      /* no padding was needed before: keep writing none */
@@ -2167,7 +2346,7 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         size_t nw = 0;
         for (size_t i = 0; i < ne; i++) nw += ed[i].file == (int)f;
         if (!nw) continue;
-        if (!s.f[f].tree.root) { rc = rd_fail(err, err_sz, "stale_value: %s can't be read any more", files[f].key); break; }
+        if (!s.f[f].tree.root) { rc = rd_fail(err, err_sz, "stale_value: %s can't be read any more", s.f[f].src->key); break; }
         uint32_t *want = malloc(nw * sizeof *want);
         unode **found = calloc(nw, sizeof *found);
         size_t q = 0;
@@ -2190,6 +2369,10 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
     size_t *nsqled = calloc(s.nf + 1, sizeof *nsqled);
     if (!sqled || !nsqled) rc = rc ? rc : rd_fail(err, err_sz, "out_of_memory");
     struct { unode *host; int file; gj_edits e; } nest[16];
+    typedef struct { unode *host; int file; uv_redit *e; size_t n, cap; } rbl_t;     /* UE_REBUILD edits: a file's, or a hex value's */
+    rbl_t *rbl = calloc(ne + 1, sizeof *rbl);
+    size_t nrbl = 0;
+    if (!rbl) rc = rc ? rc : rd_fail(err, err_sz, "out_of_memory");
     size_t nnest = 0;
     int first = 1;
     for (size_t i = 0; i < ne && !rc; i++) {
@@ -2198,7 +2381,7 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         char lab[64];
         label_of(nd, lab, sizeof lab);
         int editable = (nd->kind == UN_INT || nd->kind == UN_FLOAT || nd->kind == UN_BOOL ||
-                        (nd->kind == UN_STR && (nd->enc == UE_TEXT || nd->enc == UE_JSTR || nd->enc == UE_FSTR || nd->enc == UE_SOFT || nd->enc == UE_MPACK || nd->enc == UE_NRSTR || nd->enc == UE_SQL))) &&
+                        (nd->kind == UN_STR && STR_ENC(nd->enc))) &&
                        nd->enc != UE_NONE && !nd->readonly;
         if (!editable) { rc = rd_fail(err, err_sz, "read_only: %s can't be changed", lab); break; }
         /* the new value */
@@ -2283,6 +2466,43 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
             else if (nd->kind == UN_FLOAT && !nd->expf) { stored = strtod(tok.data, NULL); }
             else if (nd->kind == UN_BOOL) stored = nb;
             gj_buf_free(&tok);
+            break;
+        }
+        case UE_PAD4: {
+            /* a Godot string: u32 length, the text, zeros to 4 bytes; the store_var frame's length around it follows */
+            size_t sl = ns ? strlen(ns) : 0;
+            if (!ns || sl > 1000000) { rc = rd_fail(err, err_sz, "bad_value: %s needs text (not too long)", lab); break; }
+            gj_buf fb;
+            gj_buf_init(&fb);
+            uint8_t l4[4] = {0};
+            rd_put32(l4, (uint32_t)sl);
+            gj_buf_put(&fb, l4, 4);
+            gj_buf_put(&fb, ns, sl);
+            for (size_t z = (4 - (sl & 3)) & 3; z; z--) gj_buf_putc(&fb, 0);
+            long long delta = (long long)fb.len - (long long)(nd->end - nd->off);
+            if (fix_sizes(nd, w, u->len, delta) < 0) rc = rd_fail(err, err_sz, "read_only: %s can't be changed", lab);
+            if (!rc && gj_edits_add(&ted[fidx], nd->off, nd->end, fb.data, fb.len) < 0) rc = rd_fail(err, err_sz, "out_of_memory");
+            gj_buf_free(&fb);
+            break;
+        }
+        case UE_REBUILD: {
+            /* protobuf / GameMaker values: collected, the file (or the hex text) is written again below */
+            if (nd->kind == UN_INT && fabs(nv) > 9.2e18) { rc = rd_fail(err, err_sz, "out_of_range: %s can't hold that", lab); break; }
+            if (nd->kind == UN_STR && (!ns || strlen(ns) > 1000000)) { rc = rd_fail(err, err_sz, "bad_value: %s needs text (not too long)", lab); break; }
+            unode *host = NULL;
+            for (unode *p2 = nd->parent; p2 && !host; p2 = p2->parent) if (p2->type && !strcmp(p2->type, "gmhex")) host = p2;
+            size_t h = 0;
+            while (h < nrbl && !(rbl[h].host == host && rbl[h].file == fidx)) h++;
+            if (h == nrbl) { rbl[nrbl].host = host; rbl[nrbl].file = fidx; nrbl++; }
+            if (rbl[h].n == rbl[h].cap) {
+                size_t nc = rbl[h].cap ? rbl[h].cap * 2 : 8;
+                uv_redit *ne2 = realloc(rbl[h].e, nc * sizeof *ne2);
+                if (!ne2) { rc = rd_fail(err, err_sz, "out_of_memory"); break; }
+                rbl[h].e = ne2;
+                rbl[h].cap = nc;
+            }
+            rbl[h].e[rbl[h].n++] = (uv_redit){nd, is_intbool ? nb : nv, ns};
+            if (nd->kind == UN_INT) stored = is_intbool ? nb : nearbyint(nv);
             break;
         }
         case UE_SQL: {
@@ -2385,8 +2605,35 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         }
         gj_edits_free(&nest[h].e);
     }
+    /* hex values (GameMaker ds data in a settings / JSON text): written again, as hex, in the token that holds them */
+    for (size_t h = 0; h < nrbl && !rc; h++) {
+        unode *host = rbl[h].host;
+        if (!host) continue;
+        ufile *u = &s.f[rbl[h].file];
+        size_t q = host->decimals ? 1 : 0;
+        uint8_t *bin = NULL;
+        size_t bn = 0;
+        int up = 0;
+        gj_buf nb2, hx;
+        gj_buf_init(&nb2);
+        gj_buf_init(&hx);
+        if (uv_gm_unhex(u->data + host->off + q, host->end - host->off - 2 * q, &bin, &bn, &up) < 0 || uv_gm_rebuild(host, bin, bn, rbl[h].e, rbl[h].n, &nb2) < 0)
+            rc = rd_fail(err, err_sz, "out_of_range: the value can't hold that");
+        else {
+            if (q) gj_buf_putc(&hx, (char)u->data[host->off]);
+            uv_gm_hex(&hx, (const uint8_t *)nb2.data, nb2.len, host->bit & 1);
+            if (q) gj_buf_putc(&hx, (char)u->data[host->off]);
+            if (gj_edits_add(&ted[rbl[h].file], host->off, host->end, hx.data, hx.len) < 0) rc = rd_fail(err, err_sz, "out_of_memory");
+        }
+        free(bin);
+        gj_buf_free(&nb2);
+        gj_buf_free(&hx);
+    }
     rd_file *o = calloc(s.nf + 1, sizeof *o);
+    uint8_t **zfin = calloc(s.nf + 1, sizeof *zfin);        /* changed zip entries' files, until their zip is made again */
+    size_t *zlen = calloc(s.nf + 1, sizeof *zlen);
     size_t no = 0;
+    if (!zfin || !zlen) rc = rc ? rc : rd_fail(err, err_sz, "out_of_memory");
     for (size_t fi = 0; fi < s.nf && !rc && o; fi++) {
         if (!work[fi]) continue;
         ufile *u = &s.f[fi];
@@ -2402,6 +2649,22 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
             work[fi] = content = t2;
             clen = n2;
         }
+        for (size_t h = 0; h < nrbl && !rc; h++) {
+            if (rbl[h].host || rbl[h].file != (int)fi) continue;
+            /* protobuf / GameMaker: the file written again from its tree (numbers in place are already in content) */
+            gj_buf nb2;
+            gj_buf_init(&nb2);
+            int r = u->fmt == UF_PB ? uv_pb_rebuild(u->tree.root, content, clen, rbl[h].e, rbl[h].n, &nb2) : u->fmt == UF_GM ? uv_gm_rebuild(u->tree.root, content, clen, rbl[h].e, rbl[h].n, &nb2) : -1;
+            if (r < 0 || !nb2.data) { gj_buf_free(&nb2); rc = rd_fail(err, err_sz, "out_of_range: the value can't hold that"); break; }
+            uint8_t *t2 = malloc(nb2.len + 1);
+            if (!t2) { gj_buf_free(&nb2); rc = rd_fail(err, err_sz, "out_of_memory"); break; }
+            memcpy(t2, nb2.data, nb2.len);
+            clen = nb2.len;
+            gj_buf_free(&nb2);
+            free(content);
+            work[fi] = content = t2;
+        }
+        if (rc) break;
         if (ted[fi].n) {
             uint8_t *t2 = NULL;
             size_t n2 = 0;
@@ -2413,19 +2676,64 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         uint8_t *final = NULL;
         size_t flen = 0;
         if (rewrap(u, content, clen, &final, &flen) < 0) { rc = rd_fail(err, err_sz, "out_of_memory"); break; }
+        if (u->zip1) { zfin[fi] = final; zlen[fi] = flen; continue; }        /* checked with its zip below */
         /* read it again: only the edited values may differ */
-        rd_file nf = {files[fi].key, final, flen};
+        rd_file nf = {u->src->key, final, flen};
         uscan s2;
         if (scan(&nf, 1, &s2) < 0) { free(final); rc = rd_fail(err, err_sz, "out_of_memory"); break; }
         const char *why = "the new file couldn't be read";
         int ok = s2.f[0].fmt == u->fmt && s2.f[0].tree.root && same_tree(u->tree.root, s2.f[0].tree.root, wants[fi], nwants[fi], 0, &why);
         scan_free(&s2);
-        if (!ok) { free(final); rc = rd_fail(err, err_sz, "verify_failed: %s: %s, nothing was written", files[fi].key, why); break; }
-        o[no].key = strdup(files[fi].key);
+        if (!ok) { free(final); rc = rd_fail(err, err_sz, "verify_failed: %s: %s, nothing was written", u->src->key, why); break; }
+        o[no].key = strdup(u->src->key);
         o[no].data = final;
         o[no].len = flen;
         no++;
     }
+    /* zips with changed entries: made again with the new files, read again, every entry compared */
+    for (size_t zi = 0; zi < s.nz && !rc && o; zi++) {
+        uzip *zp = &s.zips[zi];
+        const uint8_t **nd = calloc(zp->z.ne, sizeof *nd);
+        size_t *nl = calloc(zp->z.ne, sizeof *nl);
+        int any = 0;
+        for (size_t k = 0; nd && nl && k < zp->count; k++) {
+            size_t fi = zp->first + k;
+            if (!zfin[fi]) continue;
+            nd[s.f[fi].zent] = zfin[fi];
+            nl[s.f[fi].zent] = zlen[fi];
+            any = 1;
+        }
+        uint8_t *zb = NULL;
+        size_t zn = 0;
+        if (!nd || !nl) rc = rd_fail(err, err_sz, "out_of_memory");
+        else if (any && uv_zip_rebuild(&zp->z, nd, nl, &zb, &zn) < 0) rc = rd_fail(err, err_sz, "read_only: %s can't be packed again", zp->src->key);
+        else if (any) {
+            rd_file nf = {zp->src->key, zb, zn};
+            uscan s2;
+            const char *why = "the new zip couldn't be read";
+            int ok = 0;
+            if (scan(&nf, 1, &s2) < 0) { free(zb); rc = rd_fail(err, err_sz, "out_of_memory"); }
+            else {
+                ok = s2.nz == 1 && s2.zips[0].count == zp->count;
+                for (size_t k = 0; ok && k < zp->count; k++) {
+                    const ufile *a = &s.f[zp->first + k], *b = &s2.f[k];
+                    ok = b->fmt == a->fmt && b->zent == a->zent;
+                    if (ok && a->fmt) ok = b->tree.root && same_tree(a->tree.root, b->tree.root, wants[zp->first + k], nwants[zp->first + k], 0, &why);
+                    else if (ok) ok = a->src->len == b->src->len && (!a->src->data || (b->src->data && !memcmp(a->src->data, b->src->data, a->src->len)));
+                }
+                scan_free(&s2);
+                if (!ok) { free(zb); rc = rd_fail(err, err_sz, "verify_failed: %s: %s, nothing was written", zp->src->key, why); }
+                else { o[no].key = strdup(zp->src->key); o[no].data = zb; o[no].len = zn; no++; }
+            }
+        }
+        free(nd);
+        free(nl);
+    }
+    for (size_t i = 0; zfin && i < s.nf; i++) free(zfin[i]);
+    free(zfin);
+    free(zlen);
+    for (size_t i = 0; rbl && i < nrbl; i++) free(rbl[i].e);
+    free(rbl);
     for (size_t i = 0; sqled && i < s.nf; i++) free(sqled[i]);
     free(sqled);
     free(nsqled);
@@ -2479,7 +2787,7 @@ static void detail_leaves(const unode *n, int file, const char *const *skip, siz
         if (depth == 0 && skipped(c->key, skip, nskip)) continue;      /* only the element's own keys */
         if (c->kind == UN_OBJ || c->kind == UN_ARR) { detail_leaves(c, file, skip, nskip, kv, nkv, kl, nkl, o, nf, depth + 1); continue; }
         int num = (c->kind == UN_INT || c->kind == UN_FLOAT || c->kind == UN_BOOL) && c->enc != UE_NONE && !c->readonly;
-        int txt = c->kind == UN_STR && !c->readonly && (c->enc == UE_FSTR || c->enc == UE_TEXT || c->enc == UE_JSTR || c->enc == UE_SOFT || c->enc == UE_MPACK || c->enc == UE_NRSTR || c->enc == UE_SQL);
+        int txt = c->kind == UN_STR && !c->readonly && STR_ENC(c->enc);
         if (!num && !txt) continue;
         ucand u;
         memset(&u, 0, sizeof u);
