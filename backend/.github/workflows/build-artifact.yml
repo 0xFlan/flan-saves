@@ -1,0 +1,104 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing tag to publish (optional)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        # The PS5 SDK's bin/clang etc. are wrappers that delegate to host
+        # LLVM via prospero-llvm-config (which probes for llvm-config-15..21
+        # in PATH). So the runner DOES need llvm/clang/lld installed — but
+        # use versioned package names (clang-18, llvm-18, lld-18) because
+        # the unversioned `clang` meta-package isn't in the default apt
+        # sources of catthehacker/ubuntu:act-latest.
+        run: |
+          APT=apt-get
+          if [ "$(id -u)" -ne 0 ]; then APT="sudo apt-get"; fi
+          $APT update -qq
+          $APT install -y --no-install-recommends \
+              xxd unzip ca-certificates curl \
+              clang-18 llvm-18 lld-18
+
+      - name: Build PS5 Payload SDK from source
+        run: |
+          git clone https://github.com/ps5-payload-dev/sdk.git /tmp/ps5-sdk-src
+          git -C /tmp/ps5-sdk-src checkout --detach dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+          make -C /tmp/ps5-sdk-src DESTDIR=/tmp/ps5-payload-sdk install
+
+      - name: Build
+        run: make PS5_PAYLOAD_SDK=/tmp/ps5-payload-sdk
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: garlic-savemgr
+          path: garlic-savemgr.elf
+        continue-on-error: true
+
+      - name: Create release (on tag push or request)
+        if: ${{ startsWith(github.ref, 'refs/tags/') || github.event.inputs.release_tag != '' }}
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          TAG=""
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then TAG="${GITHUB_REF#refs/tags/}"; fi
+          TAG="${TAG:-${{ github.event.inputs.release_tag }}}"
+          API="${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}"
+          if [ "$GITHUB_SERVER_URL" = "https://github.com" ]; then
+              API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          fi
+
+          if [ "$GITHUB_SERVER_URL" = "https://github.com" ]; then
+              export GH_TOKEN="$TOKEN"
+              if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                  gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                      --title "$TAG" --target "$GITHUB_SHA" --notes ""
+              fi
+              gh release delete-asset "$TAG" garlic-savemgr.elf \
+                  --repo "$GITHUB_REPOSITORY" --yes || true
+              gh release upload "$TAG" garlic-savemgr.elf \
+                  --repo "$GITHUB_REPOSITORY" --clobber
+          else
+              # Re-use existing release for the tag if present, else create one.
+              REL_ID=$(curl -fsS -H "Authorization: token $TOKEN" \
+                  "$API/releases/tags/$TAG" 2>/dev/null \
+                  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",""))' \
+                  2>/dev/null || true)
+              if [ -z "${REL_ID:-}" ]; then
+                  REL_ID=$(curl -fsS -X POST -H "Authorization: token $TOKEN" \
+                      -H "Content-Type: application/json" \
+                      -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"target_commitish\":\"$GITHUB_SHA\"}" \
+                      "$API/releases" \
+                      | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+              fi
+
+              # Overwrite the asset if it already exists, then upload.
+              curl -fsS -H "Authorization: token $TOKEN" "$API/releases/$REL_ID/assets" \
+                  | python3 -c 'import json,sys; [print(a["id"]) for a in json.load(sys.stdin) if a["name"]=="garlic-savemgr.elf"]' \
+                  | while read aid; do
+                      [ -n "$aid" ] && curl -fsS -X DELETE -H "Authorization: token $TOKEN" \
+                          "$API/releases/$REL_ID/assets/$aid"
+                    done
+              curl -fsS -X POST -H "Authorization: token $TOKEN" \
+                  -F "attachment=@garlic-savemgr.elf" \
+                  "$API/releases/$REL_ID/assets?name=garlic-savemgr.elf"
+          fi

@@ -1,0 +1,313 @@
+// Host preview: runs the real editor with a mock backend, replays a script
+// of button presses and writes frames to PPM for visual review.
+//   preview FONT_DIR OUT_DIR
+#include "../../ui/host/host_support.hpp"
+#include "../src/editor.hpp"
+#include "../src/looks_ui.hpp"
+#include "../src/picker_ui.hpp"
+#include <cstring>
+
+namespace se { void mock_set_offline(bool); }
+using namespace se;
+
+namespace
+{
+Job g_job;
+bool g_has_job = false;
+bool submit(const Job &job) { if (g_has_job) return false; g_job = job; g_has_job = true; return true; }
+bool poll(JobResult &r)
+{
+    if (!g_has_job) return false;
+    run_job(g_job, r, nullptr);
+    g_has_job = false;
+    return true;
+}
+void play(ps5ui::Cue) {}
+void progress(char *out, int) { out[0] = '\0'; }
+}
+
+// A demo catalog for the picker preview: Jason's people looks, multi-select.
+namespace picker_demo
+{
+bool sel[2000];
+const char *title(void *) { return "Demo Catalog"; }
+int tabs(void *) { return 2; }
+const char *tab_name(void *, int t) { return t ? "Story Cast" : "People"; }
+int idx(int t, int i)
+{
+    int n = 0, k = 0;
+    const LookInfo *all = look_catalog(1, &n);
+    for (int q = 0; q < n; ++q)
+        if ((all[q].flags & kLookGen) && ((all[q].flags & kLookPeople) ? t == 0 : t == 1) && k++ == i) return q;
+    return 0;
+}
+int count(void *, int t)
+{
+    int n = 0, k = 0;
+    const LookInfo *all = look_catalog(1, &n);
+    for (int q = 0; q < n; ++q) k += (all[q].flags & kLookGen) && ((all[q].flags & kLookPeople) ? t == 0 : t == 1);
+    return k;
+}
+const char *label(void *, int t, int i) { int n; return look_catalog(1, &n)[idx(t, i)].name; }
+const char *value(void *, int t, int i) { return sel[idx(t, i)] ? "Selected" : ""; }
+bool on(void *, int t, int i) { return sel[idx(t, i)]; }
+void toggle(void *, int t, int i) { sel[idx(t, i)] = !sel[idx(t, i)]; }
+void details(void *, int t, int i, char *title, int cap, char lines[6][96], int *nl, char *note, int ncap)
+{
+    int n; const LookInfo &l = look_catalog(1, &n)[idx(t, i)];
+    std::snprintf(title, cap, "%s", l.name);
+    std::snprintf(lines[0], 96, "Face pieces|%d", l.face);
+    std::snprintf(lines[1], 96, "Hair|%s", l.hair[0] ? l.hair : "Included");
+    *nl = 2;
+    std::snprintf(note, ncap, "A demo of the catalog browser.");
+}
+void footer(void *, char *out, int cap) { int k = 0; for (bool b : sel) k += b; std::snprintf(out, cap, "%d selected", k); }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 3) { std::fprintf(stderr, "usage: preview FONT_DIR OUT_DIR\n"); return 2; }
+    ps5ui_host::load_fonts(argv[1]);
+    ps5ui::Surface bg, s;
+    ps5ui::surface_alloc(bg, 1920, 1080);
+    ps5ui::surface_alloc(s, 1920, 1080);
+    ps5ui::render_background(bg);
+    editor_init(Platform{play, submit, poll, progress});
+
+    struct Step { unsigned button; const char *shot; };
+    // Each step: press a button, then settle ~0.6 s; optional screenshot.
+    const Step script[] = {
+        {0, "01-saves"},
+        {kBtnRight, "02-saves-pane"},
+        {kBtnDown, nullptr},
+        {kBtnCross, "03-editor-money-nav"},
+        {kBtnRight, "04-money-pane"},
+        {kBtnCross, "05-number-editor"},
+        {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnRight, nullptr}, {kBtnUp, "06-number-edited"},
+        {kBtnCross, "07-money-edited"},
+        {kBtnLeft, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "08-health"},
+        {kBtnDown, nullptr}, {kBtnCross, "09-armour-on"},
+        {kBtnLeft, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "10-cheats"},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "11-cheats-scrolled"},
+        {kBtnLeft, nullptr}, {kBtnDown, nullptr}, {kBtnRight, nullptr}, {kBtnCross, "12-time-choice"},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "13-time-set"},
+        {kBtnLeft, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "14-backups"},
+        {kBtnLeft, nullptr}, {kBtnCircle, "15-discard-dialog"},
+        {kBtnRight, nullptr}, {kBtnCross, nullptr},
+        {kBtnTriangle, "16-saved-toast"},
+        {kBtnLeft, nullptr}, {kBtnLeft, nullptr}, {kBtnCircle, "17-back-home"},
+        {kBtnLeft, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "18-ror-saves"},
+        {kBtnCross, "19-unsupported"},
+    };
+    const Step stats_script[] = {
+        {0, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr},         // open Autosave
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},    // Money -> Stats
+        {kBtnRight, "s1-stats-top"},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, "s2-stats-skills"},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "s3-stats-time"},
+        {kBtnCross, "s4-stats-number"},
+        {kBtnUp, nullptr}, {kBtnCross, "s5-stats-edited"},
+    };
+    const Step world_script[] = {
+        {0, nullptr}, {kBtnRight, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnCross, nullptr},                                   // open Story Save 4
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnRight, nullptr}, {kBtnDown, "w1-world"},
+        {kBtnCross, "w2-map-on"}, {kBtnDown, nullptr}, {kBtnCross, "w3-leave-choice"},
+    };
+    const Step items_script[] = {
+        {0, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr},                     // open Autosave
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnRight, nullptr},                // Weapons and Items
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "i1-ammo"},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "i3-missing-lucia"},
+        {kBtnCross, "i4-missing-on"},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "i5-missing-jason"},
+        {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr},
+        {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr},
+        {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr},
+        {kBtnLeft, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnRight, nullptr}, // Cheats
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, "i2-cheat-code"},
+    };
+    const Step looks_script[] = {
+        {0, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr},                     // open Autosave
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "l1-looks-pane"},
+        {kBtnDown, nullptr}, {kBtnCross, "l2-browser"},
+        {kBtnRight, nullptr}, {kBtnRight, "l3-browser-mandy"},
+        {kBtnR1, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "l4-story-cast"},
+        {kBtnR1, "l5-people"},
+        {kBtnL1, nullptr}, {kBtnL1, nullptr}, {kBtnRight, nullptr}, {kBtnCross, "l6-sheet"},
+        {kBtnUp, nullptr}, {kBtnCross, "l7-sheet-toggle"}, {kBtnDown, nullptr}, {kBtnCross, "l8-picked"},
+    };
+    const Step money_script[] = {
+        {0, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnRight, "m1-money"},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "m2-stacks-on"}, {kBtnDown, "m3-repair"},
+    };
+    if (argc > 3 && std::strcmp(argv[3], "picker") == 0)
+    {
+        PickerProvider pv{};
+        pv.title = picker_demo::title; pv.tab_count = picker_demo::tabs; pv.tab_name = picker_demo::tab_name;
+        pv.count = picker_demo::count; pv.label = picker_demo::label; pv.value = picker_demo::value;
+        pv.on = picker_demo::on; pv.toggle = picker_demo::toggle; pv.details = picker_demo::details; pv.footer = picker_demo::footer;
+        // open an editor first (the picker draws on the editor page)
+        const unsigned open_steps[] = {0, kBtnRight, kBtnCross};
+        for (unsigned b : open_steps) { editor_input(b); for (int i = 0; i < 36; ++i) editor_update(1.0f / 60.0f); }
+        picker_open(pv, nullptr, nullptr);
+        const struct { unsigned b; const char *shot; } ps[] = {
+            {0, "p1-list"}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "p2-selected"},
+            {kBtnTriangle, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "p3-keyboard"},
+            {kBtnR2, "p4-filtered"}, {kBtnR1, "p5-tab2"}};
+        char path2[1024];
+        for (auto &st : ps)
+        {
+            editor_input(st.b);
+            for (int i = 0; i < 30; ++i) editor_update(1.0f / 60.0f);
+            if (st.shot) { editor_draw(s, bg); std::snprintf(path2, sizeof path2, "%s/%s.ppm", argv[2], st.shot); ps5ui_host::write_ppm(path2, s); }
+        }
+        return 0;
+    }
+    const Step notes_script[] = {
+        {0, nullptr}, {kBtnRight, nullptr}, {kBtnTriangle, "n1-note-keyboard"}, {kBtnCross, nullptr}, {kBtnRight, nullptr},
+        {kBtnCross, nullptr}, {kBtnTriangle, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnR2, "n2-noted"},
+    };
+    const Step ron_script[] = {
+        {0, "r0-home"}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnRight, "r1-ron"},
+        {kBtnDown, nullptr}, {kBtnCross, "r2-enum"}, {kBtnDown, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnCross, "r3-edited"},
+    };
+    const Step dd2_script[] = {
+        {0, nullptr}, {kBtnRight, nullptr}, {kBtnCross, "d0-groups"}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnRight, "d1-skills"}, {kBtnCross, "d2-skill-picker"}, {kBtnDown, nullptr}, {kBtnCross, "d3-picked"},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "d4-augment-picker"},
+        {kBtnR1, "d5-augment-tab2"}, {kBtnCircle, nullptr}, {kBtnLeft, nullptr}, {kBtnUp, nullptr}, {kBtnUp, nullptr}, {kBtnRight, "d6-vocation"},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "d7-vocation-picker"},
+    };
+    const Step uv_script[] = {
+        {0, nullptr}, {kBtnRight, nullptr}, {kBtnCross, "u0-suggested"}, {kBtnRight, "u1-suggested-pane"}, {kBtnLeft, nullptr},
+        {kBtnDown, nullptr}, {kBtnRight, "u2-inventory"}, {kBtnLeft, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "u3-about"}, {kBtnLeft, nullptr}, {kBtnDown, nullptr},
+        {kBtnRight, "u4-savedata"}, {kBtnCross, "u5-files"}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "u6-file-root"},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "u7-level-number"}, {kBtnUp, nullptr}, {kBtnCross, "u8-staged"},
+        {kBtnCircle, "u9-savedata-pane"},
+    };
+    const Step uvs_script[] = {
+        {0, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "s0-character"},
+        {kBtnCross, "s1-keyboard"}, {kBtnCross, nullptr}, {kBtnCross, nullptr}, {kBtnR2, "s2-typed"}, {kBtnOptions, "s3-done"},
+    };
+    const Step about_script[] = {
+        {0, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "a0-about-nav"},
+        {kBtnRight, "a1-about-pane"},
+    };
+    const Step guns_script[] = {
+        {0, "g0-home"}, {kBtnDown, nullptr}, {kBtnRight, "g0-pane"}, {kBtnCross, "g0-open"}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnRight, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "g1-guns-rows"}, {kBtnCross, "g2-guns-picker"},
+        {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "g3-picked"}, {kBtnR1, "g4-jason"},
+        {kBtnCircle, "g5-pane"},
+    };
+    const Step body_script[] = {
+        {0, nullptr}, {kBtnDown, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnRight, "b1-body"}, {kBtnCross, "b2-skills-number"}, {kBtnTriangle, nullptr}, {kBtnCross, "b3-edited"},
+    };
+    const Step wd_script[] = {
+        {0, nullptr}, {kBtnDown, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "w0-nav"}, {kBtnRight, "w1-pane"}, {kBtnCross, "w2-clothes"},
+        {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "w3-picked"}, {kBtnR1, "w4-bottoms"}, {kBtnL1, nullptr}, {kBtnL1, "w4b-other"},
+        {kBtnCircle, "w5-pane"}, {kBtnDown, nullptr}, {kBtnCross, "w6-all"}, {kBtnDown, nullptr}, {kBtnCross, "w7-outfits"},
+        {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "w8-outfits-full"},
+        {kBtnCircle, "w9-pane"}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "w10-salon-row"},
+        {kBtnCross, "w11-salon"}, {kBtnCross, "w12-natural"}, {kBtnCircle, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "w13-shop"},
+        {kBtnCross, nullptr}, {kBtnCircle, "w14-pane"},
+    };
+    const Step gar_script[] = {
+        {0, nullptr}, {kBtnDown, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "c0-nav"}, {kBtnRight, "c1-pane"},
+        {kBtnCross, "c2-add"}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr},
+        {kBtnCross, "c3-picked"}, {kBtnR1, nullptr}, {kBtnR1, "c4-editions"}, {kBtnCircle, nullptr}, {kBtnDown, nullptr},
+        {kBtnCross, "c5-props"}, {kBtnDown, nullptr}, {kBtnCross, "c6-given"}, {kBtnCircle, nullptr}, {kBtnDown, nullptr},
+        {kBtnCross, "c7-vehicles"}, {kBtnCross, "c8-remove"}, {kBtnCircle, "c9-pane"},
+    };
+    const Step cmp_script[] = {
+        {0, nullptr}, {kBtnDown, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "p0-nav"},
+        {kBtnRight, "p1-pane"}, {kBtnDown, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnCross, "p2-picked"},
+    };
+    const Step wx_script[] = {
+        {0, nullptr}, {kBtnDown, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, "x0-nav"}, {kBtnRight, "x1-pane"}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "x2-pane"}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnCross, "x3-contacts"}, {kBtnCross, nullptr}, {kBtnR1, nullptr}, {kBtnCross, "x4-added"}, {kBtnCircle, nullptr},
+        {kBtnDown, nullptr}, {kBtnCross, "x5-teleport"}, {kBtnDown, nullptr}, {kBtnCross, "x6-picked"}, {kBtnCircle, "x7-pane"},
+    };
+    const Step raw_script[] = {
+        {0, "s-home"}, {kBtnDown, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, "s0-nav"}, {kBtnRight, "s1-pane"}, {kBtnCross, "s2-sections"}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnCross, "s3-node"}, {kBtnDown, nullptr},
+        {kBtnCross, "s4-deeper"}, {kBtnDown, nullptr}, {kBtnCross, "s5-picked"}, {kBtnCircle, nullptr}, {kBtnCircle, "s6-pane"},
+    };
+    const bool raw_mode = argc > 3 && std::strcmp(argv[3], "raw") == 0;
+    const bool wx_mode = argc > 3 && std::strcmp(argv[3], "worldx") == 0;
+    const bool cmp_mode = argc > 3 && std::strcmp(argv[3], "completion") == 0;
+    const bool gar_mode = argc > 3 && std::strcmp(argv[3], "garage") == 0;
+    const bool wd_mode = argc > 3 && std::strcmp(argv[3], "wardrobe") == 0;
+    const bool body_mode = argc > 3 && std::strcmp(argv[3], "body") == 0;
+    const bool guns_mode = argc > 3 && std::strcmp(argv[3], "guns") == 0;
+    const bool ron_mode = argc > 3 && std::strcmp(argv[3], "ron") == 0;
+    const bool dd2_mode = argc > 3 && std::strcmp(argv[3], "dd2") == 0;
+    const bool uv_mode = argc > 3 && std::strcmp(argv[3], "uv") == 0;
+    const bool about_mode = argc > 3 && std::strcmp(argv[3], "about") == 0;
+    const bool uvs_mode = argc > 3 && std::strcmp(argv[3], "uvs") == 0;
+    const bool notes_mode = argc > 3 && std::strcmp(argv[3], "notes") == 0;
+    const bool money_mode = argc > 3 && std::strcmp(argv[3], "money") == 0;
+    const bool looks_mode = argc > 3 && std::strcmp(argv[3], "looks") == 0;
+    const bool stats_mode = argc > 3 && std::strcmp(argv[3], "stats") == 0;
+    const bool world_mode = argc > 3 && std::strcmp(argv[3], "world") == 0;
+    const bool items_mode = argc > 3 && std::strcmp(argv[3], "items") == 0;
+    const Step *steps = raw_mode ? raw_script : wx_mode ? wx_script : cmp_mode ? cmp_script : gar_mode ? gar_script : wd_mode ? wd_script : body_mode ? body_script : guns_mode ? guns_script : about_mode ? about_script : uvs_mode ? uvs_script : uv_mode ? uv_script : dd2_mode ? dd2_script : ron_mode ? ron_script : notes_mode ? notes_script : money_mode ? money_script : looks_mode ? looks_script : items_mode ? items_script : world_mode ? world_script : (stats_mode ? stats_script : script);
+    const int nsteps = raw_mode ? static_cast<int>(sizeof raw_script / sizeof raw_script[0])
+                     : wx_mode ? static_cast<int>(sizeof wx_script / sizeof wx_script[0])
+                     : cmp_mode ? static_cast<int>(sizeof cmp_script / sizeof cmp_script[0])
+                     : gar_mode ? static_cast<int>(sizeof gar_script / sizeof gar_script[0])
+                     : wd_mode ? static_cast<int>(sizeof wd_script / sizeof wd_script[0])
+                     : body_mode ? static_cast<int>(sizeof body_script / sizeof body_script[0])
+                     : guns_mode ? static_cast<int>(sizeof guns_script / sizeof guns_script[0])
+                     : about_mode ? static_cast<int>(sizeof about_script / sizeof about_script[0])
+                     : uvs_mode ? static_cast<int>(sizeof uvs_script / sizeof uvs_script[0])
+                     : uv_mode ? static_cast<int>(sizeof uv_script / sizeof uv_script[0])
+                     : dd2_mode ? static_cast<int>(sizeof dd2_script / sizeof dd2_script[0])
+                     : ron_mode ? static_cast<int>(sizeof ron_script / sizeof ron_script[0])
+                     : notes_mode ? static_cast<int>(sizeof notes_script / sizeof notes_script[0])
+                     : money_mode ? static_cast<int>(sizeof money_script / sizeof money_script[0])
+                     : looks_mode ? static_cast<int>(sizeof looks_script / sizeof looks_script[0])
+                     : items_mode ? static_cast<int>(sizeof items_script / sizeof items_script[0])
+                     : world_mode ? static_cast<int>(sizeof world_script / sizeof world_script[0])
+                     : stats_mode ? static_cast<int>(sizeof stats_script / sizeof stats_script[0])
+                                  : static_cast<int>(sizeof script / sizeof script[0]);
+    char path[1024];
+    int frame = 0;
+    for (int si = 0; si < nsteps; ++si)
+    {
+        const Step &step = steps[si];
+        editor_input(step.button);
+        for (int i = 0; i < 36; ++i) editor_update(1.0f / 60.0f);
+        ++frame;
+        if (step.shot)
+        {
+            editor_draw(s, bg);
+            std::snprintf(path, sizeof path, "%s/%s.ppm", argv[2], step.shot);
+            ps5ui_host::write_ppm(path, s);
+        }
+    }
+    // Mid-transition and busy frames for motion review.
+    return 0;
+}

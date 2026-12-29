@@ -1,0 +1,228 @@
+#include <cstdlib>
+// Mock SaveMgr for host previews. Save names mirror the console's real list
+// (2026-12-25); GTA VI values are samples.
+#include "../src/backend.hpp"
+#include "../src/util.hpp"
+#include <cstdio>
+#include <cstring>
+
+namespace se
+{
+namespace
+{
+struct MockSave { const char *title_id, *title_name, *save_name; bool backup; };
+const MockSave kSaves[] = {
+    {"PPSA18605", "Ready or Not", "sdimg_MissionPresets", false},
+    {"PPSA18605", "Ready or Not", "sdimg_Achievements", false},
+    {"PPSA18605", "Ready or Not", "sdimg_MetaGameProfile", false},
+    {"PPSA18605", "Ready or Not", "sdimg_GameUserSettings", false},
+    {"PPSA18605", "Ready or Not", "sdimg_LevelStats", false},
+    {"PPSA18605", "Ready or Not", "sdimg_CommanderSlot002", false},
+    {"PPSA18605", "Ready or Not", "sdimg_CommanderSlot002LevelStats", false},
+    {"PPSA18605", "Ready or Not", "sdimg_SessionData", false},
+    {"PPSA18605", "Ready or Not", "sdimg_sce_bu_CommanderSlot002", true},
+    {"PPSA01547", "Grand Theft Auto VI", "sdimg_SAVEDATAPlayer", false},
+    {"PPSA01547", "Grand Theft Auto VI", "sdimg_SAVEDATASettingsProfileSettings", false},
+    {"PPSA01547", "Grand Theft Auto VI", "sdimg_SAVEDATASARC0000", false},
+    {"PPSA01547", "Grand Theft Auto VI", "sdimg_sce_sdmemory", false}, // Autosave
+    {"PPSA01547", "Grand Theft Auto VI", "sdimg_SAVEDATASARC0001", false},
+    {"PPSA01547", "Grand Theft Auto VI", "sdimg_SAVEDATASARC0002", false},
+    {"PPSA01547", "Grand Theft Auto VI", "sdimg_SAVEDATASARC0003", false},
+    {"PPSA09663", "Dragon's Dogma 2", "sdimg_SAVESERVICE-LINE-0--1", false},
+    {"PPSA09663", "Dragon's Dogma 2", "sdimg_SAVESERVICE-LINE-0-1Slot", false},
+    {"PPSA09663", "Dragon's Dogma 2", "sdimg_SAVESERVICE-LINE-0-4Slot", false},
+    {"PPSA09663", "Dragon's Dogma 2", "sdimg_SAVESERVICE-LINE-0-0", false},
+};
+bool g_mounted = false;
+bool g_offline = false;
+int g_applies = 0;
+} // namespace
+
+void mock_set_offline(bool offline) { g_offline = offline; }
+
+bool api_list_saves(SaveList &out)
+{
+    out = SaveList{};
+    if (g_offline) return false;
+    out.online = true;
+    int i = 0;
+    for (const MockSave &m : kSaves)
+    {
+        SaveEntry &e = out.items[out.count++];
+        copy_text(e.title_id, sizeof e.title_id, m.title_id);
+        copy_text(e.title_name, sizeof e.title_name, m.title_name);
+        copy_text(e.save_name, sizeof e.save_name, m.save_name);
+        e.backup = m.backup;
+        e.list_index = i++;
+    }
+    return true;
+}
+bool api_status(bool *mounted) { *mounted = g_mounted; return !g_offline; }
+bool api_mount(int, char *, int) { g_mounted = true; return true; }
+bool api_unmount(char *, int) { g_mounted = false; return true; }
+
+bool api_gta_inspect(GtaState &state, char *error, int capacity)
+{
+    // Prefer a real inspect captured with backend/tests/g6tool when present.
+    if (std::FILE *f = std::fopen("/tmp/flan-saves/g6/insp.json", "rb"))
+    {
+        static char real[1048576];
+        const int n = static_cast<int>(std::fread(real, 1, sizeof real - 1, f));
+        std::fclose(f);
+        real[n] = 0;
+        if (n > 0 && gta_parse_inspect(real, n, state)) return true;
+    }
+    char body[4096];
+    int n = std::snprintf(body, sizeof body,
+        "{\"ok\":true,\"selected\":\"SARC0000\",\"money\":{\"items\":["
+        "{\"inv\":0,\"idx\":3,\"kind\":\"cash\",\"value\":%d,\"max\":9999999},"
+        "{\"inv\":0,\"idx\":7,\"kind\":\"bank\",\"value\":2480310,\"max\":999999999},"
+        "{\"inv\":1,\"idx\":2,\"kind\":\"savings\",\"value\":0,\"max\":50000000},"
+        "{\"inv\":1,\"idx\":9,\"kind\":\"stash\",\"value\":15000,\"max\":250000}]},"
+        "\"cheats\":{\"list\":[{\"unlock\":\"7f287fc1\",\"unlocked\":true},{\"unlock\":\"aa4633e9\",\"unlocked\":true}]},"
+        "\"world\":{\"clock\":{\"hour\":14,\"minute\":35,\"second\":0,\"day\":12,\"month\":6,\"year\":2026},"
+        "\"health\":180.0,\"healthMax\":250.0,\"armour\":40,\"armourMax\":100}}",
+        g_applies ? 9999999 : 48250);
+    if (!gta_parse_inspect(body, n, state)) { copy_text(error, capacity, "parse"); return false; }
+    return true;
+}
+bool api_gta_stat_present(const char *base, const char *, const char *owner)
+{
+    return !(std::strcmp(base, "buffs_stamina") == 0 && std::strcmp(owner, "jason") == 0);
+}
+bool api_gta_apply(const char *body, char *message, int capacity)
+{
+    std::fprintf(stderr, "[mock] apply %s\n", body);
+    ++g_applies;
+    message[0] = '\0';
+    (void)capacity;
+    return true;
+}
+bool api_gta_snapshots(SnapshotList &out)
+{
+    const char *body = "{\"ok\":true,\"save_name\":\"sdimg_SAVEDATASARC0000\",\"snapshots\":["
+        "{\"id\":\"20261225-184600\",\"file\":\"SARC0000\",\"label\":\"save-editor\",\"bytes\":812345,\"created\":1798224360},"
+        "{\"id\":\"20261224-101500\",\"file\":\"SARC0000\",\"label\":\"auto-before-restore\",\"bytes\":812001,\"created\":1798107300}]}";
+    return parse_snapshots(body, static_cast<int>(std::strlen(body)), out);
+}
+bool api_gta_restore(const char *, char *, int) { return true; }
+
+bool api_start_backend() { return false; }
+bool api_save_meta(SaveList &list)
+{
+    const char *body = "{\"ok\":true,\"saves\":["
+        "{\"title_id\":\"PPSA01547\",\"dir\":\"SAVEDATASARC0000\",\"subtitle\":\"Afternoon Delight\",\"mtime\":\"2026-12-01T02:17:53.00Z\"},"
+        "{\"title_id\":\"PPSA01547\",\"dir\":\"SAVEDATASARC0001\",\"subtitle\":\"Afternoon Delight\",\"mtime\":\"2026-11-22T18:51:18.00Z\"},"
+        "{\"title_id\":\"PPSA01547\",\"dir\":\"SAVEDATASARC0002\",\"subtitle\":\"Afternoon Delight\",\"mtime\":\"2026-12-01T01:41:17.00Z\"},"
+        "{\"title_id\":\"PPSA01547\",\"dir\":\"SAVEDATASARC0003\",\"subtitle\":\"Photo/Shoot\",\"mtime\":\"2026-12-15T17:58:19.00Z\"},"
+        "{\"title_id\":\"PPSA01547\",\"dir\":\"sce_sdmemory\",\"subtitle\":\"(Autosave) Too Much Baggage\",\"mtime\":\"2026-12-25T18:27:28.00Z\"},"
+        "{\"title_id\":\"PPSA09663\",\"dir\":\"SAVESERVICE-LINE-0-0\",\"subtitle\":\"GameData 1/4\",\"mtime\":\"2026-12-15T07:03:40.00Z\"}]}";
+    merge_save_meta(list, body, static_cast<int>(std::strlen(body)));
+    return true;
+}
+bool api_gta_named_stats(GtaState &state)
+{
+    std::FILE *f = std::fopen("/tmp/flan-saves/g6/named.json", "rb");
+    if (!f) return false;
+    static char buf[65536];
+    const int n = static_cast<int>(std::fread(buf, 1, sizeof buf - 1, f));
+    std::fclose(f);
+    buf[n] = 0;
+    return parse_named_stats(buf, n, state);
+}
+bool api_gta_stat_value(const char *, const char *, const char *owner, long long *value)
+{
+    *value = std::strcmp(owner, "lucia") == 0 ? 97200000LL : 59400000LL; // 27 h + 16.5 h
+    return true;
+}
+static char g_cache[4096];
+static int g_cache_len = 0;
+bool api_game_inspect(GenericState &state, char *error, int capacity)
+{
+    static char buf[1048576];
+    std::FILE *f = std::fopen("/tmp/flan-saves/mock_game.json", "rb");
+    if (!f) { std::snprintf(error, capacity, "editing for this game needs the latest Flan Saves payload"); return false; }
+    const int n = static_cast<int>(std::fread(buf, 1, sizeof buf - 1, f));
+    std::fclose(f);
+    buf[n] = 0;
+    if (!generic_parse(buf, n, state)) { std::snprintf(error, capacity, "%s", state.error); return false; }
+    return true;
+}
+bool api_game_raw(const char *section, const char *path, int offset, char *out, int capacity, int *len, char *error, int error_cap)
+{
+    // the host preview browses the universal fixtures through uv_tool (backend/tests/uv_tool.c)
+    char cmd[2048];
+    std::snprintf(cmd, sizeof cmd, "/tmp/flan-saves/uv_tool browse '%s' '%s' %d /tmp/flan-saves/uvfx2/*", section ? section : "", path && path[0] ? path : "[]", offset);
+    std::FILE *p = popen(cmd, "r");
+    if (!p) { copy_text(error, error_cap, "no uv_tool"); return false; }
+    const int n = static_cast<int>(std::fread(out, 1, static_cast<size_t>(capacity - 1), p));
+    pclose(p);
+    out[n > 0 ? n : 0] = 0;
+    *len = n > 0 ? n : 0;
+    return n > 0;
+}
+bool api_gta_raw(const char *section, const char *path, int offset, char *out, int capacity, int *len, char *error, int error_cap)
+{
+    // the host preview reads the test save through g6tool's raw browser (backend/tests/g6tool.c jraw)
+    char cmd[2048];
+    if (section && section[0])
+        std::snprintf(cmd, sizeof cmd, "/tmp/flan-saves/g6tool-raw jraw /tmp/flan-saves/g6/diag/now.jsav %s '%s' %d", section, path && path[0] ? path : "[]", offset);
+    else
+        std::snprintf(cmd, sizeof cmd, "/tmp/flan-saves/g6tool-raw jraw /tmp/flan-saves/g6/diag/now.jsav");
+    std::FILE *p = popen(cmd, "r");
+    if (!p) { copy_text(error, error_cap, "no g6tool"); return false; }
+    int n = static_cast<int>(std::fread(out, 1, static_cast<size_t>(capacity - 1), p));
+    pclose(p);
+    if (n <= 0) { copy_text(error, error_cap, "g6tool failed"); return false; }
+    out[n] = '\0';
+    *len = n;
+    return true;
+}
+
+bool api_game_apply(const char *body, char *message, int capacity)
+{
+    std::printf("[mock] game apply %s\n", body);
+    message[0] = 0;
+    (void)capacity;
+    return true;
+}
+int cache_read(char *buffer, int capacity) { int n = g_cache_len < capacity ? g_cache_len : capacity; std::memcpy(buffer, g_cache, n); return n; }
+int file_read(const char *name, char *buffer, int capacity)
+{
+    char path[256];
+    std::snprintf(path, sizeof path, "/tmp/flan-saves/mockfs-%s", name);
+    std::FILE *f = std::fopen(path, "rb");
+    if (!f) return 0;
+    const int n = static_cast<int>(std::fread(buffer, 1, capacity, f));
+    std::fclose(f);
+    return n;
+}
+int file_read_at(const char *name, long long offset, char *buffer, int length)
+{
+    char path[256];
+    if (std::strcmp(name, "faces.pak") == 0)
+        std::snprintf(path, sizeof path, "%s/Documents/PS5 UI Reference/faces.pak", std::getenv("HOME"));
+    else
+        std::snprintf(path, sizeof path, "/tmp/flan-saves/mockfs-%s", name);
+    std::FILE *f = std::fopen(path, "rb");
+    if (!f) return -1;
+    std::fseek(f, static_cast<long>(offset), SEEK_SET);
+    const int n = static_cast<int>(std::fread(buffer, 1, length, f));
+    std::fclose(f);
+    return n;
+}
+bool file_write(const char *name, const char *buffer, int length)
+{
+    char path[256];
+    std::snprintf(path, sizeof path, "/tmp/flan-saves/mockfs-%s", name);
+    std::FILE *f = std::fopen(path, "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(buffer, 1, length, f) == static_cast<size_t>(length);
+    std::fclose(f);
+    return ok;
+}
+bool cache_write(const char *buffer, int length) { g_cache_len = length < 4096 ? length : 4096; std::memcpy(g_cache, buffer, g_cache_len); return true; }
+long long to_local_time(long long utc) { return utc - 5 * 3600; }
+void sleep_ms(int) {}
+void log_text(const char *text) { std::fputs(text, stderr); }
+} // namespace se

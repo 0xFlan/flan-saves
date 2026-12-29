@@ -1,0 +1,7 @@
+/* The title exports nothing: keep the freestanding memory routines local. */
+{
+    local:
+        memcpy;
+        memmove;
+        memset;
+};

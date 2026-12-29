@@ -1,0 +1,23 @@
+ps5ui third-party notices
+
+stb_truetype.h (third_party/) - Sean Barrett / RAD Game Tools, via Dear ImGui's
+imstb_truetype.h (v1.20). Public domain or MIT, at your choice.
+
+HE-VAG coefficient table in ps5ui.cpp - from vgmstream (src/coding/psv_decoder.c).
+Copyright (c) 2008-2025 Adam Gashlin, Fastelbja, Ronny Elfert, bnnm,
+Christopher Snowhill, NicknineTheEagle, bxaimc, Thealexbarney, CyberBotX,
+EdnessP, et al.
+Permission to use, copy, modify, and distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+System fonts (SST) and UI sounds (psfx_*) are read from the console at run
+time or copied there by the installer from the console's own system files.
+They are not part of this source tree or any package built from it.
