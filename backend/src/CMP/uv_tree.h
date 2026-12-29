@@ -23,8 +23,14 @@ typedef enum {
     UE_TEXT,      /* a text token [off, end) */
     UE_JSTR,      /* a JSON string token [off, end) including the quotes */
     UE_FSTR,      /* an Unreal FString [off, end) (length prefix + text): a new length changes every size around it */
-    UE_SOFT       /* an Unreal soft object path [off, end) with an empty sub path: width 2 (UE4: path, sub path) or 3
+    UE_SOFT,      /* an Unreal soft object path [off, end) with an empty sub path: width 2 (UE4: path, sub path) or 3
                    * (UE5: package, asset, sub path) strings; decimals = the sub path's bytes, kept as they are */
+    UE_MPACK,     /* a MessagePack value [off, end), written again in its own type family at any length (maps and
+                   * arrays count elements, not bytes, so nothing around it changes) */
+    UE_NRSTR,     /* a .NET BinaryFormatter string [off, end): 7-bit length prefix and UTF-8, written at any length */
+    UE_BE,        /* big-endian binary at off, width bytes (ints, floats 4/8): binary plists */
+    UE_SQL        /* a SQLite cell: its column is the key, its row (parent) holds the rowid in inum, the table is the
+                   * row's parent's key (uv_sql.c writes it) */
 } un_enc;
 
 typedef struct unode unode;
@@ -68,6 +74,12 @@ int uv_read_gvas(utree *t, const uint8_t *d, size_t n);
 int uv_read_json(utree *t, const uint8_t *d, size_t n);
 int uv_read_kv(utree *t, const uint8_t *d, size_t n);
 int uv_read_xml(utree *t, const uint8_t *d, size_t n);
+int uv_read_msgpack(utree *t, const uint8_t *d, size_t n);   /* uv_bin.c */
+int uv_read_nrbf(utree *t, const uint8_t *d, size_t n);
+int uv_looks_msgpack(const uint8_t *d, size_t n);
+int uv_read_bplist(utree *t, const uint8_t *d, size_t n);
+/* the new bytes of a MessagePack / BinaryFormatter value (UE_MPACK, UE_NRSTR): 0 ok */
+int uv_bin_encode(gj_buf *o, const unode *n, int is_bool, double nv, int nb, const char *ns);
 /* text checks used by detection */
 int uv_looks_json(const uint8_t *d, size_t n);
 int uv_looks_xml(const uint8_t *d, size_t n);

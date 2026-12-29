@@ -27,11 +27,17 @@ The app lists the saves found on your console by game and opens each one in its 
 - **Dragon's Dogma 2**: gold and rift crystals, the Arisen and the main pawn (level, vocation, stats), weapon skills and
   augments, and the inventory by item name.
 - **Armored Core VI**: pilot name, COAM, every OS tuning level and unlock, and the parts you own, by name.
-- **Every other game**: the universal editor reads Unreal Engine saves (UE4 and UE5), JSON, XML and plists, INI,
-  key=value and Lua tables, including ones packed in gzip, zlib or base64. It lists the values by name in groups
-  (Money, Character, Inventory, Progress, Stats, World, Settings), turns item references in Unreal saves into name
-  lists from the game's own files, and shows every value of every file in Save Data. Find a Value searches a save for a
-  number you know and changes it.
+- **Every other game**: the universal editor reads the formats games save in:
+  - Unreal Engine saves (UE4 and UE5), with item references as name lists from the game's own files and settings files
+    kept inside the save edited setting by setting
+  - Unity saves: .NET BinaryFormatter, MessagePack, JSON
+  - RPG Maker MV and MZ saves
+  - SQLite databases
+  - JSON, XML, property lists (text and binary), INI, key=value and Lua tables
+  - any of these packed in gzip, zlib, LZ4, LZString or base64
+
+  It lists the values by name in groups (Money, Character, Inventory, Progress, Stats, World, Settings) and shows every
+  value of every file in Save Data. Find a Value searches any save for a number you know and changes it.
 
 ### How it works
 

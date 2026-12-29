@@ -7,10 +7,12 @@
 #include "miniz_tinfl.h"
 #include "universal.h"
 #include "uv_hash.h"
+#include "uv_lzs.h"
+#include "uv_sql.h"
 #include "uv_tree.h"
 
-enum { UF_NONE, UF_GVAS, UF_JSON, UF_XML, UF_KV };
-enum { UC_GZIP = 1, UC_ZLIB, UC_B64 };
+enum { UF_NONE, UF_GVAS, UF_JSON, UF_XML, UF_KV, UF_MSGPACK, UF_NRBF, UF_SQLITE, UF_BPLIST };
+enum { UC_GZIP = 1, UC_ZLIB, UC_B64, UC_LZ4, UC_LZS };
 
 typedef struct {
     int kind;
@@ -164,6 +166,122 @@ static int meaningful(const uint8_t *d, size_t n) {
     return printable(d, n) && (uv_looks_json(d, n) || uv_looks_xml(d, n) || uv_kv_count(d, n) >= 2);
 }
 
+/* ---------------------------------------------------------------- LZ4 frames */
+static uint32_t rotl32(uint32_t x, int r) { return x << r | x >> (32 - r); }
+static uint32_t xxh32(const uint8_t *p, size_t n, uint32_t seed) {
+    const uint32_t P1 = 2654435761u, P2 = 2246822519u, P3 = 3266489917u, P4 = 668265263u, P5 = 374761393u;
+    size_t i = 0;
+    uint32_t h;
+    if (n >= 16) {
+        uint32_t v1 = seed + P1 + P2, v2 = seed + P2, v3 = seed, v4 = seed - P1;
+        for (; i + 16 <= n; i += 16) {
+            v1 = rotl32(v1 + rd_le32(p + i) * P2, 13) * P1;
+            v2 = rotl32(v2 + rd_le32(p + i + 4) * P2, 13) * P1;
+            v3 = rotl32(v3 + rd_le32(p + i + 8) * P2, 13) * P1;
+            v4 = rotl32(v4 + rd_le32(p + i + 12) * P2, 13) * P1;
+        }
+        h = rotl32(v1, 1) + rotl32(v2, 7) + rotl32(v3, 12) + rotl32(v4, 18);
+    } else h = seed + P5;
+    h += (uint32_t)n;
+    for (; i + 4 <= n; i += 4) h = rotl32(h + rd_le32(p + i) * P3, 17) * P4;
+    for (; i < n; i++) h = rotl32(h + p[i] * P5, 11) * P1;
+    h ^= h >> 15; h *= P2; h ^= h >> 13; h *= P3; h ^= h >> 16;
+    return h;
+}
+
+/* one LZ4 block into out (cap); bytes written or -1 */
+static long lz4_block(const uint8_t *s, size_t n, uint8_t *out, size_t cap, size_t base) {
+    size_t i = 0, o = base;
+    while (i < n) {
+        uint8_t tok = s[i++];
+        size_t lit = tok >> 4;
+        if (lit == 15) { uint8_t b; do { if (i >= n) return -1; b = s[i++]; lit += b; } while (b == 255); }
+        if (i + lit > n || o + lit > cap) return -1;
+        memcpy(out + o, s + i, lit);
+        i += lit;
+        o += lit;
+        if (i >= n) break;                                   /* the last sequence has no match */
+        if (i + 2 > n) return -1;
+        size_t off = (size_t)(s[i] | s[i + 1] << 8);
+        i += 2;
+        size_t ml = (size_t)(tok & 15) + 4;
+        if ((tok & 15) == 15) { uint8_t b; do { if (i >= n) return -1; b = s[i++]; ml += b; } while (b == 255); }
+        if (!off || off > o || o + ml > cap) return -1;
+        for (size_t k = 0; k < ml; k++, o++) out[o] = out[o - off];
+    }
+    return (long)(o - base);
+}
+
+static uint8_t *lz4_frame_decode(const uint8_t *d, size_t n, size_t *out_n, ulayer *L) {
+    uint8_t flg = d[4], bd = d[5];
+    if ((flg >> 6) != 1 || (bd & 0x8F)) return NULL;
+    size_t p = 6;
+    if (flg & 8) p += 8;                                     /* content size */
+    if (flg & 1) p += 4;                                     /* dictionary id: not supported */
+    if (flg & 1) return NULL;
+    if (p + 1 > n || (uint8_t)(xxh32(d + 4, p - 4, 0) >> 8) != d[p]) return NULL;
+    p++;
+    size_t bmax = (size_t)1 << (8 + 2 * ((bd >> 4) & 7));
+    size_t cap = 1 << 20, o = 0;
+    uint8_t *out = malloc(cap);
+    while (out) {
+        if (p + 4 > n) { free(out); return NULL; }
+        uint32_t bs = rd_le32(d + p);
+        p += 4;
+        if (!bs) break;
+        size_t sz = bs & 0x7FFFFFFFu;
+        if (p + sz > n || sz > bmax) { free(out); return NULL; }
+        if (o + bmax > cap) {
+            if (cap > 64u * 1024 * 1024) { free(out); return NULL; }
+            uint8_t *nb = realloc(out, cap * 2);
+            if (!nb) { free(out); return NULL; }
+            out = nb;
+            cap *= 2;
+        }
+        if (bs & 0x80000000u) { memcpy(out + o, d + p, sz); o += sz; }
+        else { long k = lz4_block(d + p, sz, out, cap, o); if (k < 0) { free(out); return NULL; } o += (size_t)k; }
+        p += sz;
+        if (flg & 0x10) p += 4;                              /* block checksum */
+    }
+    if (!out) return NULL;
+    if (flg & 4) { if (p + 4 > n || rd_le32(d + p) != xxh32(out, o, 0)) { free(out); return NULL; } p += 4; }
+    if (p != n) { free(out); return NULL; }                  /* more after the frame: not a plain LZ4 file */
+    L->hdr = (size_t)flg | (size_t)bd << 8;
+    *out_n = o;
+    return out;
+}
+
+/* the frame again with stored (uncompressed) blocks, its descriptor and checksums as the original had them */
+static int lz4_frame_encode(const uint8_t *c, size_t n, const ulayer *L, uint8_t **out, size_t *out_n) {
+    uint8_t flg = (uint8_t)L->hdr, bd = (uint8_t)(L->hdr >> 8);
+    size_t bmax = (size_t)1 << (8 + 2 * ((bd >> 4) & 7));
+    size_t nb = n / bmax + 1;
+    uint8_t *o = malloc(32 + n + nb * 8);
+    if (!o) return -1;
+    size_t p = 0;
+    rd_put32(o, 0x184D2204u);
+    o[4] = flg;
+    o[5] = bd;
+    p = 6;
+    if (flg & 8) { rd_put64(o + p, (uint64_t)n); p += 8; }
+    o[p] = (uint8_t)(xxh32(o + 4, p - 4, 0) >> 8);
+    p++;
+    for (size_t i = 0; i < n; i += bmax) {
+        size_t k = n - i < bmax ? n - i : bmax;
+        rd_put32(o + p, (uint32_t)k | 0x80000000u);
+        p += 4;
+        memcpy(o + p, c + i, k);
+        p += k;
+        if (flg & 0x10) { rd_put32(o + p, xxh32(c + i, k, 0)); p += 4; }
+    }
+    rd_put32(o + p, 0);
+    p += 4;
+    if (flg & 4) { rd_put32(o + p, xxh32(c, n, 0)); p += 4; }
+    *out = o;
+    *out_n = p;
+    return 0;
+}
+
 static void unwrap(ufile *u) {
     const uint8_t *d = u->src->data;
     size_t n = u->src->len;
@@ -197,7 +315,16 @@ static void unwrap(ufile *u) {
             if (ad != adler32_of(o, got)) { free(o); break; }        /* trailing data: not a plain zlib file */
             on = got;
             L.kind = UC_ZLIB;
+        } else if (n > 11 && d[0] == 0x04 && d[1] == 0x22 && d[2] == 0x4D && d[3] == 0x18) {
+            o = lz4_frame_decode(d, n, &on, &L);
+            if (!o) break;
+            L.kind = UC_LZ4;
+        } else if (printable(d, n) && !uv_looks_json(d, n) && !uv_looks_xml(d, n) &&
+                   (o = uv_lzs_decode_b64(d, n, &on)) != NULL && on && uv_looks_json(o, on)) {
+            /* LZString (RPG Maker MV's .rpgsave, many JavaScript game ports) */
+            L.kind = UC_LZS;
         } else if (printable(d, n) && !uv_looks_json(d, n) && !uv_looks_xml(d, n)) {
+            free(o);
             o = b64_decode(d, n, &on, &L);
             if (!o) break;
             if (!meaningful(o, on)) { free(o); break; }
@@ -218,7 +345,7 @@ static const char *layers_text(rd_arena *a, const ufile *u) {
     if (!u->nl) return "";
     const char *s = "";
     for (int i = 0; i < u->nl; i++) {
-        const char *k = u->layers[i].kind == UC_GZIP ? "gzip" : u->layers[i].kind == UC_ZLIB ? "zlib" : "base64";
+        const char *k = u->layers[i].kind == UC_GZIP ? "gzip" : u->layers[i].kind == UC_ZLIB ? "zlib" : u->layers[i].kind == UC_LZ4 ? "LZ4" : u->layers[i].kind == UC_LZS ? "LZString" : "base64";
         s = rd_printf(a, "%s%s%s", s, *s ? " + " : "", k);
     }
     return rd_printf(a, " (in %s)", s);
@@ -355,6 +482,25 @@ static void read_file(uscan *s, ufile *u) {
     }
     if (!u->fmt && !tried && printable(d, n) && uv_kv_count(d, n) >= 2) {
         if (uv_read_kv(t, d, n) == 0) { u->fmt = UF_KV; u->what = "Settings text (key = value)"; }
+        else RESET();
+    }
+    if (!u->fmt && !tried && n >= 40 && !memcmp(d, "bplist00", 8)) {
+        tried = 1;
+        if (uv_read_bplist(t, d, n) == 0) { u->fmt = UF_BPLIST; u->what = "Property list (binary)"; }
+        else { RESET(); u->what = "Binary property list"; u->note = "Its layout couldn't be read; Find a Value can search it."; }
+    }
+    if (!u->fmt && !tried && n >= 512 && !memcmp(d, "SQLite format 3", 16)) {
+        tried = 1;
+        if (uv_read_sqlite(t, d, n) == 0) { u->fmt = UF_SQLITE; u->what = "SQLite database"; }
+        else { RESET(); u->what = "SQLite database"; u->note = "It couldn't be opened; Find a Value can search it."; }
+    }
+    if (!u->fmt && !tried && n > 18 && !memcmp(d, "\x00\x01\x00\x00\x00\xff\xff\xff\xff\x01\x00\x00\x00\x00\x00\x00\x00", 17)) {
+        tried = 1;
+        if (uv_read_nrbf(t, d, n) == 0) { u->fmt = UF_NRBF; u->what = t->detail ? rd_printf(&s->a, "Unity save (.NET BinaryFormatter, %s)", t->detail) : "Unity save (.NET BinaryFormatter)"; }
+        else { RESET(); u->what = ".NET BinaryFormatter data (Unity)"; u->note = "Its layout couldn't be read; Find a Value can search it."; }
+    }
+    if (!u->fmt && !tried && uv_looks_msgpack(d, n)) {
+        if (uv_read_msgpack(t, d, n) == 0) { u->fmt = UF_MSGPACK; u->what = "MessagePack"; }
         else RESET();
     }
     if (!u->fmt && !u->what) identify(&s->a, u);
@@ -1151,7 +1297,7 @@ static void add_cands(ucands *cs, unode *n, int file, const char *fkey, int dept
         if (c->kind == UN_OBJ || c->kind == UN_ARR) { add_cands(cs, c, file, fkey, depth + 1); continue; }
         int editable = (c->kind == UN_INT || c->kind == UN_FLOAT || c->kind == UN_BOOL) && c->enc != UE_NONE && !c->readonly;
         /* a name someone may want to change (the hero, a squad member, the save): a text field */
-        if (!editable && c->kind == UN_STR && !c->readonly && (c->enc == UE_TEXT || c->enc == UE_JSTR || c->enc == UE_FSTR) && c->key &&
+        if (!editable && c->kind == UN_STR && !c->readonly && (c->enc == UE_TEXT || c->enc == UE_JSTR || c->enc == UE_FSTR || c->enc == UE_MPACK || c->enc == UE_NRSTR || c->enc == UE_SQL) && c->key &&
             c->str && strlen(c->str) <= 64 && !strchr(c->str, '/') && !strstr(c->str, "::")) {
             char kw[64];
             key_word(c->key, kw, sizeof kw);
@@ -1165,7 +1311,7 @@ static void add_cands(ucands *cs, unode *n, int file, const char *fkey, int dept
         int asset = 0;
         aref ar;
         if (!editable && cs->assets && c->kind == UN_STR && !c->readonly && c->str &&
-            (c->enc == UE_FSTR || c->enc == UE_SOFT || c->enc == UE_JSTR || c->enc == UE_TEXT) && asset_ref(c->str, &ar))
+            (c->enc == UE_FSTR || c->enc == UE_SOFT || c->enc == UE_JSTR || c->enc == UE_TEXT || c->enc == UE_MPACK || c->enc == UE_NRSTR || c->enc == UE_SQL) && asset_ref(c->str, &ar))
             editable = asset = 1;
         if (!editable) continue;
         if (cs->n == cs->cap) {
@@ -1201,14 +1347,14 @@ static void num_text(gj_buf *o, const unode *n) {
         double v = n->num;
         if (!isfinite(v)) v = 0;
         gj_buf_printf(o, "%.6g", v);
-    } else if (n->kind == UN_INT && !n->is_signed && n->enc == UE_LE) gj_buf_printf(o, "%llu", n->unum);
+    } else if (n->kind == UN_INT && !n->is_signed && (n->enc == UE_LE || n->enc == UE_BE)) gj_buf_printf(o, "%llu", n->unum);
     else if (n->kind == UN_INT && !n->is_signed && n->unum) gj_buf_printf(o, "%llu", n->unum);
     else gj_buf_printf(o, "%lld", n->inum);
 }
 
 static void int_range(const unode *n, double *lo, double *hi) {
     *lo = 0;
-    if (n->enc == UE_LE) {
+    if (n->enc == UE_LE || n->enc == UE_BE) {
         switch (n->width) {
         case 1: *hi = n->is_signed ? 127 : 255; break;
         case 2: *hi = n->is_signed ? 32767 : 65535; break;
@@ -1696,6 +1842,10 @@ static int rewrap(const ufile *u, const uint8_t *content, size_t clen, uint8_t *
                 }
             }
             free(z);
+        } else if (L->kind == UC_LZS) {
+            if (uv_lzs_encode_b64(cur, cl, &next, &nl) < 0) next = NULL;
+        } else if (L->kind == UC_LZ4) {
+            if (lz4_frame_encode(cur, cl, L, &next, &nl) < 0) next = NULL;
         } else if (L->kind == UC_B64) {
             int padded = L->in_len && memchr(L->in, '=', L->in_len) != NULL;
             if (!padded) padded = cl % 3 == 0;      /* no padding was needed before: keep writing none */
@@ -1838,6 +1988,9 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
     size_t *nwants = calloc(s.nf + 1, sizeof *nwants);
     if (!work || !ted || !wants || !nwants) rc = rc ? rc : rd_fail(err, err_sz, "out_of_memory");
     for (size_t i = 0; i < s.nf && ted; i++) gj_edits_init(&ted[i]);
+    uv_sql_edit **sqled = calloc(s.nf + 1, sizeof *sqled);
+    size_t *nsqled = calloc(s.nf + 1, sizeof *nsqled);
+    if (!sqled || !nsqled) rc = rc ? rc : rd_fail(err, err_sz, "out_of_memory");
     struct { unode *host; int file; gj_edits e; } nest[16];
     size_t nnest = 0;
     int first = 1;
@@ -1847,7 +2000,7 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         char lab[64];
         label_of(nd, lab, sizeof lab);
         int editable = (nd->kind == UN_INT || nd->kind == UN_FLOAT || nd->kind == UN_BOOL ||
-                        (nd->kind == UN_STR && (nd->enc == UE_TEXT || nd->enc == UE_JSTR || nd->enc == UE_FSTR || nd->enc == UE_SOFT))) &&
+                        (nd->kind == UN_STR && (nd->enc == UE_TEXT || nd->enc == UE_JSTR || nd->enc == UE_FSTR || nd->enc == UE_SOFT || nd->enc == UE_MPACK || nd->enc == UE_NRSTR || nd->enc == UE_SQL))) &&
                        nd->enc != UE_NONE && !nd->readonly;
         if (!editable) { rc = rd_fail(err, err_sz, "read_only: %s can't be changed", lab); break; }
         /* the new value */
@@ -1888,6 +2041,7 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         int is_intbool = nd->kind == UN_INT && isb;
         switch (nd->enc) {
         case UE_LE:
+        case UE_BE:
             if (nd->kind == UN_FLOAT) {
                 if (nd->width == 4) { float x = (float)nv; uint32_t b; memcpy(&b, &x, 4); rd_put32(w + nd->off, b); stored = x; }
                 else { uint64_t b; memcpy(&b, &nv, 8); rd_put64(w + nd->off, b); }
@@ -1899,6 +2053,8 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
                 for (int b = 0; b < nd->width; b++) w[nd->off + (size_t)b] = (uint8_t)((unsigned long long)x >> (8 * b));
                 stored = (double)x;
             }
+            if (nd->enc == UE_BE)                              /* written little-endian, then turned around */
+                for (int b = 0; b < nd->width / 2; b++) { uint8_t tmp = w[nd->off + (size_t)b]; w[nd->off + (size_t)b] = w[nd->off + (size_t)(nd->width - 1 - b)]; w[nd->off + (size_t)(nd->width - 1 - b)] = tmp; }
             break;
         case UE_BOOLBYTE: w[nd->off] = (uint8_t)(nb ? 1 : 0); stored = nb; break;
         case UE_BITFLAG: if (nb) w[nd->off] |= nd->bit; else w[nd->off] &= (uint8_t)~nd->bit; stored = nb; break;
@@ -1929,6 +2085,41 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
             else if (nd->kind == UN_FLOAT && !nd->expf) { stored = strtod(tok.data, NULL); }
             else if (nd->kind == UN_BOOL) stored = nb;
             gj_buf_free(&tok);
+            break;
+        }
+        case UE_SQL: {
+            /* a cell: an UPDATE of its row, made below on a copy of the database */
+            unode *row = nd->parent, *tb = row ? row->parent : NULL;
+            if (!row || !tb || !tb->key || !nd->key) { rc = rd_fail(err, err_sz, "read_only: %s can't be changed", lab); break; }
+            uv_sql_edit *ne2 = realloc(sqled[fidx], (nsqled[fidx] + 1) * sizeof *ne2);
+            if (!ne2) { rc = rd_fail(err, err_sz, "out_of_memory"); break; }
+            sqled[fidx] = ne2;
+            uv_sql_edit *se = &ne2[nsqled[fidx]++];
+            memset(se, 0, sizeof *se);
+            se->table = tb->key;
+            se->column = nd->key;
+            se->rowid = row->inum;
+            se->kind = nd->kind == UN_STR ? UN_STR : nd->kind == UN_FLOAT ? UN_FLOAT : UN_INT;
+            se->str = ns;
+            se->num = nv;
+            se->inum = is_intbool ? nb : (long long)llround(nv);
+            if (nd->kind == UN_INT) stored = (double)se->inum;
+            break;
+        }
+        case UE_MPACK:
+        case UE_NRSTR: {
+            /* nothing around it counts bytes: the value written again where it is */
+            gj_buf tok;
+            gj_buf_init(&tok);
+            if (uv_bin_encode(&tok, nd, is_intbool, nv, nb, ns) < 0 || gj_edits_add(&ted[fidx], nd->off, nd->end, tok.data, tok.len) < 0) {
+                gj_buf_free(&tok);
+                rc = rd_fail(err, err_sz, "out_of_range: %s can't hold that", lab);
+                break;
+            }
+            gj_buf_free(&tok);
+            if (nd->kind == UN_INT) stored = is_intbool ? nb : nearbyint(nv);
+            else if (nd->kind == UN_FLOAT && nd->width == 4) stored = (float)nv;
+            else if (nd->kind == UN_BOOL) stored = nb;
             break;
         }
         case UE_FSTR:
@@ -2003,6 +2194,16 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         ufile *u = &s.f[fi];
         uint8_t *content = work[fi];
         size_t clen = u->len;
+        if (nsqled[fi]) {
+            /* a database: the edits as UPDATEs, the whole file written again */
+            uint8_t *t2 = NULL;
+            size_t n2 = 0;
+            char e2[160];
+            if (uv_sql_apply(u->data, u->len, sqled[fi], nsqled[fi], &t2, &n2, e2, sizeof e2) < 0) { rc = rd_fail(err, err_sz, "read_only: %s", e2); break; }
+            free(content);
+            work[fi] = content = t2;
+            clen = n2;
+        }
         if (ted[fi].n) {
             uint8_t *t2 = NULL;
             size_t n2 = 0;
@@ -2027,6 +2228,9 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         o[no].len = flen;
         no++;
     }
+    for (size_t i = 0; sqled && i < s.nf; i++) free(sqled[i]);
+    free(sqled);
+    free(nsqled);
     for (size_t i = 0; i < s.nf; i++) {
         if (work) free(work[i]);
         if (ted) gj_edits_free(&ted[i]);
@@ -2077,7 +2281,7 @@ static void detail_leaves(const unode *n, int file, const char *const *skip, siz
         if (depth == 0 && skipped(c->key, skip, nskip)) continue;      /* only the element's own keys */
         if (c->kind == UN_OBJ || c->kind == UN_ARR) { detail_leaves(c, file, skip, nskip, kv, nkv, kl, nkl, o, nf, depth + 1); continue; }
         int num = (c->kind == UN_INT || c->kind == UN_FLOAT || c->kind == UN_BOOL) && c->enc != UE_NONE && !c->readonly;
-        int txt = c->kind == UN_STR && !c->readonly && (c->enc == UE_FSTR || c->enc == UE_TEXT || c->enc == UE_JSTR || c->enc == UE_SOFT);
+        int txt = c->kind == UN_STR && !c->readonly && (c->enc == UE_FSTR || c->enc == UE_TEXT || c->enc == UE_JSTR || c->enc == UE_SOFT || c->enc == UE_MPACK || c->enc == UE_NRSTR || c->enc == UE_SQL);
         if (!num && !txt) continue;
         ucand u;
         memset(&u, 0, sizeof u);
