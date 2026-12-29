@@ -6,6 +6,7 @@
 #include "../src/looks_ui.hpp"
 #include "../src/picker_ui.hpp"
 #include <cstring>
+#include <cstdlib>
 
 namespace se { void mock_set_offline(bool); }
 using namespace se;
@@ -261,6 +262,31 @@ int main(int argc, char **argv)
         {kBtnCross, nullptr}, {kBtnUp, "readme-3-number"}, {kBtnCross, "readme-4-pending"},
         {kBtnLeft, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "readme-5-character"}, {kBtnCross, "readme-6-keyboard"},
     };
+    // real GAME SAVE PREFIX [GROUPS]: pick game GAME (0-based) and its save SAVE, then shoot each group's pane
+    if (argc > 6 && std::strcmp(argv[3], "real") == 0)
+    {
+        char rp[1024];
+        auto go = [&](unsigned b, const char *shot) {
+            editor_input(b);
+            for (int i = 0; i < 40; ++i) editor_update(1.0f / 60.0f);
+            if (shot) { editor_draw(s, bg); std::snprintf(rp, sizeof rp, "%s/%s-%s.ppm", argv[2], argv[6], shot); ps5ui_host::write_ppm(rp, s); }
+        };
+        go(0, nullptr);
+        for (int i = 0; i < std::atoi(argv[4]); ++i) go(kBtnDown, nullptr);
+        go(kBtnRight, nullptr);
+        for (int i = 0; i < std::atoi(argv[5]); ++i) go(kBtnDown, nullptr);
+        go(0, "home");
+        go(kBtnCross, "nav");
+        const int groups = argc > 7 ? std::atoi(argv[7]) : 6;
+        char name[16];
+        for (int g = 0; g < groups; ++g)
+        {
+            if (g) { go(kBtnLeft, nullptr); go(kBtnDown, nullptr); }
+            std::snprintf(name, sizeof name, "g%d", g);
+            go(kBtnRight, name);
+        }
+        return 0;
+    }
     if (argc > 3 && std::strcmp(argv[3], "readme") == 0)
     {
         char rp[1024];

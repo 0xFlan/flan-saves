@@ -46,6 +46,17 @@ const MockSave kDemo[] = {
     {"PPSA90004", "Pixel Farmstead", "sdimg_sce_bu_Farm1", true},
 };
 bool demo() { return std::getenv("FLAN_DEMO") != nullptr; }
+// FLAN_REAL=DIR: a save list and save_meta pulled read-only from a console (saves.tsv, meta.json)
+const char *real_dir() { return std::getenv("FLAN_REAL"); }
+int read_all(const char *path, char *buf, int cap)
+{
+    std::FILE *f = std::fopen(path, "rb");
+    if (!f) return -1;
+    const int n = static_cast<int>(std::fread(buf, 1, static_cast<size_t>(cap - 1), f));
+    std::fclose(f);
+    buf[n > 0 ? n : 0] = 0;
+    return n;
+}
 bool g_mounted = false;
 bool g_offline = false;
 int g_applies = 0;
@@ -59,6 +70,26 @@ bool api_list_saves(SaveList &out)
     if (g_offline) return false;
     out.online = true;
     int i = 0;
+    if (real_dir())
+    {
+        char path[1024], line[512];
+        std::snprintf(path, sizeof path, "%s/saves.tsv", real_dir());
+        std::FILE *f = std::fopen(path, "rb");
+        while (f && out.count < kMaxSaves && std::fgets(line, sizeof line, f))
+        {
+            char *t[4] = {line, nullptr, nullptr, nullptr};
+            for (int k = 1; k < 4; ++k) { t[k] = std::strchr(t[k - 1], '\t'); if (!t[k]) break; *t[k]++ = 0; }
+            if (!t[3]) continue;
+            SaveEntry &e = out.items[out.count++];
+            copy_text(e.title_id, sizeof e.title_id, t[0]);
+            copy_text(e.title_name, sizeof e.title_name, t[1]);
+            copy_text(e.save_name, sizeof e.save_name, t[2]);
+            e.backup = t[3][0] == '1';
+            e.list_index = i++;
+        }
+        if (f) std::fclose(f);
+        return true;
+    }
     const MockSave *list = demo() ? kDemo : kSaves;
     const int count = demo() ? int(sizeof kDemo / sizeof *kDemo) : int(sizeof kSaves / sizeof *kSaves);
     for (int k = 0; k < count; ++k)
@@ -126,6 +157,15 @@ bool api_gta_restore(const char *, char *, int) { return true; }
 bool api_start_backend() { return false; }
 bool api_save_meta(SaveList &list)
 {
+    if (real_dir())
+    {
+        static char m[262144];
+        char path[1024];
+        std::snprintf(path, sizeof path, "%s/meta.json", real_dir());
+        const int n = read_all(path, m, sizeof m);
+        if (n > 0) merge_save_meta(list, m, n);
+        return true;
+    }
     if (demo())
     {
         const char *d = "{\"ok\":true,\"utc_offset\":0,\"saves\":["
@@ -167,7 +207,8 @@ static int g_cache_len = 0;
 bool api_game_inspect(GenericState &state, char *error, int capacity)
 {
     static char buf[1048576];
-    std::FILE *f = std::fopen("/tmp/flan-saves/mock_game.json", "rb");
+    const char *game = std::getenv("FLAN_GAME_JSON");
+    std::FILE *f = std::fopen(game ? game : "/tmp/flan-saves/mock_game.json", "rb");
     if (!f) { std::snprintf(error, capacity, "editing for this game needs the latest Flan Saves payload"); return false; }
     const int n = static_cast<int>(std::fread(buf, 1, sizeof buf - 1, f));
     std::fclose(f);

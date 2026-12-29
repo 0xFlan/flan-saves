@@ -7,7 +7,7 @@ Flan Saves edits PS5 and PS4 game saves on the PS5 itself. It runs on a jailbrok
 Based on Save Garage by NotHGM (https://github.com/NotHGM/save-garage). Parts of this build are a modified version of
 Save Garage. Support Save Garage: https://savegarage.dev/support
 
-![Flan Saves home screen](screenshots/home.png)
+![Flan Saves home screen](screenshots/home.jpg)
 
 ## Contents
 
@@ -54,20 +54,27 @@ To have Flan Saves ready after every jailbreak, turn on **Autoload** for it in P
 3. Select the game, then the save.
 4. Pick a group on the left (Money, Character, Inventory and so on), then pick a value on the right.
 
-   ![Editor groups and values](screenshots/editor.png)
+   ![Editor groups and values](screenshots/money.jpg)
 
 5. Change the value. Numbers open a number pad, lists open a picker, switches turn on and off.
 
-   ![Number pad](screenshots/number.png)
+   ![Picking values from a list](screenshots/loadout.jpg)
 
 6. Press **Triangle** to save. The footer shows how many changes are ready.
-
-   ![Changes ready to save](screenshots/save.png)
 
 7. Start the game and load that save.
 
 Flan Saves writes each change into the save's own files, reads every file back to check it, and keeps a backup of each
 file before it changes.
+
+### More screens
+
+| | |
+| --- | --- |
+| ![Skills](screenshots/skills.jpg) | ![Completion](screenshots/completion.jpg) |
+| ![Clothes](screenshots/wardrobe.jpg) | ![Character stats](screenshots/character.jpg) |
+| ![Skills and abilities](screenshots/skills2.jpg) | ![Parts](screenshots/parts.jpg) |
+| ![Add parts](screenshots/add-parts.jpg) | |
 
 ## 5. Controls
 
@@ -105,8 +112,6 @@ The values are listed by name in groups: Money, Character, Inventory, Progress, 
 - **Game settings**: settings files kept inside a save (graphics, audio, controls, field of view) are listed setting by
   setting.
 - **Save Data**: every value of every file in the save, in the order the game stores it.
-
-  ![Save Data browser](screenshots/save-data.png)
 
 - **Find a Value**: works on any save. Enter a number you see in the game (money, ammo, a count) and press Triangle.
   Change the number in the game, save there, and search again for the new number until one place is left. Then set the
