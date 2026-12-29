@@ -15,8 +15,8 @@ namespace
 
 using namespace ps5ui;
 
-constexpr int kTabs = 4;
-const char *const kTabNames[kTabs] = {"Featured", "Story Cast", "People", "All"};
+constexpr int kTabs = 3;
+const char *const kTabNames[kTabs] = {"Featured", "Story Cast", "All"};
 constexpr int kMaxLooks = 1400;
 
 // Grid (left) and details (right), on the 1080p Settings grid.
@@ -93,7 +93,8 @@ const LookInfo &look_at(int i)
     return look_catalog(b.who, &n)[b.idx[i]];
 }
 
-bool offered(const LookInfo &l) { return !(l.flags & kLookRecipe); }
+// a crowd ped's face doesn't show on a player's body in the game (written, then left out by it): not offered
+bool offered(const LookInfo &l) { return !(l.flags & (kLookRecipe | kLookPeople)); }
 
 bool in_tab(const LookInfo &l, int tab)
 {
@@ -105,8 +106,7 @@ bool in_tab(const LookInfo &l, int tab)
     switch (tab)
     {
     case 0: return !gen || (l.flags & (kLookTested | kLookPlayers));
-    case 1: return gen && !(l.flags & kLookPeople);
-    case 2: return gen && (l.flags & kLookPeople);
+    case 1: return gen;
     default: return true;
     }
 }
@@ -174,7 +174,7 @@ void build_tab()
         b.scroll = b.scroll_target = 0.0f;
         return;
     }
-    if (b.tab == 1 || b.tab == 2)
+    if (b.tab == 1)
     {
         // the own look only leads Featured and All
         for (int i = 0; i + 1 < b.count; ++i)
@@ -536,7 +536,7 @@ void looks_open(int who, const char *now_id, void (*play_fn)(Cue))
     const LookInfo *l = look_find(who, b.now);
     if (l && !in_tab(*l, 0))
     {
-        b.tab = 3;
+        b.tab = kTabs - 1;
     }
     build_tab();
     focus_visible();
