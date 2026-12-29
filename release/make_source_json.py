@@ -20,9 +20,8 @@ ENTRIES = {
     'flan-saves.elf': {
         'id': 'flan-saves',
         'name': 'Flan Saves',
-        'description': ('Save editor for PS5 and PS4 games, run on the console. Installs the Flan Saves app on the home '
-                        'screen and runs the save service it uses: GTA VI, Ready or Not, Dragon\'s Dogma 2, Armored Core VI '
-                        'and a universal editor for other games. Web UI on port 8082.'),
+        'description': ('Save editor for PS5 and PS4 saves that runs on the console. Installs the Flan Saves app on the '
+                        'home screen and runs the save service it uses. Web UI on port 8082.'),
         'category': 'Files & Saves',
     },
 }

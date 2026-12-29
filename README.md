@@ -1,91 +1,129 @@
 # Flan Saves
 
-Save editor for PS5 and PS4 game saves, running on the console. Firmware 14.42.
+Flan Saves edits PS5 and PS4 game saves on the PS5 itself. It runs on a jailbroken PS5 on firmware 14.42.
 
-Based on Save Garage by NotHGM (https://github.com/NotHGM/save-garage)
+Based on Save Garage by NotHGM (https://github.com/NotHGM/save-garage). Parts of this build are a modified version of
+Save Garage. Support Save Garage: https://savegarage.dev/support
 
-The GTA VI editor is a modified version of Save Garage, not the official one. Support the original:
-https://savegarage.dev/support
+## Contents
 
-## What it does
+1. [What you need](#1-what-you-need)
+2. [Install](#2-install)
+3. [Update](#3-update)
+4. [Edit a save](#4-edit-a-save)
+5. [Controls](#5-controls)
+6. [Save formats](#6-save-formats)
+7. [Backups](#7-backups)
+8. [Web UI](#8-web-ui)
+9. [Build from source](#9-build-from-source)
+10. [Credits](#10-credits)
+11. [License](#11-license)
 
-Flan Saves is one payload. Load it and it:
+## 1. What you need
 
-- installs the Flan Saves app on the home screen, and updates it whenever the payload is newer
-- runs the save service the app uses: it mounts your saves, decrypts them, edits them and re-encrypts them, all on
-  the console
+- A PS5 on firmware 14.42 with a userland jailbreak
+- [Payload Manager](https://github.com/itsPLK/ps5-payload-manager)
+- kstuff for your firmware
+- [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus), which puts the Flan Saves tile on the home screen
 
-The app lists the saves found on your console by game and opens each one in its editor.
+## 2. Install
 
-### Games
+1. Open Payload Manager.
+2. Go to **Settings → Manage Sources → Add Source**.
+3. Enter `https://0xflan.github.io/flan-saves/payloads.json` and select **Add**.
+4. Open the **Flan Saves** source and select **Install** on **Flan Saves**.
+5. Load kstuff and ShadowMountPlus.
+6. Load **Flan Saves**. It installs the app and starts the save service. A notification says when it is running.
+7. Open **Flan Saves** from the home screen. The tile appears after ShadowMountPlus scans `/data/homebrew`.
 
-- **GTA VI**: money, health and armour, stats and attributes, weapons and attachments, wardrobe and saved outfits,
-  character looks, garage cars and properties, completion (compendium, challenges, gyms, robberies), map reveal,
-  radio, contacts and cheats.
-- **Ready or Not**: profile, achievements, traits, missions and grades, squad members, and loadouts with every gun,
-  attachment, piece of gear and cosmetic in the game.
-- **Dragon's Dogma 2**: gold and rift crystals, the Arisen and the main pawn (level, vocation, stats), weapon skills and
-  augments, and the inventory by item name.
-- **Armored Core VI**: pilot name, COAM, every OS tuning level and unlock, and the parts you own, by name.
-- **Every other game**: the universal editor reads the formats games save in:
-  - Unreal Engine saves (UE4 and UE5), with item references as name lists from the game's own files and settings files
-    kept inside the save edited setting by setting
-  - Unity saves: .NET BinaryFormatter, MessagePack, JSON
-  - RPG Maker MV and MZ saves
-  - SQLite databases
-  - JSON, XML, property lists (text and binary), INI, key=value and Lua tables
-  - any of these packed in gzip, zlib, LZ4, LZString or base64
+To have Flan Saves ready after every jailbreak, turn on **Autoload** for it in Payload Manager.
 
-  It lists the values by name in groups (Money, Character, Inventory, Progress, Stats, World, Settings) and shows every
-  value of every file in Save Data. Find a Value searches any save for a number you know and changes it.
+## 3. Update
 
-### How it works
+1. Payload Manager shows when a new version is available. Select **Update** on Flan Saves.
+2. Load Flan Saves. It updates the app on the home screen at the same time.
 
-- Values are changed in place in the save's own files. Each file is read back before it is written and must match
-  what was asked for; otherwise the original stays.
-- Every file is backed up to `/data/flan-saves/game_backups` before it changes. GTA VI saves also keep snapshots you
-  can restore from the app.
-- Checksums inside save files (CRC32, Adler-32, MD5, SHA-1, SHA-256) are updated with the data.
-- Game item lists are read once from your own installed game and kept in `/data/flan-saves/catalogs`.
-- The web UI at `http://<PS5 IP>:8082` does the save work from a browser: browse, export, import and back up saves.
+## 4. Edit a save
 
-## Install
+1. Close the game you want to edit.
+2. Open Flan Saves. The left column lists every game that has saves on the console.
+3. Select the game, then the save.
+4. Pick a group on the left (Money, Character, Inventory and so on), then pick a value on the right.
+5. Change the value. Numbers open a number pad, lists open a picker, switches turn on and off.
+6. Press **Triangle** to save. The footer shows how many changes are ready.
+7. Start the game and load that save.
 
-You need Payload Manager, kstuff, and ShadowMountPlus for the home screen tile.
+Flan Saves writes each change into the save's own files, reads every file back to check it, and keeps a backup of each
+file before it changes.
 
-1. In Payload Manager, open **Settings → Manage Sources → Add Source** and add
-   `https://0xflan.github.io/flan-saves/payloads.json`
-2. Install **Flan Saves**.
-3. Load **Flan Saves**. The first load installs the app; the tile shows up once ShadowMountPlus scans
-   `/data/homebrew`.
-4. Open Flan Saves from the home screen.
+## 5. Controls
 
-Add Flan Saves to Payload Manager's autoload to have it ready after every jailbreak. New versions show up in Payload
-Manager; loading one updates the app too.
+| Button | Home screen | Editor |
+| --- | --- | --- |
+| Cross | Open the game or save | Change the value |
+| Circle | | Back |
+| Triangle | Add a note to the save | Save the changes |
+| Square | Refresh the save list | |
+| L1 / R1 | | Previous / next group |
 
-To edit: close the game, open its save in Flan Saves, change what you want, save, then start the game.
+In a number pad, Triangle sets the highest value and Square sets the lowest. In a picker, L1 and R1 switch tabs.
 
-## Build
+## 6. Save formats
 
-- `release/make_release.sh VERSION` builds the app, the payload that carries it, its SHA-256, and the Payload
-  Manager source (`payloads.json`, `icons.json`).
-- `backend/build.sh` builds the payload with the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk)
-  (`PS5_PAYLOAD_SDK`, `LLVM_CONFIG`; `FLAN_APP_TAR` for the app inside it).
-- `save-editor/build.sh` builds the app with the PS5 native app toolchain (`PS5_NATIVE_TOOLCHAIN`, `PS5_CLANG`).
-- `backend/tests/` has the host tests: golden tests against Save Garage, and fuzzing under ASan/UBSan.
+Flan Saves reads the save files of any game in these formats:
 
-## Credits
+- Unreal Engine 4 and 5 saves
+- Unity saves: .NET BinaryFormatter, MessagePack and JSON
+- RPG Maker MV and MZ saves
+- SQLite databases
+- JSON, XML, property lists (text and binary), INI, key=value and Lua tables
+- any of these packed in gzip, zlib, LZ4, LZString, Unreal Engine compression or base64, XOR-encoded, or behind the
+  game's own file header
 
-- [Save Garage](https://github.com/NotHGM/save-garage) by NotHGM: the GTA VI editor's logic and data (GPL-3.0 with its
-  additional terms, see `backend/GTA6-NOTICE.txt` and `backend/GTA6-CREDITS.md`).
-- [garlic-savemgr](https://github.com/earthonion/garlic-savemgr) by earthonion: the save handling the payload is built
-  on (GPL-3.0).
-- [The Grand Archives' ARMORED CORE VI table](https://github.com/The-Grand-Archives/ARMORED-CORE-VI-CT-TGA)
-  (GPL-3.0): Armored Core VI field offsets, OS tuning levels and part names.
-- Dragon's Dogma 2 names: xyzkljl1's MyDD2Mod item tables, the HamboneGames equipment reference and the Fextralife
-  wiki.
-- vgmstream's HE-VAG table for the UI sounds (`ui/NOTICE`).
+The values are listed by name in groups: Money, Character, Inventory, Progress, Stats, World and Settings.
 
-## License
+- **Item names**: in Unreal Engine saves, items, outfits, characters and maps are picked by name from a list. Flan
+  Saves reads the list once from your installed copy of the game, the first time the game runs after you open one of
+  its saves.
+- **Game settings**: settings files kept inside a save (graphics, audio, controls, field of view) are listed setting by
+  setting.
+- **Save Data**: every value of every file in the save, in the order the game stores it.
+- **Find a Value**: works on any save. Enter a number you see in the game (money, ammo, a count) and press Triangle.
+  Change the number in the game, save there, and search again for the new number until one place is left. Then set the
+  value you want.
+- **About This Save**: what each file in the save is.
+
+## 7. Backups
+
+- Before any file changes, a copy goes to `/data/flan-saves/game_backups/<title ID>/` on the console.
+- When a save has snapshots, open it, go to **Backups** and select one to restore it.
+
+## 8. Web UI
+
+While Flan Saves runs, open `http://<PS5 IP address>:8082` in a browser on the same network. From there you can browse
+saves, download and upload save files, export and import saves, and back them up to USB or an FTP server.
+
+## 9. Build from source
+
+1. Install the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) and the PS5 native app toolchain.
+2. Set `PS5_PAYLOAD_SDK`, `PS5_NATIVE_TOOLCHAIN`, `PS5_CLANG` and `LLVM_CONFIG`.
+3. Run `release/make_release.sh <version>`, for example `release/make_release.sh 1.5.0`.
+
+The script builds the app, builds the payload with the app inside it, and writes `flan-saves.elf`, `SHA256SUMS`,
+`payloads.json` and `icons.json` to `release/out/<version>/`.
+
+- `backend/build.sh` builds the payload alone. `FLAN_APP_TAR` points it at the app to carry.
+- `save-editor/build.sh` builds the app alone.
+- `backend/tests/` holds the host tests: golden tests against Save Garage, and fuzzing under ASan and UBSan.
+
+## 10. Credits
+
+- [Save Garage](https://github.com/NotHGM/save-garage) by NotHGM (GPL-3.0 with its additional terms, in its notice
+  and credits files in `backend/`)
+- [garlic-savemgr](https://github.com/earthonion/garlic-savemgr) by earthonion, the save handling the payload is built
+  on (GPL-3.0)
+- vgmstream's HE-VAG table, used to play the UI sounds (`ui/NOTICE`)
+
+## 11. License
 
 GPL-3.0 (`LICENSE`), with Save Garage's additional terms for the parts based on it.

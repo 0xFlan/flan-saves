@@ -12,7 +12,7 @@
 #include "uv_tree.h"
 
 enum { UF_NONE, UF_GVAS, UF_JSON, UF_XML, UF_KV, UF_MSGPACK, UF_NRBF, UF_SQLITE, UF_BPLIST };
-enum { UC_GZIP = 1, UC_ZLIB, UC_B64, UC_LZ4, UC_LZS };
+enum { UC_GZIP = 1, UC_ZLIB, UC_B64, UC_LZ4, UC_LZS, UC_PREFIX, UC_UECHUNK, UC_XOR };
 
 typedef struct {
     int kind;
@@ -282,6 +282,148 @@ static int lz4_frame_encode(const uint8_t *c, size_t n, const ulayer *L, uint8_t
     return 0;
 }
 
+/* ---------------------------------------------------------------- headers, Unreal chunks, XOR */
+/* a format this editor reads starts at d (not a JSON / text guess: a signature) */
+static int known_magic(const uint8_t *d, size_t n) {
+    static const uint8_t NRBF[] = {0x00, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    if (n >= 4 && !memcmp(d, "GVAS", 4)) return 1;
+    if (n >= 16 && !memcmp(d, "SQLite format 3", 16)) return 1;
+    if (n >= 8 && !memcmp(d, "bplist00", 8)) return 1;
+    if (n >= sizeof NRBF && !memcmp(d, NRBF, sizeof NRBF)) return 1;
+    if (n >= 4 && d[0] == 0x04 && d[1] == 0x22 && d[2] == 0x4D && d[3] == 0x18) return 1;
+    if (n >= 3 && d[0] == 0x1f && d[1] == 0x8b && d[2] == 8) return 1;
+    if (n >= 8 && rd_le32(d) == 0x9E2A83C1u && rd_le32(d + 4) == 0) return 1;
+    return 0;
+}
+
+/* zlib into a buffer of a fixed size (deflate expands at most about 1,032 times; never more than 64 MB): a stream that
+ * would need more is not a save. *got: the bytes out. NULL when it doesn't inflate. */
+static uint8_t *zlib_inflate(const uint8_t *d, size_t n, size_t *got) {
+    size_t cap = n > 65536 ? 64u * 1024 * 1024 : n * 1040 + 4096;
+    if (cap > 64u * 1024 * 1024) cap = 64u * 1024 * 1024;
+    uint8_t *o = malloc(cap);
+    if (!o) return NULL;
+    size_t k = tinfl_decompress_mem_to_mem(o, cap, d, n, TINFL_FLAG_PARSE_ZLIB_HEADER);
+    if (k == TINFL_DECOMPRESS_MEM_TO_MEM_FAILED || !k) { free(o); return NULL; }
+    uint8_t *small = realloc(o, k);
+    *got = k;
+    return small ? small : o;
+}
+
+/* a zlib stream that runs to the end of the data, with its Adler-32 right */
+static int zlib_to_end(const uint8_t *d, size_t n) {
+    if (n < 8 || d[0] != 0x78 || ((d[0] << 8) | d[1]) % 31) return 0;
+    size_t got = 0;
+    uint8_t *o = zlib_inflate(d, n, &got);
+    int ok = o && got && got <= 64u * 1024 * 1024 && ((uint32_t)d[n - 4] << 24 | (uint32_t)d[n - 3] << 16 | (uint32_t)d[n - 2] << 8 | d[n - 1]) == adler32_of(o, got);
+    free(o);
+    return ok;
+}
+
+/* zlib of c (header 78 9C, raw deflate, Adler-32) */
+static int zlib_pack(const uint8_t *c, size_t n, uint8_t **out, size_t *out_n) {
+    uint8_t *z = NULL;
+    size_t zn = 0;
+    if (rd_deflate_raw(c, n, &z, &zn) < 0) return -1;
+    uint8_t *o = malloc(zn + 6);
+    if (!o) { free(z); return -1; }
+    o[0] = 0x78;
+    o[1] = 0x9C;
+    memcpy(o + 2, z, zn);
+    uint32_t ad = adler32_of(c, n);
+    o[2 + zn] = (uint8_t)(ad >> 24); o[3 + zn] = (uint8_t)(ad >> 16); o[4 + zn] = (uint8_t)(ad >> 8); o[5 + zn] = (uint8_t)ad;
+    free(z);
+    *out = o;
+    *out_n = zn + 6;
+    return 0;
+}
+
+/* Unreal's compressed archive (FArchive::SerializeCompressed): units of {tag 0x9E2A83C1, chunk size, summary
+ * (compressed, uncompressed), each chunk's (compressed, uncompressed)} then the zlib chunks; 64-bit fields. */
+static uint8_t *ue_chunks_decode(const uint8_t *d, size_t n, size_t *out_n, ulayer *L) {
+    size_t p = 0, o = 0, cap = 0;
+    uint8_t *out = NULL;
+    uint64_t chunk = 0;
+    while (p < n) {
+        if (p + 32 > n || rd_le64(d + p) != 0x9E2A83C1u) goto bad;
+        uint64_t cs = rd_le64(d + p + 8), tot_u = rd_le64(d + p + 24);
+        if (!cs || cs > 64u * 1024 * 1024 || tot_u > 256u * 1024 * 1024 || (chunk && cs != chunk)) goto bad;
+        chunk = cs;
+        uint64_t nch = (tot_u + cs - 1) / cs;
+        size_t q = p + 32;
+        if (q + nch * 16 > n) goto bad;
+        size_t data = q + (size_t)nch * 16;
+        for (uint64_t i = 0; i < nch; i++) {
+            uint64_t c = rd_le64(d + q + i * 16), u = rd_le64(d + q + i * 16 + 8);
+            if (data + c > n || u > cs) goto bad;
+            if (o + u > cap) {
+                size_t nc = cap ? cap : 1 << 20;
+                while (nc < o + u) nc *= 2;
+                uint8_t *nb = realloc(out, nc);
+                if (!nb) goto bad;
+                out = nb;
+                cap = nc;
+            }
+            size_t got = tinfl_decompress_mem_to_mem(out + o, (size_t)u, d + data, (size_t)c, TINFL_FLAG_PARSE_ZLIB_HEADER);
+            if (got != u) goto bad;
+            o += got;
+            data += (size_t)c;
+        }
+        p = data;
+    }
+    if (!o) goto bad;
+    L->hdr = (size_t)chunk;
+    *out_n = o;
+    return out;
+bad:
+    free(out);
+    return NULL;
+}
+
+static int ue_chunks_encode(const uint8_t *c, size_t n, const ulayer *L, uint8_t **out, size_t *out_n) {
+    size_t cs = L->hdr ? L->hdr : 131072, nch = (n + cs - 1) / cs;
+    uint8_t **z = calloc(nch + 1, sizeof *z);
+    size_t *zn = calloc(nch + 1, sizeof *zn), total = 0;
+    int rc = z && zn ? 0 : -1;
+    for (size_t i = 0; !rc && i < nch; i++) {
+        size_t k = n - i * cs < cs ? n - i * cs : cs;
+        if (zlib_pack(c + i * cs, k, &z[i], &zn[i]) < 0) rc = -1;
+        else total += zn[i];
+    }
+    uint8_t *o = rc ? NULL : malloc(32 + nch * 16 + total);
+    if (!o) rc = -1;
+    if (!rc) {
+        rd_put64(o, 0x9E2A83C1u);
+        rd_put64(o + 8, cs);
+        rd_put64(o + 16, total);
+        rd_put64(o + 24, n);
+        size_t p = 32;
+        for (size_t i = 0; i < nch; i++) { size_t k = n - i * cs < cs ? n - i * cs : cs; rd_put64(o + p, zn[i]); rd_put64(o + p + 8, k); p += 16; }
+        for (size_t i = 0; i < nch; i++) { memcpy(o + p, z[i], zn[i]); p += zn[i]; }
+        *out = o;
+        *out_n = p;
+    }
+    for (size_t i = 0; z && i < nch; i++) free(z[i]);
+    free(z);
+    free(zn);
+    return rc;
+}
+
+/* text hidden by XOR with one byte: the key that makes it a JSON or XML document */
+static int xor_key(const uint8_t *d, size_t n) {
+    if (n < 16 || printable(d, n < 256 ? n : 256)) return -1;
+    for (int k = 1; k < 256; k++) {
+        uint8_t c0 = d[0] ^ (uint8_t)k;
+        if (c0 != '{' && c0 != '[' && c0 != '<') continue;
+        size_t m = n < 512 ? n : 512;
+        uint8_t buf[512];
+        for (size_t i = 0; i < m; i++) buf[i] = d[i] ^ (uint8_t)k;
+        if (!printable(buf, m)) continue;
+        return k;
+    }
+    return -1;
+}
+
 static void unwrap(ufile *u) {
     const uint8_t *d = u->src->data;
     size_t n = u->src->len;
@@ -309,12 +451,16 @@ static void unwrap(ufile *u) {
             L.hdr = p;
         } else if (n > 6 && d[0] == 0x78 && ((d[0] << 8) | d[1]) % 31 == 0) {
             size_t got = 0;
-            o = tinfl_decompress_mem_to_heap(d, n, &got, TINFL_FLAG_PARSE_ZLIB_HEADER);
+            o = zlib_inflate(d, n, &got);
             if (!o || !got || got > 64u * 1024 * 1024) { free(o); break; }
             uint32_t ad = n >= 4 ? (uint32_t)d[n - 4] << 24 | (uint32_t)d[n - 3] << 16 | (uint32_t)d[n - 2] << 8 | d[n - 1] : 0;
             if (ad != adler32_of(o, got)) { free(o); break; }        /* trailing data: not a plain zlib file */
             on = got;
             L.kind = UC_ZLIB;
+        } else if (n >= 40 && rd_le64(d) == 0x9E2A83C1u) {
+            o = ue_chunks_decode(d, n, &on, &L);
+            if (!o) break;
+            L.kind = UC_UECHUNK;
         } else if (n > 11 && d[0] == 0x04 && d[1] == 0x22 && d[2] == 0x4D && d[3] == 0x18) {
             o = lz4_frame_decode(d, n, &on, &L);
             if (!o) break;
@@ -330,7 +476,37 @@ static void unwrap(ufile *u) {
             if (!meaningful(o, on)) { free(o); break; }
             L.kind = UC_B64;
         } else {
-            break;
+            /* a game's own header in front of a format this editor reads (kept, its length field updated) */
+            size_t k = 0;
+            if (!known_magic(d, n) && !uv_looks_json(d, n) && !uv_looks_xml(d, n))
+                for (size_t at = 1; at < 1024 && at + 16 < n && !k; at++)
+                    if (known_magic(d + at, n - at) || (d[at] == 0x78 && zlib_to_end(d + at, n - at))) k = at;
+            int xk = k ? -1 : xor_key(d, n);
+            if (k) {
+                o = malloc(n - k);
+                if (!o) break;
+                memcpy(o, d + k, n - k);
+                on = n - k;
+                L.kind = UC_PREFIX;
+                L.hdr = k;
+            } else if (xk > 0) {
+                o = malloc(n);
+                if (!o) break;
+                for (size_t i = 0; i < n; i++) o[i] = d[i] ^ (uint8_t)xk;
+                on = n;
+                /* only when the text really reads as JSON or XML (zeros turned into text look like it) */
+                rd_arena ta;
+                rd_arena_init(&ta);
+                utree tt;
+                memset(&tt, 0, sizeof tt);
+                tt.a = &ta;
+                tt.limit = NODE_LIMIT;
+                int reads = (uv_looks_json(o, on) && uv_read_json(&tt, o, on) == 0) || (uv_looks_xml(o, on) && uv_read_xml(&tt, o, on) == 0);
+                rd_arena_free(&ta);
+                if (!reads) { free(o); break; }
+                L.kind = UC_XOR;
+                L.hdr = (size_t)xk;
+            } else break;
         }
         u->layers[u->nl++] = L;
         u->owned[u->nowned++] = o;
@@ -345,7 +521,8 @@ static const char *layers_text(rd_arena *a, const ufile *u) {
     if (!u->nl) return "";
     const char *s = "";
     for (int i = 0; i < u->nl; i++) {
-        const char *k = u->layers[i].kind == UC_GZIP ? "gzip" : u->layers[i].kind == UC_ZLIB ? "zlib" : u->layers[i].kind == UC_LZ4 ? "LZ4" : u->layers[i].kind == UC_LZS ? "LZString" : "base64";
+        const char *k = u->layers[i].kind == UC_GZIP ? "gzip" : u->layers[i].kind == UC_ZLIB ? "zlib" : u->layers[i].kind == UC_LZ4 ? "LZ4" : u->layers[i].kind == UC_LZS ? "LZString" : u->layers[i].kind == UC_PREFIX ? "a header" :
+                        u->layers[i].kind == UC_UECHUNK ? "Unreal compression" : u->layers[i].kind == UC_XOR ? "XOR" : "base64";
         s = rd_printf(a, "%s%s%s", s, *s ? " + " : "", k);
     }
     return rd_printf(a, " (in %s)", s);
@@ -1842,6 +2019,27 @@ static int rewrap(const ufile *u, const uint8_t *content, size_t clen, uint8_t *
                 }
             }
             free(z);
+        } else if (L->kind == UC_PREFIX) {
+            /* the header as it was, with any 32-bit field that held the payload's length holding the new one */
+            next = malloc(L->hdr + cl);
+            if (next) {
+                memcpy(next, L->in, L->hdr);
+                memcpy(next + L->hdr, cur, cl);
+                nl = L->hdr + cl;
+                uint32_t was = (uint32_t)(L->in_len - L->hdr);
+                for (size_t q = 0; q + 4 <= L->hdr && was != (uint32_t)cl; q++) {
+                    if (rd_le32(next + q) == was) { rd_put32(next + q, (uint32_t)cl); q += 3; }
+                    else if (((uint32_t)next[q] << 24 | (uint32_t)next[q + 1] << 16 | (uint32_t)next[q + 2] << 8 | next[q + 3]) == was) {
+                        next[q] = (uint8_t)(cl >> 24); next[q + 1] = (uint8_t)(cl >> 16); next[q + 2] = (uint8_t)(cl >> 8); next[q + 3] = (uint8_t)cl;
+                        q += 3;
+                    }
+                }
+            }
+        } else if (L->kind == UC_UECHUNK) {
+            if (ue_chunks_encode(cur, cl, L, &next, &nl) < 0) next = NULL;
+        } else if (L->kind == UC_XOR) {
+            next = malloc(cl ? cl : 1);
+            if (next) { for (size_t q = 0; q < cl; q++) next[q] = cur[q] ^ (uint8_t)L->hdr; nl = cl; }
         } else if (L->kind == UC_LZS) {
             if (uv_lzs_encode_b64(cur, cl, &next, &nl) < 0) next = NULL;
         } else if (L->kind == UC_LZ4) {

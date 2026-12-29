@@ -153,6 +153,11 @@ int main(int argc, char **argv) {
                 else if (kind == 3 && at + 4 <= len) { uint32_t v = rnd() % 3 == 0 ? 0xffffffffu : rnd(); memcpy(d + at, &v, 4); }
                 else if (kind == 4 && len + 8 < m.len + 64) { memmove(d + at + 4, d + at, len - at); memcpy(d + at, "\x7f\x00\x00\x00", 4); len += 4; }
             }
+            if (getenv("UV_FUZZ_DUMP")) {                       /* the input of this round, for finding a bad one */
+                FILE *df = fopen(getenv("UV_FUZZ_DUMP"), "wb");
+                if (df) { fwrite(d, 1, len, df); fclose(df); }
+                fprintf(stderr, "round %ld file %s\n", r, m.key);
+            }
             rd_file one = {m.key, d, len};
             gj_buf g, a, b, l;
             gj_buf_init(&g);
