@@ -276,6 +276,19 @@ int main(int argc, char **argv)
         go(kBtnRight, nullptr);
         for (int i = 0; i < std::atoi(argv[5]); ++i) go(kBtnDown, nullptr);
         go(0, "home");
+        if (argc > 8 && std::strcmp(argv[8], "opts") == 0)
+        {
+            go(kBtnOptions, "o0-options");
+            go(kBtnDown, nullptr); go(kBtnCross, "o1-accounts");
+            go(kBtnCross, "o2-confirm"); go(kBtnCircle, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnDown, nullptr); go(kBtnDown, nullptr); go(kBtnCross, "o3-region");
+            go(kBtnCross, "o4-region-confirm"); go(kBtnCross, "o5-copied"); go(kBtnCross, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnDown, nullptr); go(kBtnCross, nullptr); go(kBtnDown, nullptr); go(kBtnDown, nullptr);
+            go(kBtnCross, "o6-keyboard");
+            go(kBtnCircle, nullptr); go(kBtnCircle, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnCross, "o7-exported");
+            return 0;
+        }
         go(kBtnCross, "nav");
         if (argc > 8 && std::strcmp(argv[8], "stick") == 0)
         {

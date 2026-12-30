@@ -104,6 +104,22 @@ bool api_list_saves(SaveList &out)
     }
     return true;
 }
+bool api_users(UserList &out)
+{
+    out = UserList{};
+    UserEntry &a = out.items[out.count++];
+    copy_text(a.id, sizeof a.id, "1000000a"); copy_text(a.name, sizeof a.name, "Player One"); copy_text(a.account_id, sizeof a.account_id, "0123456789ABCDEF");
+    UserEntry &b = out.items[out.count++];
+    copy_text(b.id, sizeof b.id, "1000000b"); copy_text(b.name, sizeof b.name, "Player Two");
+    return true;
+}
+bool api_export_usb(int, char *path, int cap, char *, int) { copy_text(path, cap, "/mnt/usb0/PS5/FLAN-SAVES/PPSA90001_SaveSlot_01_20261230-101500"); return true; }
+bool api_transfer(int idx, const char *uid, const char *aid, const char *tid, char *msg, int)
+{
+    std::printf("[mock] transfer idx=%d uid=%s aid=%s tid=%s\n", idx, uid, aid, tid);
+    msg[0] = 0;
+    return true;
+}
 bool api_status(bool *mounted) { *mounted = g_mounted; return !g_offline; }
 bool api_mount(int, char *, int) { g_mounted = true; return true; }
 bool api_unmount(char *, int) { g_mounted = false; return true; }

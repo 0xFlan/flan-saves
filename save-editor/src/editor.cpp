@@ -143,7 +143,8 @@ enum class DialogAction
     None,
     Discard,
     Restore,
-    Dismiss
+    Dismiss,
+    Transfer // runs g_pending
 };
 
 constexpr int kMaxRows = 320;
@@ -224,7 +225,7 @@ struct State
     float number_anchor_y;
 
     // Choice dropdown
-    char choice_labels[8][32]{};
+    char choice_labels[16][48]{};
     int choice_count = 0;
     int choice_current = 0;
     int choice_focus = 0;
@@ -272,6 +273,15 @@ SlotNote g_notes[64];
 int g_note_count = 0;
 bool g_notes_loaded = false;
 Keyboard g_note_kb;
+Keyboard g_id_kb;           // an Account ID or Title ID typed in from Save Options
+UserList g_users{};         // the console's users, from the last save list load
+Job g_pending{};            // the Save Options job waiting for its confirm dialog
+bool g_modal_reopened = false; // a choice opened another modal; keep it
+enum class ChoiceMode { None, SaveOptions, Account, Region };
+ChoiceMode g_choice_mode = ChoiceMode::None;
+ChoiceMode g_id_mode = ChoiceMode::None;
+int g_opt_save = -1;        // SaveList index of the save Save Options was opened on
+char g_region_tids[16][16];
 Keyboard g_text_kb;          // a text value: a generic string field, or a Save Data text
 int g_text_field = -1;       // the generic field it edits
 int g_text_raw = -1;         // or the Save Data item
@@ -3640,8 +3650,15 @@ void open_leave_choice(float anchor_y)
     play(Cue::OpenMenu);
 }
 
+bool save_options_choice(); // Save Options menus, defined with them below
+
 void commit_choice()
 {
+    if (g_choice_mode != ChoiceMode::None)
+    {
+        save_options_choice();
+        return;
+    }
     if (g_choice_field >= 0)
     {
         const GenField &f = g.gen.fields[g_choice_field];
@@ -4223,15 +4240,244 @@ void input_choice(unsigned p)
     }
     if (p & kBtnCross)
     {
+        g_modal_reopened = false;
         commit_choice();
-        g.modal = Modal::None;
+        if (!g_modal_reopened)
+        {
+            g.modal = Modal::None;
+        }
+        g_modal_reopened = false;
         play(Cue::Enter);
     }
     else if (p & kBtnCircle)
     {
+        g_choice_mode = ChoiceMode::None;
         g.modal = Modal::None;
         play(Cue::CloseMenu);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Save Options (Options on a save): export to USB, copy for another account, change region
+// ---------------------------------------------------------------------------
+
+const SaveEntry *selected_save()
+{
+    if (g.page != Page::Home || g.column != Column::Pane || g.home_pane < 0 || g.home_pane >= g.row_count ||
+        g.rows[g.home_pane].id != RowId::Save || g.home_nav < 0 || g.home_nav >= g.game_count)
+        return nullptr;
+    const Game &game = g.games[g.home_nav];
+    const int row = g.rows[g.home_pane].index;
+    return row >= 0 && row < game.count ? &g.saves.items[game.saves[row]] : nullptr;
+}
+
+const SaveEntry *options_save()
+{
+    return g_opt_save >= 0 && g_opt_save < g.saves.count ? &g.saves.items[g_opt_save] : nullptr;
+}
+
+void run_pending(const char *busy)
+{
+    if (!g.platform.submit || !g.platform.submit(g_pending))
+    {
+        play(Cue::Error);
+        return;
+    }
+    g.running = g_pending.kind;
+    g.modal = Modal::Busy;
+    copy_text(g.busy_text, sizeof g.busy_text, busy);
+}
+
+void options_menu(ChoiceMode mode)
+{
+    g_choice_mode = mode;
+    g_choice_field = -1;
+    g_choice_leave = false;
+    g.choice_current = -1;
+    g.choice_focus = 0;
+    g.choice_anchor_y = g.home_pane >= 0 ? row_center_y(g.home_pane) : 400.0f;
+    if (g.choice_anchor_y > 700.0f) g.choice_anchor_y = 700.0f;
+    g.modal = Modal::Choice;
+    g.modal_t = 0.0f;
+    g_modal_reopened = true;
+    play(Cue::OpenMenu);
+}
+
+void open_save_options()
+{
+    const SaveEntry *e = selected_save();
+    if (!e) return;
+    g_opt_save = static_cast<int>(e - g.saves.items);
+    g.choice_count = 0;
+    copy_text(g.choice_labels[g.choice_count++], 48, "Export to USB");
+    copy_text(g.choice_labels[g.choice_count++], 48, "Copy to Another Account");
+    copy_text(g.choice_labels[g.choice_count++], 48, "Change Region");
+    options_menu(ChoiceMode::SaveOptions);
+}
+
+void pending_for(const SaveEntry &e, JobKind kind)
+{
+    g_pending = Job{};
+    g_pending.kind = kind;
+    g_pending.list_index = e.list_index;
+    g_pending.game = game_kind(e.title_id);
+    copy_text(g_pending.uid, sizeof g_pending.uid, e.user_id);
+}
+
+void open_account_menu()
+{
+    g.choice_count = 0;
+    for (int i = 0; i < g_users.count && g.choice_count < 12; ++i)
+    {
+        char label[48];
+        char *at = append_text(label, label + sizeof label, g_users.items[i].name);
+        if (g_users.items[i].account_id[0])
+            append_text(append_text(at, label + sizeof label, "  \xC2\xB7  0x"), label + sizeof label, g_users.items[i].account_id);
+        copy_text(g.choice_labels[g.choice_count++], 48, label);
+    }
+    copy_text(g.choice_labels[g.choice_count++], 48, "Enter an Account ID\xE2\x80\xA6");
+    options_menu(ChoiceMode::Account);
+}
+
+void open_region_menu(const SaveEntry &e)
+{
+    static const char *const kGta[] = {"PPSA01547", "PPSA29660", "PPSA38500"};
+    int n = 0;
+    auto add = [&](const char *tid) {
+        if (n >= 10 || same_text(tid, e.title_id)) return;
+        for (int k = 0; k < n; ++k) if (same_text(g_region_tids[k], tid)) return;
+        copy_text(g_region_tids[n++], 16, tid);
+    };
+    if (game_kind(e.title_id) == GameKind::Gta6)
+        for (const char *t : kGta) add(t);
+    // other Title IDs on the console with the same game name
+    for (int i = 0; i < g.saves.count; ++i)
+        if (e.title_name[0] && same_text(g.saves.items[i].title_name, e.title_name)) add(g.saves.items[i].title_id);
+    g.choice_count = 0;
+    for (int k = 0; k < n; ++k) copy_text(g.choice_labels[g.choice_count++], 48, g_region_tids[k]);
+    copy_text(g.choice_labels[g.choice_count++], 48, "Enter a Title ID\xE2\x80\xA6");
+    options_menu(ChoiceMode::Region);
+}
+
+void confirm_transfer(const SaveEntry &e)
+{
+    char text[320];
+    char *at = text;
+    char *end = text + sizeof text;
+    if (g_pending.tid[0])
+    {
+        at = append_text(at, end, "A copy of this save is installed under Title ID ");
+        at = append_text(at, end, g_pending.tid);
+        at = append_text(at, end, ", for the same user. Play that copy of the game to load it.");
+    }
+    else
+    {
+        at = append_text(at, end, "A copy of this save is signed for ");
+        if (g_pending.aid[0])
+        {
+            at = append_text(append_text(at, end, "Account ID 0x"), end, g_pending.aid);
+        }
+        else
+        {
+            const char *name = g_pending.uid;
+            for (int i = 0; i < g_users.count; ++i)
+                if (same_text(g_users.items[i].id, g_pending.uid)) name = g_users.items[i].name;
+            at = append_text(at, end, name);
+        }
+        at = append_text(at, end, " and installed for that user.");
+    }
+    append_text(at, end, " A save already there with the same name is kept as a backup first.");
+    (void)e;
+    open_dialog(g_pending.tid[0] ? "Change Region?" : "Copy to Account?", text, "Copy", "Cancel", DialogAction::Transfer);
+    g_modal_reopened = true;
+}
+
+// Cross in a Save Options menu.
+bool save_options_choice()
+{
+    const ChoiceMode mode = g_choice_mode;
+    g_choice_mode = ChoiceMode::None;
+    const SaveEntry *e = options_save();
+    if (!e) return false;
+    const int pick = g.choice_focus;
+    if (mode == ChoiceMode::SaveOptions)
+    {
+        if (pick == 0)
+        {
+            pending_for(*e, JobKind::ExportUsb);
+            run_pending("Copying the save to the USB drive\xE2\x80\xA6");
+            g_modal_reopened = true;
+        }
+        else if (pick == 1)
+        {
+            open_account_menu();
+        }
+        else
+        {
+            open_region_menu(*e);
+        }
+        return true;
+    }
+    if (pick == g.choice_count - 1) // "Enter ..."
+    {
+        g_id_mode = mode;
+        keyboard_open(g_id_kb, mode == ChoiceMode::Account ? "Account ID (16 hex digits)" : "Title ID (like PPSA01234)", "", false,
+                      mode == ChoiceMode::Account ? 18 : 9);
+        return true;
+    }
+    pending_for(*e, JobKind::Transfer);
+    if (mode == ChoiceMode::Account)
+    {
+        if (pick < 0 || pick >= g_users.count) return false;
+        copy_text(g_pending.uid, sizeof g_pending.uid, g_users.items[pick].id);
+    }
+    else
+    {
+        copy_text(g_pending.tid, sizeof g_pending.tid, g_region_tids[pick]);
+    }
+    confirm_transfer(*e);
+    return true;
+}
+
+// The ID keyboard finished with text: check it and ask to confirm.
+void id_entered(const char *text)
+{
+    const SaveEntry *e = options_save();
+    if (!e) return;
+    char v[24] = {0};
+    int n = 0;
+    const char *p = text;
+    if (g_id_mode == ChoiceMode::Account && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+    for (; *p && n < 23; ++p)
+    {
+        char c = *p;
+        if (c == ' ') continue;
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
+        v[n++] = c;
+    }
+    bool ok;
+    if (g_id_mode == ChoiceMode::Account)
+    {
+        ok = n == 16;
+        for (int i = 0; ok && i < 16; ++i) ok = (v[i] >= '0' && v[i] <= '9') || (v[i] >= 'A' && v[i] <= 'F');
+    }
+    else
+    {
+        ok = n == 9;
+        for (int i = 0; ok && i < 9; ++i) ok = i < 4 ? (v[i] >= 'A' && v[i] <= 'Z') : (v[i] >= '0' && v[i] <= '9');
+    }
+    if (!ok)
+    {
+        play(Cue::Error);
+        open_dialog(g_id_mode == ChoiceMode::Account ? "Not an Account ID" : "Not a Title ID",
+                    g_id_mode == ChoiceMode::Account ? "An Account ID has 16 hex digits (0-9, A-F), like 0123456789ABCDEF."
+                                                     : "A Title ID has 4 letters and 5 digits, like PPSA01547.",
+                    "OK", nullptr, DialogAction::Dismiss);
+        return;
+    }
+    pending_for(*e, JobKind::Transfer);
+    copy_text(g_id_mode == ChoiceMode::Account ? g_pending.aid : g_pending.tid, 20, v);
+    confirm_transfer(*e);
 }
 
 void input_dialog(unsigned p)
@@ -4282,6 +4528,11 @@ void input_dialog(unsigned p)
         play(Cue::Yes);
         start_restore(g.dialog_index);
     }
+    else if (action == DialogAction::Transfer)
+    {
+        play(Cue::Yes);
+        run_pending("Copying the save\xE2\x80\xA6");
+    }
 }
 
 void input_main(unsigned p)
@@ -4313,6 +4564,20 @@ void input_main(unsigned p)
         }
         return;
     }
+    if (g_id_kb.open)
+    {
+        Cue cue = Cue::Count;
+        const int r = keyboard_input(g_id_kb, p, cue);
+        if (cue != Cue::Count)
+        {
+            play(cue);
+        }
+        if (r == 1)
+        {
+            id_entered(g_id_kb.text);
+        }
+        return;
+    }
     if (g_note_kb.open)
     {
         Cue cue = Cue::Count;
@@ -4327,6 +4592,11 @@ void input_main(unsigned p)
             note_set(g.saves.items[game->saves[g_note_row]], g_note_kb.text);
             toast(g_note_kb.text[0] ? "Note saved" : "Note removed");
         }
+        return;
+    }
+    if (!editor && (p & kBtnOptions) && selected_save())
+    {
+        open_save_options();
         return;
     }
     if (!editor && (p & kBtnTriangle) && g.column == Column::Pane && g.home_pane >= 0 && g.home_pane < g.row_count &&
@@ -4467,6 +4737,39 @@ void handle_result(JobResult &r)
     }
     switch (kind)
     {
+    case JobKind::ExportUsb:
+        if (!r.ok)
+        {
+            play(Cue::Error);
+            open_dialog("Couldn't Export", r.message, "OK", nullptr, DialogAction::Dismiss);
+            return;
+        }
+        {
+            char text[320];
+            append_text(append_text(text, text + sizeof text, "The save is on the USB drive in "), text + sizeof text,
+                        r.message[0] ? r.message : "PS5/FLAN-SAVES");
+            play(Cue::Yes);
+            open_dialog("Exported to USB", text, "OK", nullptr, DialogAction::Dismiss);
+        }
+        return;
+    case JobKind::Transfer:
+        if (r.saves.online && r.saves.count > 0)
+        {
+            g.saves = r.saves;
+            g.game_count = build_games(g.saves, g.games, kMaxGames);
+            if (r.users.count) g_users = r.users;
+            g_opt_save = -1;
+        }
+        if (!r.ok)
+        {
+            play(Cue::Error);
+            open_dialog("Couldn't Copy", r.message, "OK", nullptr, DialogAction::Dismiss);
+            return;
+        }
+        play(Cue::Yes);
+        open_dialog("Save Copied", r.message[0] ? r.message : "The copy is on the home screen with the other saves of that game.",
+                    "OK", nullptr, DialogAction::Dismiss);
+        return;
     case JobKind::LoadSaves:
         g.loading = false;
         g.loaded = true;
@@ -4474,6 +4777,8 @@ void handle_result(JobResult &r)
         if (r.ok)
         {
             g.saves = r.saves;
+            g_users = r.users;
+            g_opt_save = -1;
             g.game_count = build_games(g.saves, g.games, kMaxGames);
             bool changed = false;
             for (int h = 0; h < g.hours_count; ++h)
@@ -4865,11 +5170,12 @@ void draw_home_hints(Surface &s)
     {
         return;
     }
-    const Hint hints[] = {{PadGlyph::Triangle, "Note"}, {PadGlyph::Cross, "Open"}, {PadGlyph::Square, "Refresh"}};
+    const Hint hints[] = {{PadGlyph::Options, "Options"}, {PadGlyph::Triangle, "Note"}, {PadGlyph::Cross, "Open"}, {PadGlyph::Square, "Refresh"}};
     const bool on_save = g.column == Column::Pane && g.home_pane >= 0 && g.home_pane < g.row_count &&
                          g.rows[g.home_pane].id == RowId::Save;
-    hint_bar(s, X(theme::kPaneRight), 1048.0f, on_save ? hints : hints + 1, on_save ? 3 : 2);
+    hint_bar(s, X(theme::kPaneRight), 1048.0f, on_save ? hints : hints + 2, on_save ? 4 : 2);
     keyboard_draw(s, g_note_kb);
+    keyboard_draw(s, g_id_kb);
     keyboard_draw(s, g_text_kb);
 }
 
@@ -5150,7 +5456,7 @@ void editor_init(const Platform &platform)
 // row in view (scrolling down) or the last (scrolling up).
 void editor_scroll(float px)
 {
-    if (px == 0.0f || g.modal != Modal::None) return;
+    if (px == 0.0f || g.modal != Modal::None || g_note_kb.open || g_text_kb.open || g_id_kb.open) return;
     if (picker_is_open()) { picker_scroll(px); return; }
     if (looks_is_open()) { looks_scroll(px); return; }
     if (g.row_count <= 0) return;
@@ -5366,6 +5672,7 @@ void editor_update(float dt)
     picker_update(dt);
     keyboard_update(g_note_kb, dt);
     keyboard_update(g_text_kb, dt);
+    keyboard_update(g_id_kb, dt);
     nav_follow();
     g.nav_scroll = approach(g.nav_scroll, g.nav_scroll_target, dt, 0.07f);
 }

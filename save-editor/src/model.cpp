@@ -317,7 +317,7 @@ int build_games(const SaveList &list, Game *games, int capacity)
             game.count = 0;
         }
         Game &game = games[g];
-        if (game.count >= kMaxSaves)
+        if (game.count >= kMaxGameSaves)
         {
             continue;
         }

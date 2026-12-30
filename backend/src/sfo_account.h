@@ -84,6 +84,30 @@ done:
     return ret;
 }
 
+/* Region change: write a new TITLE_ID (4 letters + 5 digits), and the copies of it in PARAMS (title at +0x2C,
+ * game title at +0x38 when it was the old one), then read TITLE_ID back. */
+static int sfo_set_title_id(const char *path, const char *old_tid, const char *tid) {
+    if (strlen(tid) != 9) return -1;
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return -1;
+    off_t off, params;
+    char check[12];
+    int ret = -1;
+    if (sfo_field_offset(fd, "TITLE_ID", 0, 10, &off) < 0) goto done;
+    if (pwrite(fd, tid, 10, off) != 10) goto done;
+    if (sfo_field_offset(fd, "PARAMS", 0x2C, 24, &params) == 0) {
+        char field[12] = {0};
+        memcpy(field, tid, 9);
+        if (pread(fd, check, 12, params) == 12 && !strncmp(check, old_tid, 12) && pwrite(fd, field, 12, params) != 12) goto done;
+        if (pread(fd, check, 12, params + 12) == 12 && !strncmp(check, old_tid, 12) && pwrite(fd, field, 12, params + 12) != 12) goto done;
+    }
+    if (fsync(fd) < 0 || pread(fd, check, 10, off) != 10 || memcmp(check, tid, 10)) goto done;
+    ret = 0;
+done:
+    close(fd);
+    return ret;
+}
+
 /* PS4 ownership includes the whole PARAMS record, not just ACCOUNT_ID.
  * The record is copied only from the selected user's same-title/same-slot save. */
 static int sfo_read_owner_params(const char *path, const uint8_t account[8], uint32_t uid,

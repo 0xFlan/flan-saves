@@ -5231,18 +5231,20 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              char stack[64][MAX_PATH_LEN];
              int depth[64], top = 0, first = 1;
              for (int r = 0; r < 3; ++r) { snprintf(stack[top], MAX_PATH_LEN, "%s", roots[r]); depth[top++] = 0; }
-             while (top > 0 && len + 1024 < cap) {
+             while (top > 0 && len + 1200 < cap) {
                  char dir[MAX_PATH_LEN]; int d = depth[--top];
                  snprintf(dir, sizeof dir, "%s", stack[top]);
                  DIR *dp = opendir(dir);
                  if (!dp) continue;
                  struct dirent *de;
-                 while ((de = readdir(dp)) && len + 1024 < cap) {
-                     if (de->d_name[0] == '.' || strpbrk(de->d_name, "\"\\")) continue;
+                 while ((de = readdir(dp)) && len + 1200 < cap) {
+                     int bad = de->d_name[0] == '.' || strpbrk(de->d_name, "\"\\") != NULL;
+                     for (const char *c = de->d_name; !bad && *c; c++) bad = (unsigned char)*c < 0x20;
+                     if (bad) continue;
                      char full[MAX_PATH_LEN];
                      snprintf(full, sizeof full, "%s/%s", dir, de->d_name);
                      struct stat st;
-                     if (stat(full, &st) < 0) continue;
+                     if (lstat(full, &st) < 0) continue;
                      if (S_ISDIR(st.st_mode)) { if (d < 6 && top < 64) { snprintf(stack[top], MAX_PATH_LEN, "%s", full); depth[top++] = d + 1; } continue; }
                      if (!S_ISREG(st.st_mode)) continue;
                      len += snprintf(out + len, cap - len, "%s{\"path\":\"%s\",\"size\":%lld,\"mtime\":%lld}", first ? "" : ",", full, (long long)st.st_size, (long long)st.st_mtime);
@@ -5269,7 +5271,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock, "{\"error\":\"not a capture\"}"); close(sock); return NULL;
          }
          struct stat cst;
-         int cfd = stat(cpath, &cst) == 0 && S_ISREG(cst.st_mode) ? open(cpath, O_RDONLY) : -1;
+         int cfd = lstat(cpath, &cst) == 0 && S_ISREG(cst.st_mode) ? open(cpath, O_RDONLY | O_NOFOLLOW) : -1;
          if (cfd < 0) { http_json(sock, "{\"error\":\"File not found\"}"); close(sock); return NULL; }
          char chdr[512];
          int chl = snprintf(chdr, sizeof chdr, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n", (long long)cst.st_size);
@@ -7296,7 +7298,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      /* GET /api/users -> list users with usernames */
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/users") == 0) {
          DIR *home = opendir("/user/home");
-         char json[2048] = "{\"users\":[";
+         char json[4096] = "{\"users\":[";
          int pos = strlen(json), first = 1;
          if (home) {
              struct dirent *ue;
@@ -7312,9 +7314,14 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      close(fd);
                  }
                  if (!uname[0]) snprintf(uname, sizeof(uname), "User %s", ue->d_name);
+                 for (char *c = uname; *c; c++) if (*c == '"' || *c == '\\' || (unsigned char)*c < 0x20) *c = '_';
+                 uint64_t uaid = 0;
+                 char aid_txt[24] = "";
+                 if (get_account_id_for_user(ue->d_name, &uaid) == 0) snprintf(aid_txt, sizeof(aid_txt), "%016llX", (unsigned long long)uaid);
+                 if (pos > (int)sizeof(json) - 128) break;
                  if (!first) json[pos++] = ',';
                  pos += snprintf(json + pos, sizeof(json) - pos,
-                     "{\"id\":\"%s\",\"name\":\"%s\"}", ue->d_name, uname);
+                     "{\"id\":\"%s\",\"name\":\"%s\",\"account_id\":\"%s\"}", ue->d_name, uname, aid_txt);
                  first = 0;
              }
              closedir(home);
@@ -7981,6 +7988,115 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          return;
      }
 
+     /* GET /api/export_usb?idx=N[&usb=K]: everything about one save on a USB drive, for sharing it or sending it in.
+      * /mnt/usbK/PS5/FLAN-SAVES/<TITLE>_<save>_<time>/ holds encrypted/ (the save as the console stores it),
+      * decrypted/ (its files, with the real param.sfo) and info.txt (the title, the save's owner and this console). */
+     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/export_usb", 15) == 0) {
+         if (g_save_count == 0) scan_saves(); /* idx is from the app's last /api/saves */
+         int idx = -1, usb_num = -1;
+         char *p = strstr(url, "idx=");
+         if (p) idx = atoi(p + 4);
+         p = strstr(url, "usb=");
+         if (p) usb_num = atoi(p + 4);
+         if (idx < 0 || idx >= g_save_count) { http_json(sock, "{\"error\":\"Invalid index\"}"); return; }
+         if (usb_num < 0 || usb_num > 7) {
+             usb_num = -1;
+             for (int u = 0; u < 8 && usb_num < 0; u++) {
+                 char m[32]; struct stat ust;
+                 snprintf(m, sizeof(m), "/mnt/usb%d", u);
+                 if (stat(m, &ust) == 0 && S_ISDIR(ust.st_mode)) {
+                     char probe[48];
+                     snprintf(probe, sizeof(probe), "/mnt/usb%d/.flan-probe", u);
+                     int fd = open(probe, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                     if (fd >= 0) { close(fd); unlink(probe); usb_num = u; }
+                 }
+             }
+             if (usb_num < 0) { http_json(sock, "{\"error\":\"No USB drive found. Connect a USB drive formatted exFAT or FAT32.\"}"); return; }
+         }
+         save_entry_t *s = &g_saves[idx];
+         pid_t rpid = getpid();
+         kernel_set_ucred_uid(rpid, 0);
+         kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
+         char base[MAX_PATH_LEN], dir[MAX_PATH_LEN], sub[MAX_PATH_LEN];
+         time_t now = time(NULL);
+         struct tm tmv; gmtime_r(&now, &tmv);
+         const char *sname = strncmp(s->save_name, "sdimg_", 6) == 0 ? s->save_name + 6 : s->save_name;
+         snprintf(base, sizeof(base), "/mnt/usb%d/PS5/FLAN-SAVES", usb_num);
+         recursive_mkdir(base);
+         snprintf(dir, sizeof(dir), "%s/%s_%s_%04d%02d%02d-%02d%02d%02d", base, s->title_id, sname,
+                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+         for (char *c = dir + strlen(base) + 1; *c; c++) if (strchr(":*?\"<>|\\", *c)) *c = '_';
+         if (mkdir(dir, 0777) < 0 && errno != EEXIST) { http_json(sock, "{\"error\":\"Could not write to the USB drive\"}"); return; }
+         /* encrypted: the image (and a PS4 save's key) as stored */
+         snprintf(sub, sizeof(sub), "%s/encrypted", dir);
+         mkdir(sub, 0777);
+         char dst[MAX_PATH_LEN];
+         const char *leaf = strrchr(s->path, '/');
+         snprintf(dst, sizeof(dst), "%s/%s", sub, leaf ? leaf + 1 : s->save_name);
+         int enc_ok = copy_file(s->path, dst) == 0;
+         if (s->is_ps4 && strncmp(s->save_name, "sdimg_", 6) == 0) {
+             char key_src[MAX_PATH_LEN], key_dst[MAX_PATH_LEN];
+             char *slash = strrchr(s->path, '/');
+             if (slash) {
+                 snprintf(key_src, sizeof(key_src), "%.*s/%s.bin", (int)(slash - s->path), s->path, sname);
+                 snprintf(key_dst, sizeof(key_dst), "%s/%s.bin", sub, sname);
+                 copy_file(key_src, key_dst);
+             }
+         }
+         /* decrypted: mount read-only and copy the files out */
+         int dec_ok = 0;
+         char sfo_note[160] = "";
+         sfo_info_t sfo; memset(&sfo, 0, sizeof(sfo));
+         if (g_mounted) unmount_save();
+         if (mount_save(idx) >= 0) {
+             g_mount_discard_changes = 1; /* read only: never copy the image back over the original */
+             snprintf(sub, sizeof(sub), "%s/decrypted", dir);
+             mkdir(sub, 0777);
+             dec_ok = copy_dir_recursive(g_mount_point, sub) == 0;
+             char usb_sfo[MAX_PATH_LEN];
+             snprintf(usb_sfo, sizeof(usb_sfo), "%s/sce_sys/param.sfo", sub);
+             if (ps5param_cached_for_mount(g_mount_point)) install_sfo_file(usb_sfo, ps5param_cache_data(), ps5param_cache_size());
+             if (parse_sfo(usb_sfo, &sfo) != 0) snprintf(sfo_note, sizeof(sfo_note), "(param.sfo could not be read)");
+             unmount_save();
+         }
+         /* info.txt */
+         char user_name[17] = {0}, upath[MAX_PATH_LEN];
+         snprintf(upath, sizeof(upath), "/user/home/%s/username.dat", s->user_id);
+         int ufd = open(upath, O_RDONLY);
+         if (ufd >= 0) { read(ufd, user_name, 16); close(ufd); }
+         uint64_t user_aid = 0;
+         int have_aid = s->user_id[0] && get_account_id_for_user(s->user_id, &user_aid) == 0;
+         uint32_t fw = kernel_get_fw_version();
+         const char *tname = title_name_for(s->title_id);
+         snprintf(dst, sizeof(dst), "%s/info.txt", dir);
+         FILE *f = fopen(dst, "w");
+         if (f) {
+             fprintf(f, "Flan Saves %s export\n\n", GARLIC_VERSION);
+             fprintf(f, "Title ID:         %s\n", s->title_id);
+             fprintf(f, "Game:             %s\n", tname ? tname : (sfo.main_title[0] ? sfo.main_title : ""));
+             fprintf(f, "Save:             %s\n", s->save_name);
+             fprintf(f, "Save type:        %s\n", s->is_ps4 ? "PS4" : "PS5");
+             struct stat img_st;
+             fprintf(f, "Save size:        %lld bytes\n", stat(s->path, &img_st) == 0 ? (long long)img_st.st_size : 0LL);
+             fprintf(f, "Save Account ID:  %016llX %s\n", (unsigned long long)sfo.account_id, sfo_note);
+             fprintf(f, "Save subtitle:    %s\n", sfo.sub_title);
+             fprintf(f, "Owner user:       %s (%s)\n", user_name, s->user_id);
+             if (have_aid) fprintf(f, "Owner Account ID: %016llX\n", (unsigned long long)user_aid);
+             fprintf(f, "Firmware:         %x.%02x\n", (fw >> 24) & 0xff, (fw >> 16) & 0xff);
+             fprintf(f, "Exported:         %04d-%02d-%02d %02d:%02d:%02d UTC\n", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+             fprintf(f, "Encrypted copy:   %s\nDecrypted files:  %s\n", enc_ok ? "yes" : "no", dec_ok ? "yes" : "no");
+             fclose(f);
+         }
+         sync();
+         if (!enc_ok && !dec_ok) { http_json(sock, "{\"error\":\"Could not copy the save to the USB drive\"}"); return; }
+         char json[MAX_PATH_LEN + 128], esc_dir[MAX_PATH_LEN * 2];
+         json_escape(dir, esc_dir, sizeof(esc_dir));
+         snprintf(json, sizeof(json), "{\"ok\":true,\"path\":\"%s\",\"decrypted\":%s,\"encrypted\":%s}", esc_dir,
+                  dec_ok ? "true" : "false", enc_ok ? "true" : "false");
+         http_json(sock, json);
+         return;
+     }
      /* GET /api/unmount: an already completed finalization is not a native
       * unmount failure. A real failure still keeps the tracked mount intact. */
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/unmount") == 0) {
@@ -9372,6 +9488,12 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock, json); return;
          }
 
+         /* keep=1: a full copy, for copying a save to another user/account/title (Save Options) */
+         if (strstr(url, "keep=1")) {
+             if (s->is_ps4) { unmount_save(); unlink(tmp); http_json(sock, "{\"error\":\"PS4 saves can't be copied this way yet\"}"); return; }
+             http_json(sock, "{\"ok\":true,\"kept\":true}");
+             return;
+         }
          /* Delete all contents */
          delete_recursive(g_mount_point);
          sync();
@@ -10523,6 +10645,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          if (!g_mounted) {
              http_json(sock, "{\"error\":\"No save mounted\"}"); return;
          }
+         /* import rewrites the mounted image and removes it afterwards: never a save in place on the console */
+         if (strncmp(g_mounted_path, "/user/", 6) == 0 || strncmp(g_mounted_path, "/system_data/", 13) == 0) {
+             http_json(sock, "{\"error\":\"Import needs a copy of the save, not the save itself\"}"); return;
+         }
 
          /* Parse param.sfo from mounted save */
          char sfo_path[MAX_PATH_LEN];
@@ -10618,6 +10744,24 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock, "{\"error\":\"param.sfo missing TITLE_ID or SAVEDATA_DIRECTORY\"}");
              return;
          }
+         /* tid=: install under another title ID (another region of the same game) */
+         {
+             char *tq = strstr(url, "tid=");
+             char new_tid[16] = {0};
+             int ti = 0;
+             if (tq) for (tq += 4; tq[ti] && tq[ti] != '&' && ti < 15; ti++) new_tid[ti] = tq[ti];
+             if (new_tid[0]) {
+                 int ok = strlen(new_tid) == 9;
+                 for (int i = 0; ok && i < 9; i++) ok = i < 4 ? (new_tid[i] >= 'A' && new_tid[i] <= 'Z') : (new_tid[i] >= '0' && new_tid[i] <= '9');
+                 if (!ok) { http_json(sock, "{\"error\":\"Title ID must be 4 capital letters and 5 digits, like PPSA01234\"}"); return; }
+                 if (strcmp(new_tid, sfo.title_id)) {
+                     if (sfo_set_title_id(sfo_path, sfo.title_id, new_tid) < 0) { http_json(sock, "{\"error\":\"Could not write the new Title ID\"}"); return; }
+                     logprintf("[Flan Saves] import: title %s -> %s\n", sfo.title_id, new_tid);
+                     if (!strcmp(sfo.game_title_id, sfo.title_id)) snprintf(sfo.game_title_id, sizeof(sfo.game_title_id), "%s", new_tid);
+                     snprintf(sfo.title_id, sizeof(sfo.title_id), "%s", new_tid);
+                 }
+             }
+         }
          /* Detect PS4 vs PS5 from SFO FORMAT field: "obs"=PS4, "ppr"=PS5 */
          g_enc_ps4 = sfo_is_ps4(&sfo, g_enc_ps4);
          printf("[Flan Saves] import: title_id=%s dir=%s title=%s blocks=%llu FORMAT=%s %s\n",
@@ -10662,6 +10806,22 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          /* Read local account_id from registry */
          uint64_t local_aid = 0;
          int owner_result = patch_import_sfo_owner(sfo_path, sfo.account_id, uid_hex, uid, g_enc_ps4, &local_aid);
+         /* aid=: sign for an Account ID typed in by hand instead of the user's own */
+         {
+             char *aq = strstr(url, "aid=");
+             char aid_hex[24] = {0};
+             int ai = 0;
+             if (aq) for (aq += 4; aq[ai] && aq[ai] != '&' && ai < 23; ai++) aid_hex[ai] = aq[ai];
+             if (aid_hex[0]) {
+                 uint8_t typed[8];
+                 if (sfo_account_from_hex(aid_hex, typed) < 0) { http_json(sock, "{\"error\":\"Account ID must be 16 hex digits\"}"); return; }
+                 if (patch_sfo_account(sfo_path, typed, &uid) < 0 && patch_sfo_account(sfo_path, typed, NULL) < 0) {
+                     http_json(sock, "{\"error\":\"Could not write the Account ID\"}"); return;
+                 }
+                 memcpy(&local_aid, typed, 8);
+                 owner_result = 0;
+             }
+         }
          const char *owner_warning = import_owner_warning(owner_result);
          if (owner_warning[0]) logprintf("[Flan Saves] WARNING: %s\n", owner_warning);
          printf("[Flan Saves] import: resigned aid=%016llX uid=0x%x\n",
@@ -10757,6 +10917,24 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          /* Create directories */
          recursive_mkdir(sd_dir);
+
+         /* A save already there is copied to /data/flan-saves/replaced first */
+         {
+             struct stat dst_st;
+             if (stat(sd_dst, &dst_st) == 0 && S_ISREG(dst_st.st_mode)) {
+                 char bdir[MAX_PATH_LEN], bdst[MAX_PATH_LEN];
+                 snprintf(bdir, sizeof(bdir), "/data/flan-saves/replaced/%s/%s", uid_hex, sfo.title_id);
+                 recursive_mkdir(bdir);
+                 snprintf(bdst, sizeof(bdst), "%s/sdimg_%s.%ld", bdir, sfo.dir_name, (long)time(NULL));
+                 if (copy_file(sd_dst, bdst) < 0) {
+                     if (strncmp(tmp_path, "/mnt/usb", 8) != 0) unlink(tmp_path);
+                     if (icon_tmp[0]) unlink(icon_tmp);
+                     http_json(sock, "{\"error\":\"Could not back up the save that would be replaced; nothing was changed\"}");
+                     return;
+                 }
+                 logprintf("[Flan Saves] import: kept the replaced save at %s\n", bdst);
+             }
+         }
 
          /* Copy encrypted image to final location */
          int from_usb = (strncmp(tmp_path, "/mnt/usb", 8) == 0);

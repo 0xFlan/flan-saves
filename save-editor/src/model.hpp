@@ -6,8 +6,9 @@
 
 namespace se
 {
-constexpr int kMaxSaves = 64;
-constexpr int kMaxGames = 16;
+constexpr int kMaxSaves = 1024;    // every save on the console, all users, backups included
+constexpr int kMaxGameSaves = 256; // the saves of one game
+constexpr int kMaxGames = 128;
 constexpr int kMaxMoney = 10;
 constexpr int kMaxSnapshots = 32;
 constexpr int kGtaCheatCount = 62;
@@ -27,6 +28,7 @@ const Cheat &gta_cheat(int index);
 struct SaveEntry
 {
     char title_id[16];
+    char user_id[16]; // the console user whose save it is (hex)
     char title_name[96];
     char save_name[96];
     bool backup;
@@ -70,8 +72,8 @@ struct Game
     char title_id[16];
     char title_name[96];
     GameKind kind;
-    int saves[kMaxSaves]; // indices into SaveList::items
-    char labels[kMaxSaves][64];
+    int saves[kMaxGameSaves]; // indices into SaveList::items
+    char labels[kMaxGameSaves][64];
     int count;
 };
 

@@ -67,6 +67,21 @@ To have Flan Saves ready after every jailbreak, turn on **Autoload** for it in P
 Flan Saves writes each change into the save's own files, reads every file back to check it, and keeps a backup of each
 file before it changes.
 
+### Save options
+
+On the home screen, select a save and press **Options**:
+
+- **Export to USB**: copies the save to `PS5/FLAN-SAVES/<Title ID>_<save>_<date>/` on a USB drive (exFAT or FAT32).
+  The folder holds `encrypted/` (the save as the console stores it), `decrypted/` (its files) and `info.txt` (the
+  game, the save's owner and Account ID, and the console's firmware). Send this folder when you report a problem
+  with a save.
+- **Copy to Another Account**: lists the users on the console with their Account IDs. Pick one to sign a copy of
+  the save for that user, or pick **Enter an Account ID** and type the 16-digit ID.
+- **Change Region**: copies the save to another Title ID of the same game, for example another region's version.
+  Pick one from the list or pick **Enter a Title ID** and type it.
+
+A save that a copy would replace is kept in `/data/flan-saves/replaced/` first.
+
 ### More screens
 
 | | |
@@ -85,6 +100,7 @@ file before it changes.
 | Triangle | Add a note to the save | Save the changes |
 | Square | Refresh the save list | |
 | L1 / R1 | | Previous / next group |
+| Options | Save options: export to USB, copy to another account, change region | |
 | Left stick | Move, like the D-pad | Move, like the D-pad |
 | Right stick | Scroll up and down | Scroll up and down; push further to scroll faster |
 

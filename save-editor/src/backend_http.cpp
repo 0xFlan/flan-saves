@@ -150,7 +150,7 @@ int http_request(const char *method, const char *path, const char *body, char *r
     }
     set_nonblocking(socket);
 
-    static char incoming[524288 + 2560];
+    static char incoming[kMaxBody + 4096]; // a large save's inspect runs past 512 KB
     int used = 0;
     int header_end = -1;
     int content_length = -1;
@@ -419,6 +419,7 @@ bool api_list_saves(SaveList &out)
         read_string(at, close + 1, "\"title_id\":", e.title_id, sizeof e.title_id);
         read_string(at, close + 1, "\"save_name\":", e.save_name, sizeof e.save_name);
         read_string(at, close + 1, "\"title_name\":", e.title_name, sizeof e.title_name);
+        read_string(at, close + 1, "\"uid\":", e.user_id, sizeof e.user_id);
         e.backup = read_bool(at, close + 1, "\"backup\":");
         e.list_index = index++;
         if (e.title_id[0] && e.save_name[0])
@@ -427,6 +428,84 @@ bool api_list_saves(SaveList &out)
         }
         at = close + 1;
     }
+    return true;
+}
+
+bool api_users(UserList &out)
+{
+    out.count = 0;
+    int status = 0;
+    const int n = get("/api/users", 6000, &status);
+    if (n < 0 || status != 200) return false;
+    const char *limit = g_body + n;
+    const char *at = find_array(g_body, limit, "\"users\"");
+    while (at && at < limit && out.count < 16)
+    {
+        const char *open = find_text(at, limit, "{");
+        if (!open) break;
+        const char *close = find_text(open, limit, "}");
+        if (!close) break;
+        UserEntry &u = out.items[out.count];
+        u = UserEntry{};
+        read_string(open, close + 1, "\"id\":", u.id, sizeof u.id);
+        read_string(open, close + 1, "\"name\":", u.name, sizeof u.name);
+        read_string(open, close + 1, "\"account_id\":", u.account_id, sizeof u.account_id);
+        if (u.id[0]) ++out.count;
+        at = close + 1;
+    }
+    return true;
+}
+
+bool api_export_usb(int list_index, char *path, int path_cap, char *error, int capacity)
+{
+    char url[64];
+    append_uint(append_text(url, url + sizeof url, "/api/export_usb?idx="), url + sizeof url,
+                static_cast<unsigned long long>(list_index));
+    int status = 0;
+    const int n = get(url, 180000, &status);
+    if (n < 0 || status != 200 || read_string(g_body, g_body + n, "\"error\":", error, capacity))
+    {
+        if (n < 0 || status != 200) error_from(g_body, n, status, error, capacity, "export failed");
+        return false;
+    }
+    read_string(g_body, g_body + n, "\"path\":", path, path_cap);
+    return true;
+}
+
+bool api_transfer(int list_index, const char *uid, const char *aid, const char *tid, char *message, int capacity)
+{
+    char url[160];
+    append_text(append_uint(append_text(url, url + sizeof url, "/api/mount_copy?idx="), url + sizeof url,
+                            static_cast<unsigned long long>(list_index)), url + sizeof url, "&keep=1");
+    int status = 0;
+    int n = get(url, 60000, &status);
+    if (n < 0 || status != 200 || read_string(g_body, g_body + n, "\"error\":", message, capacity))
+    {
+        if (n < 0 || status != 200) error_from(g_body, n, status, message, capacity, "couldn't open a copy of the save");
+        return false;
+    }
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        char *at = append_text(url, url + sizeof url, "/api/import_finish?uid=");
+        at = append_text(at, url + sizeof url, uid);
+        if (aid && aid[0]) at = append_text(append_text(at, url + sizeof url, "&aid="), url + sizeof url, aid);
+        if (tid && tid[0]) at = append_text(append_text(at, url + sizeof url, "&tid="), url + sizeof url, tid);
+        if (attempt) append_text(at, url + sizeof url, "&force=1");
+        n = get(url, 120000, &status);
+        if (n >= 0 && status == 200 && find_text(g_body, g_body + n, "\"sfo_zeroed\":true") && !attempt)
+        {
+            continue; // the save has no readable param.sfo: install it from the save's own entry
+        }
+        break;
+    }
+    if (n < 0 || status != 200 || read_string(g_body, g_body + n, "\"error\":", message, capacity))
+    {
+        if (n < 0 || status != 200) error_from(g_body, n, status, message, capacity, "couldn't install the copy");
+        get("/api/unmount", 20000, &status);
+        return false;
+    }
+    message[0] = 0;
+    read_string(g_body, g_body + n, "\"warning\":", message, capacity);
     return true;
 }
 
@@ -468,7 +547,7 @@ bool api_unmount(char *error, int capacity)
 bool api_gta_inspect(GtaState &state, char *error, int capacity)
 {
     int status = 0;
-    const int n = get("/api/gta6/inspect", 9000, &status);
+    const int n = get("/api/gta6/inspect", 45000, &status);
     if (n < 0 || status != 200)
     {
         error_from(g_body, n, status, error, capacity, "inspect failed");

@@ -17,7 +17,23 @@
 namespace se
 {
 // --- SaveMgr calls (implemented by backend_http.cpp or backend_mock.cpp) ---
+// The users on the console, with their PSN Account IDs (hex, "" when unknown).
+struct UserEntry
+{
+    char id[16];
+    char name[24];
+    char account_id[20];
+};
+struct UserList
+{
+    int count;
+    UserEntry items[16];
+};
+
 bool api_list_saves(SaveList &out);
+bool api_users(UserList &out);
+bool api_export_usb(int list_index, char *path, int path_cap, char *error, int capacity);
+bool api_transfer(int list_index, const char *uid, const char *aid, const char *tid, char *message, int capacity);
 bool api_status(bool *mounted);
 bool api_mount(int list_index, char *error, int capacity);
 bool api_unmount(char *error, int capacity);
@@ -63,8 +79,11 @@ enum class JobKind
     OpenSave,
     SaveChanges,
     Restore,
-    RawNode     // the raw save browser: one section listing or one node (mounted, read, closed)
+    RawNode,    // the raw save browser: one section listing or one node (mounted, read, closed)
+    ExportUsb,  // the save, encrypted and decrypted, with an info file, to a USB drive
+    Transfer    // a copy of the save for another user / Account ID / Title ID
 };
+
 
 struct Job
 {
@@ -76,6 +95,9 @@ struct Job
     char raw_section[16];   // RawNode: "" for the section list
     char raw_path[1024];    // RawNode: the node's path as a JSON array
     int raw_offset;
+    char uid[16];           // Transfer: the user to install for ("" = the save's own)
+    char aid[20];           // Transfer: an Account ID typed in by hand ("" = the user's own)
+    char tid[16];           // Transfer: another Title ID ("" = the same)
 };
 
 struct JobResult
@@ -84,6 +106,7 @@ struct JobResult
     bool ok;
     char message[240];
     SaveList saves;
+    UserList users;
     GtaState gta;
     GenericState generic;
     SnapshotList snapshots;

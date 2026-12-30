@@ -86,6 +86,7 @@ void run_job(const Job &job, JobResult &r, void (*progress)(const char *))
         if (r.ok)
         {
             api_save_meta(r.saves);
+            api_users(r.users);
             return;
         }
         // Start Save Manager ourselves (once per app run), then wait for it.
@@ -202,6 +203,49 @@ void run_job(const Job &job, JobResult &r, void (*progress)(const char *))
         return;
     }
 
+    case JobKind::ExportUsb:
+    {
+        char error[240] = {0};
+        say("Copying the save to the USB drive\xE2\x80\xA6");
+        if (!ensure_unmounted(error, sizeof error))
+        {
+            fail_with(r, "Couldn't close the previous save.", error);
+            return;
+        }
+        char path[200] = {0};
+        if (!api_export_usb(job.list_index, path, sizeof path, error, sizeof error))
+        {
+            fail_with(r, "Couldn't export this save.", error);
+            return;
+        }
+        copy_text(r.message, sizeof r.message, path);
+        r.ok = true;
+        return;
+    }
+    case JobKind::Transfer:
+    {
+        char error[240] = {0};
+        say("Copying the save\xE2\x80\xA6");
+        if (!ensure_unmounted(error, sizeof error))
+        {
+            fail_with(r, "Couldn't close the previous save.", error);
+            return;
+        }
+        char note[240] = {0};
+        if (!api_transfer(job.list_index, job.uid, job.aid, job.tid, note, sizeof note))
+        {
+            fail_with(r, "Couldn't copy this save.", note);
+            return;
+        }
+        copy_text(r.message, sizeof r.message, note);
+        r.ok = true;
+        if (api_list_saves(r.saves))
+        {
+            api_save_meta(r.saves);
+            api_users(r.users);
+        }
+        return;
+    }
     case JobKind::RawNode:
     {
         if (!ensure_unmounted(error, sizeof error) || !api_mount(job.list_index, error, sizeof error))

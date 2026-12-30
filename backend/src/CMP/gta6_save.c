@@ -1,6 +1,7 @@
 /* In-place GTA VI save editor: file discovery, ASAV decode/rebuild, snapshots,
  * JSON request parsing, and inspect/apply/restore entry points.
  * Uses SaveGarage 1.63.1 format knowledge (GPL-3.0; see NOTICE). */
+#include <pthread.h>
 #include "gta6_save.h"
 #include "gta6_internal.h"
 #include "gta6_world_extra.h"
@@ -258,9 +259,38 @@ static int decode_file(const char *root, const char *name, gjsav_t *j,
     uint8_t *plain = NULL;
     size_t plain_len = 0;
     uint32_t flags = 0, stored = 0;
-    if (second_layer_decode_buffer(orig, orig_len, &plain, &plain_len, &flags, &stored, err, err_sz) < 0) {
-        free(orig);
-        return -1;
+    /* One opened save is read by a dozen requests in a row; decrypt and inflate it once (keyed by path, size, hash). */
+    static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+    static char cache_path[1024];
+    static size_t cache_len;
+    static uint64_t cache_hash;
+    static uint8_t *cache_plain;
+    static size_t cache_plain_len;
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < orig_len; i++) h = (h ^ orig[i]) * 1099511628211ULL;
+    pthread_mutex_lock(&cache_lock);
+    if (cache_plain && cache_len == orig_len && cache_hash == h && !strcmp(cache_path, path)) {
+        plain = malloc(cache_plain_len ? cache_plain_len : 1);
+        if (plain) { memcpy(plain, cache_plain, cache_plain_len); plain_len = cache_plain_len; }
+    }
+    pthread_mutex_unlock(&cache_lock);
+    if (!plain) {
+        if (second_layer_decode_buffer(orig, orig_len, &plain, &plain_len, &flags, &stored, err, err_sz) < 0) {
+            free(orig);
+            return -1;
+        }
+        uint8_t *copy = malloc(plain_len ? plain_len : 1);
+        pthread_mutex_lock(&cache_lock);
+        free(cache_plain);
+        cache_plain = copy;
+        if (copy) {
+            memcpy(copy, plain, plain_len);
+            cache_plain_len = plain_len;
+            cache_len = orig_len;
+            cache_hash = h;
+            snprintf(cache_path, sizeof(cache_path), "%s", path);
+        }
+        pthread_mutex_unlock(&cache_lock);
     }
     if (gjsav_load(plain, plain_len, j, err, err_sz) < 0) {
         free(orig); free(plain);
