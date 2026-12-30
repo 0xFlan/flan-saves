@@ -135,6 +135,10 @@ python3 "$root/tools/fix_relro_offset.py" \
 
 cp "$toolchain/build/host/libc.prx" "$app/sce_module/libc.prx"
 cp "$root/icon0.png" "$app/sce_sys/icon0.png"
+# picture packs (packs/*.pak: the car photos) go next to eboot.bin, where the app reads them
+for pack in "$root"/packs/*.pak; do
+    [ -f "$pack" ] && cp "$pack" "$app/"
+done
 
 cat > "$app/sce_sys/param.json" <<'JSON'
 {

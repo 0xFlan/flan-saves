@@ -21,12 +21,13 @@ typedef struct {
     double d;
 } g6_money_num_t;
 
-/* One change of money.patch: {inv, idx, value (old), newValue, stacks?, repair?, src?}. */
+/* One change of money.patch: {inv, idx, value (old), newValue, stacks?, repair?, tier?, src?}. */
 typedef struct {
     int not_object;         /* the change is not a JSON object (bad_request) */
     int src_ok;             /* 'src' missing or "inv" (otherwise it names no item: stale_item) */
     g6_money_num_t inv, idx, value, new_value;
     int stacks, repair;     /* 0 / 1, or -1 when present but not true/false (bad_request) */
+    int tier;               /* BuckMe tier index (0..3 for standard..black), -1 absent or null, -2 present but not a tier name (bad_request) */
 } g6_money_change_t;
 
 typedef struct {

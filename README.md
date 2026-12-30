@@ -76,11 +76,14 @@ On the home screen, select a save and press **Options**:
   game, the save's owner and Account ID, and the console's firmware). Send this folder when you report a problem
   with a save.
 - **Copy to Another Account**: lists the users on the console with their Account IDs. Pick one to sign a copy of
-  the save for that user, or pick **Enter an Account ID** and type the 16-digit ID.
-- **Change Region**: copies the save to another Title ID of the same game, for example another region's version.
-  Pick one from the list or pick **Enter a Title ID** and type it.
+  the save for that user and install it for them. Pick **Enter an Account ID** and type the 16-digit ID to sign a
+  copy for an account on another console: the copy is written to `PS5/FLAN-SAVES/` on a USB drive, for that console.
+- **Change Region**: lists every other region's copy of the game (US / Americas, Europe / UK / Australia, Japan,
+  Asia and so on) and installs a copy of the save for it. Pick **Enter a Title ID** to type one in.
 
 A save that a copy would replace is kept in `/data/flan-saves/replaced/` first.
+
+Every game is listed under its store name, also after the game is deleted.
 
 ### More screens
 
@@ -111,7 +114,8 @@ In a number pad, Triangle sets the highest value and Square sets the lowest. In 
 Flan Saves reads the save files of any game in these formats:
 
 - Unreal Engine 4 and 5 saves
-- Unity saves: .NET BinaryFormatter, MessagePack and JSON
+- Unity saves: .NET BinaryFormatter, MessagePack and JSON, including Easy Save 3 files encrypted with its default
+  password
 - Godot saves: binary variants (`store_var`) and ConfigFile text
 - GameMaker saves: ds_map and ds_list strings, INI and JSON
 - RPG Maker MV and MZ saves
@@ -133,7 +137,10 @@ The values are listed by name in groups: Money, Character, Inventory, Progress, 
 
 - **Find a Value**: works on any save. Enter a number you see in the game (money, ammo, a count) and press Triangle.
   Change the number in the game, save there, and search again for the new number until one place is left. Then set the
-  value you want.
+  value you want. Compressed and encoded saves are searched as their unpacked data and packed again after a change.
+  - For a value the game doesn't show as a number (a health bar, a meter), turn on **Search Without a Number** and press
+    Triangle. Change the value in the game, save there, come back, pick how it changed in **Since the Last Search** (went
+    up, went down, changed, stayed the same) and press Triangle. Repeat until few places are left, then set the value.
 - **About This Save**: what each file in the save is.
 
 ## 7. Backups
@@ -168,6 +175,9 @@ Based on Save Garage by NotHGM (https://github.com/NotHGM/save-garage), modified
 - [garlic-savemgr](https://github.com/earthonion/garlic-savemgr) by earthonion, the save handling the payload is built
   on (GPL-3.0)
 - vgmstream's HE-VAG table, used to play the UI sounds (`ui/NOTICE`)
+- [PlayStation-Titles](https://github.com/andshrew/PlayStation-Titles) by andshrew, the game names and regions
+  (MIT, `save-editor/packs/NOTICE`)
+- The vehicle pictures from Save Garage, included with its author's permission (`save-editor/packs/NOTICE`)
 
 ## 11. License
 

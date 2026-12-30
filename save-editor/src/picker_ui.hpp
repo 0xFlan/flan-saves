@@ -29,6 +29,9 @@ struct PickerProvider
                     char *note, int note_cap);
     // An optional RGB picture (w x h) for the focused item (portrait, vehicle); null for none.
     const unsigned char *(*picture)(void *ctx, int tab, int i, int *w, int *h);
+    // Optional art at the top of the details panel (a photo, the 3D car), drawn at (x, y) and w wide: returns the
+    // height it used, 0 for none (then the picture above, if any, is used).
+    float (*art)(void *ctx, int tab, int i, ps5ui::Surface &s, float x, float y, float w, float alpha);
     // A line under the list ("3 selected"); optional.
     void (*footer)(void *ctx, char *out, int cap);
     // Where the browser opens (the current choice): returns the item and sets *tab; -1 for the top (optional).

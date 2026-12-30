@@ -3,11 +3,13 @@
  * Port of Save Garage savedit.py's Completion step (Copyright (C) 2026 NotHGM / Save Garage contributors, GNU GPL v3
  * with the additional terms in its NOTICE; see GTA6-NOTICE.txt). The parts not ported yet are refused with
  * not_offered, nothing written. */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "gta6_cmp.h"
+#include "gta6_completion_data.h"
 
 int g6_completion_parse(const uint8_t *t, size_t n, gj_span obj, g6_completion_choice_t *out, char *err, size_t err_sz) {
     (void)n;
@@ -244,6 +246,432 @@ int cmp_encounters_apply(gjsav_t *j, jv ch, gj_buf *log, char *err, size_t err_s
     return rc;
 }
 
+/* ================================================================ restock.py ({'experimental': true, 'all': true})
+ * Robbery 3a4cbf5d / LocationRecords b4475960 / 205b6247: each robbed place's 52f97399 is the game clock (ScriptInitialSpawn
+ * LastTimeOfDay) at its last robbery. A place robbed less than 14 days of that clock ago gets the time 30 days ago, so the
+ * game fills it again; nothing else changes. */
+#define RS_SEC 0x3a4cbf5du
+#define RS_SPAWN 0xec2a7ce9u
+#define RS_RECENT (14LL * 86400)
+#define RS_OLD (30LL * 86400)
+typedef struct { gj_span v; long long time; } rs_rec_t;
+
+/* Python int(tok) of a plain decimal; float(tok) truncated when as_num and the token has a '.' (world._num). */
+static int rs_num(const uint8_t *t, gj_span s, int as_num, long long *out) {
+    size_t i = s.s, dot = 0;
+    if (i < s.e && t[i] == '-') i++;
+    if (i >= s.e) return -1;
+    for (size_t z = i; z < s.e; z++) {
+        if (t[z] == '.' && as_num && !dot) { dot = z; continue; }
+        if (t[z] < '0' || t[z] > '9') return -1;
+    }
+    char b[40];
+    if (s.e - s.s >= sizeof b) return -1;
+    memcpy(b, t + s.s, s.e - s.s);
+    b[s.e - s.s] = 0;
+    if (dot) {
+        double d = strtod(b, NULL);
+        if (!(d > -9.2e18 && d < 9.2e18)) return -1;
+        *out = (long long)d;
+    } else {
+        errno = 0;
+        *out = strtoll(b, NULL, 10);
+        if (errno) return -1;
+    }
+    return 0;
+}
+
+static int rs_clock(gjsav_t *j, long long *now) {
+    const uint8_t *t;
+    size_t n, idx;
+    gj_span v;
+    char k1[16];
+    if (g6_section(j, RS_SPAWN, &t, &n, &idx, NULL, 0) < 0) return -1;
+    if (sj_walk(t, n, &v, CMP_SCRIPT, cmp_key(k1, RS_SPAWN), CMP_INNER, "$0xdee94c27", "$0x98775f68", (const char *)NULL) < 0)
+        return -1;
+    return rs_num(t, v, 1, now);
+}
+
+static int rs_times(const uint8_t *t, size_t n, rs_rec_t **out, size_t *cnt) {
+    gj_span lst, *el = NULL;
+    char k1[16];
+    size_t k = 0;
+    *out = NULL;
+    *cnt = 0;
+    if (sj_walk(t, n, &lst, CMP_CODE, cmp_key(k1, RS_SEC), "$0xb4475960", "$0x205b6247", (const char *)NULL) < 0 ||
+        sj_elements(t, n, lst.s, &el, &k) < 0)
+        return -1;
+    rs_rec_t *r = calloc(k + 1, sizeof *r);
+    if (!r) { free(el); return -1; }
+    for (size_t i = 0; i < k; i++) {
+        if (sj_member(t, n, el[i].s, "$0x52f97399", &r[i].v) < 0 || rs_num(t, r[i].v, 0, &r[i].time) < 0) {
+            free(el);
+            free(r);
+            return -1;
+        }
+    }
+    free(el);
+    *out = r;
+    *cnt = k;
+    return 0;
+}
+
+static int cmp_read_restock(gjsav_t *j, gj_buf *out, char *err, size_t err_sz) {
+    const uint8_t *t;
+    size_t n, idx, k = 0, recent = 0;
+    long long now;
+    rs_rec_t *r = NULL;
+    if (g6_section(j, RS_SEC, &t, &n, &idx, NULL, 0) < 0 || rs_times(t, n, &r, &k) < 0 || rs_clock(j, &now) < 0) {
+        free(r);
+        return cmp_fail(err, err_sz, "layout_changed");
+    }
+    for (size_t i = 0; i < k; i++) recent += r[i].time > now - RS_RECENT;
+    free(r);
+    gj_buf_printf(out, "{\"places\":%zu,\"recent\":%zu,\"days\":14,\"risk\":\"experimental\"}", k, recent);
+    return 0;
+}
+
+int cmp_restock_apply(gjsav_t *j, jv ch, gj_buf *log, char *err, size_t err_sz) {
+    if (jv_kind(ch) != JV_OBJ) return cmp_fail(err, err_sz, "bad_request");
+    size_t nm = jv_len(ch);
+    for (size_t i = 0; i < nm; i++) {
+        char key[24];
+        jv v;
+        if (jv_member_at(ch, i, key, sizeof key, &v) < 0 || (strcmp(key, "experimental") && strcmp(key, "all")))
+            return cmp_fail(err, err_sz, "bad_request");
+    }
+    if (!jv_is_true(jv_get(ch, "all"))) return cmp_fail(err, err_sz, "bad_request");
+    if (!jv_is_true(jv_get(ch, "experimental")))
+        return cmp_fail(err, err_sz, "experimental_off: filling robbed places again is experimental");
+    gjsav_begin_feature(j);
+    const uint8_t *t;
+    size_t n, idx, k = 0;
+    long long now;
+    rs_rec_t *r = NULL;
+    if (g6_section(j, RS_SEC, &t, &n, &idx, NULL, 0) < 0 || rs_times(t, n, &r, &k) < 0 || rs_clock(j, &now) < 0) {
+        free(r);
+        return cmp_fail(err, err_sz, "layout_changed");
+    }
+    size_t changed = 0;
+    for (size_t i = 0; i < k; i++) changed += r[i].time > now - RS_RECENT;
+    if (!changed) { free(r); return 0; }
+    long long fresh = now - RS_OLD;
+    if (fresh <= 0) { free(r); return cmp_fail(err, err_sz, "layout_changed"); }
+    char num[24];
+    int nl = snprintf(num, sizeof num, "%lld", fresh);
+    gj_edits ed;
+    gj_edits_init(&ed);
+    for (size_t i = 0; i < k; i++)
+        if (r[i].time > now - RS_RECENT) gj_edits_add(&ed, r[i].v.s, r[i].v.e, num, (size_t)nl);
+    uint8_t *t2 = NULL;
+    size_t n2 = 0;
+    int rc = gj_edits_apply(&ed, t, n, &t2, &n2) < 0 ? cmp_fail(err, err_sz, "verify_failed") : 0;
+    gj_edits_free(&ed);
+    /* read-back: the same places, the recent ones at the new time, every other time as it was */
+    if (!rc) {
+        rs_rec_t *r2 = NULL;
+        size_t k2 = 0;
+        if (rs_times(t2, n2, &r2, &k2) < 0 || k2 != k) rc = cmp_fail(err, err_sz, "verify_failed");
+        for (size_t i = 0; !rc && i < k; i++)
+            if (r2[i].time != (r[i].time > now - RS_RECENT ? fresh : r[i].time)) rc = cmp_fail(err, err_sz, "verify_failed");
+        free(r2);
+    }
+    free(r);
+    if (!rc) rc = gjsav_replace(j, idx, t2, n2, err, err_sz);
+    free(t2);
+    if (!rc) cmp_log(log, "completion.restock: Robbed places full again (experimental): %zu -> 0", changed);
+    return rc;
+}
+
+/* ================================================================ rangerewards.py ({'experimental': true, 'give': 'all'})
+ * The twelve shooting range rewards for a save whose 42 courses read gold but never got them: each award id appended to
+ * the AwardIds of the character in play, each id it unlocks raised to 15 in the unlock lists (or added at 15, in its
+ * block before the first id with larger low 16 bits). */
+#define RR_OWNED 15
+#define RR_FLAGS 14
+#define RR_BLOCK0_MAX 0x88cfu
+#define RR_BLOCK1_MIN 0x88fbu
+#define RR_GOLD 4
+#define RR_MAXB 8
+
+/* one unlock-list section: its block index, ids (& M32) and states as the plan leaves them */
+typedef struct { int sec; long long blk; uint32_t *ids; int *st; size_t n, n0, cap; int changed; } rr_block;
+typedef struct {
+    int gold, who[CMP_RR_N], todo[CMP_RR_N], ntodo;
+    rr_block b[RR_MAXB]; int nb;
+} rr_plan_t;
+
+static void rr_free(rr_plan_t *p) {
+    for (int k = 0; k < p->nb; k++) { free(p->b[k].ids); free(p->b[k].st); }
+    p->nb = 0;
+}
+
+/* _blocks: every section holding the ids key, its payload's BlockIndex an int (not bool), once each; 0 and 1 there
+ * and non-empty. weaponunlocks._lists' own checks first (unlock_layout). */
+static int rr_blocks(csave *s, rr_plan_t *p, char *err, size_t err_sz) {
+    cmp_ulists ul;
+    if (cmp_ul_read(s, &ul, err, err_sz) < 0) return -1;
+    cmp_ul_free(&ul);
+    for (uint32_t si = 0; si < s->n; si++) {
+        const uint8_t *t;
+        size_t n;
+        cs_text_i(s, si, &t, &n);
+        int found = 0;
+        for (size_t q = 0; q + 11 <= n && !found; q++) found = !memcmp(t + q, "$0xc17a88eb", 11);
+        if (!found) continue;
+        char ks[16];
+        gj_span pay, bv, iv, sv, in1, in2, *t1 = NULL, *t2 = NULL;
+        size_t n1 = 0, n2 = 0;
+        int h1, h2;
+        long long blk;
+        if (sj_walk(t, n, &pay, CMP_CODE, cmp_key(ks, s->j->hash[si]), (const char *)NULL) < 0 ||
+            sj_member(t, n, pay.s, "$0x56585b94", &bv) < 0 || sj_tok_ll(t, bv, &blk) < 0 || p->nb >= RR_MAXB)
+            return cmp_fail(err, err_sz, "range_rewards_layout");
+        for (int k = 0; k < p->nb; k++) if (p->b[k].blk == blk) return cmp_fail(err, err_sz, "range_rewards_layout");
+        if (sj_member(t, n, pay.s, "$0xc17a88eb", &iv) < 0 || sj_member(t, n, pay.s, "$0xd681b464", &sv) < 0 ||
+            sj_typed(t, n, iv.s, &h1, &in1, &t1, &n1) < 0 || sj_typed(t, n, sv.s, &h2, &in2, &t2, &n2) < 0 || n1 != n2) {
+            free(t1);
+            free(t2);
+            return cmp_fail(err, err_sz, "range_rewards_layout");
+        }
+        rr_block *B = &p->b[p->nb++];
+        memset(B, 0, sizeof *B);
+        B->sec = (int)si;
+        B->blk = blk;
+        B->cap = n1 + 32;
+        B->ids = malloc(B->cap * sizeof *B->ids);
+        B->st = malloc(B->cap * sizeof *B->st);
+        int bad = !B->ids || !B->st;
+        for (size_t i = 0; !bad && i < n1; i++) {
+            long long x = 0, y = 0;
+            bad = sj_tok_ll(t, t1[i], &x) < 0 || sj_tok_ll(t, t2[i], &y) < 0;
+            B->ids[i] = (uint32_t)(x & 0xffffffffLL);
+            B->st[i] = (int)y;
+        }
+        B->n = B->n0 = n1;
+        free(t1);
+        free(t2);
+        if (bad) return cmp_fail(err, err_sz, "range_rewards_layout");
+    }
+    int z0 = 0, z1 = 0;
+    for (int k = 0; k < p->nb; k++) {
+        if (p->b[k].blk == 0) z0 = p->b[k].n > 0;
+        if (p->b[k].blk == 1) z1 = p->b[k].n > 0;
+    }
+    return z0 && z1 ? 0 : cmp_fail(err, err_sz, "range_rewards_layout");
+}
+
+static rr_block *rr_blk(rr_plan_t *p, long long blk) {
+    for (int k = 0; k < p->nb; k++) if (p->b[k].blk == blk) return &p->b[k];
+    return NULL;
+}
+
+static int rr_grow(rr_block *B) {
+    if (B->n < B->cap) return 0;
+    size_t cap = B->cap * 2 + 8;
+    uint32_t *ni = realloc(B->ids, cap * sizeof *ni);
+    if (!ni) return -1;
+    B->ids = ni;
+    int *ns = realloc(B->st, cap * sizeof *ns);
+    if (!ns) return -1;
+    B->st = ns;
+    B->cap = cap;
+    return 0;
+}
+
+/* _plan on the save as it is now: the awards held, the ones to give, each block's new lists */
+static int rr_plan(gjsav_t *j, rr_plan_t *p, char *err, size_t err_sz) {
+    memset(p, 0, sizeof *p);
+    uint32_t aw[CMP_RR_N];
+    for (int k = 0; k < CMP_RR_N; k++) aw[k] = CMP_RR[k].award;
+    if (g6_wpn_awards_held(j, aw, CMP_RR_N, p->who, err, err_sz) < 0) return -1;
+    for (int k = 0; k < CMP_RR_N; k++) if (p->who[k] < 0) p->todo[p->ntodo++] = k;
+    csave s;
+    if (cs_open(&s, j, err, err_sz) < 0) return -1;
+    int rc = rr_blocks(&s, p, err, err_sz);
+    cstats *st = NULL;
+    if (!rc) rc = cst_open(&s, &st, err, err_sz);
+    if (!rc) {
+        uint32_t HM = g6_joaat("highestmedal");
+        for (int c = 0; c < CMP_A2_COURSES_N; c++) {
+            cval v = cst_value_or(st, HM, CMP_A2_COURSES[c].tier_h, CMP_A2_COURSES[c].range_h, cv_int(0));
+            p->gold += cv_truthy(v) && cv_num(v) >= RR_GOLD;
+        }
+        cst_free(st);
+    }
+    cs_close(&s);
+    if (rc) { rr_free(p); return -1; }
+    uint32_t added[64];
+    int ab[64], nadd = 0;
+    for (int q = 0; q < p->ntodo; q++) {
+        const cmp_reward_t *R = &CMP_RR[p->todo[q]];
+        for (int z = 0; z < R->n; z++) {
+            uint32_t u = R->ids[z];
+            rr_block *fb = NULL;
+            size_t fi = 0;
+            for (int k = 0; k < p->nb && !fb; k++)
+                for (size_t i = 0; i < p->b[k].n0; i++) if (p->b[k].ids[i] == u) { fb = &p->b[k]; fi = i; break; }
+            if (fb) {
+                int old = fb->st[fi];
+                if ((old & RR_FLAGS) != RR_FLAGS) { fb->st[fi] = old | RR_OWNED; fb->changed = 1; }
+                continue;
+            }
+            int dup = 0;
+            for (int a = 0; a < nadd; a++) dup |= added[a] == u;
+            if (dup) continue;
+            uint32_t lo = u & 0xffffu;
+            int blk = lo <= RR_BLOCK0_MAX ? 0 : lo >= RR_BLOCK1_MIN ? 1 : -1;
+            if (blk < 0 || nadd >= 64) { rr_free(p); return cmp_fail(err, err_sz, "range_rewards_layout"); }
+            ab[nadd] = blk;
+            added[nadd++] = u;
+        }
+    }
+    for (int a = 0; a < nadd; a++) {
+        rr_block *B = rr_blk(p, ab[a]);
+        uint32_t lo = added[a] & 0xffffu;
+        if (rr_grow(B) < 0) { rr_free(p); return cmp_fail(err, err_sz, "out of memory"); }
+        size_t pos = B->n;
+        for (size_t i = 0; i < B->n; i++) if ((B->ids[i] & 0xffffu) > lo) { pos = i; break; }
+        memmove(B->ids + pos + 1, B->ids + pos, (B->n - pos) * sizeof *B->ids);
+        memmove(B->st + pos + 1, B->st + pos, (B->n - pos) * sizeof *B->st);
+        B->ids[pos] = added[a];
+        B->st[pos] = RR_OWNED;
+        B->n++;
+        B->changed = 1;
+    }
+    return 0;
+}
+
+int cmp_read_rangerewards(gjsav_t *j, gj_buf *out, char *err, size_t err_sz) {
+    (void)err;
+    (void)err_sz;
+    rr_plan_t p;
+    char e2[128] = {0};
+    if (rr_plan(j, &p, e2, sizeof e2) < 0) {
+        size_t k = strcspn(e2, ": ");
+        if (!k || !strcmp(e2, "out of memory")) { strcpy(e2, "range_rewards_layout"); k = strlen(e2); }
+        e2[k] = 0;
+        gj_buf_printf(out, "{\"risk\":\"experimental\",\"total\":%d,\"courses\":%d,\"gold\":0,\"given\":0,\"missing\":0,"
+                      "\"rewards\":[],\"eligible\":false,\"canGive\":false,\"problem\":\"%s\"}", CMP_RR_N, CMP_A2_COURSES_N, e2);
+        return 0;
+    }
+    int eligible = p.gold >= CMP_A2_COURSES_N;
+    gj_buf_printf(out, "{\"risk\":\"experimental\",\"total\":%d,\"courses\":%d,\"gold\":%d,\"given\":%d,\"missing\":%d,\"rewards\":[",
+                  CMP_RR_N, CMP_A2_COURSES_N, p.gold, CMP_RR_N - p.ntodo, p.ntodo);
+    for (int k = 0; k < CMP_RR_N; k++) {
+        const cmp_reward_t *R = &CMP_RR[k];
+        gj_buf_printf(out, "%s{\"id\":\"%08x\",\"name\":", k ? "," : "", R->award);
+        if (R->name) gj_buf_printf(out, "\"%s\"", R->name); else gj_buf_puts(out, "null");
+        gj_buf_printf(out, ",\"kind\":\"%s\",\"given\":%s,\"character\":", R->kind, p.who[k] >= 0 ? "true" : "false");
+        if (p.who[k] >= 0) gj_buf_printf(out, "\"%s\"}", p.who[k] ? "jason" : "lucia"); else gj_buf_puts(out, "null}");
+    }
+    gj_buf_printf(out, "],\"eligible\":%s,\"canGive\":%s,\"problem\":null}", eligible ? "true" : "false",
+                  eligible && p.ntodo ? "true" : "false");
+    rr_free(&p);
+    return 0;
+}
+
+/* _write_lists for one block: both arrays rewritten in place, old tokens kept, new ids signed when the list is */
+static int rr_write(csave *s, const rr_block *B, char *err, size_t err_sz) {
+    const uint8_t *t;
+    size_t n;
+    cs_text_i(s, (uint32_t)B->sec, &t, &n);
+    char ks[16];
+    gj_span pay, iv, sv, in1, in2, *t1 = NULL, *t2 = NULL;
+    size_t n1 = 0, n2 = 0;
+    int h1, h2;
+    if (sj_walk(t, n, &pay, CMP_CODE, cmp_key(ks, s->j->hash[B->sec]), (const char *)NULL) < 0 ||
+        sj_member(t, n, pay.s, "$0xc17a88eb", &iv) < 0 || sj_member(t, n, pay.s, "$0xd681b464", &sv) < 0 ||
+        sj_typed(t, n, iv.s, &h1, &in1, &t1, &n1) < 0 || sj_typed(t, n, sv.s, &h2, &in2, &t2, &n2) < 0 || !h1 || !h2 ||
+        n1 != n2) {
+        free(t1);
+        free(t2);
+        return cmp_fail(err, err_sz, "range_rewards_layout");
+    }
+    int sgn = 0;
+    for (size_t i = 0; i < n1; i++) sgn |= t1[i].e > t1[i].s && t[t1[i].s] == '-';
+    ctext ids = {0}, sts = {0}, nt = {0};
+    int r = 0;
+    for (size_t i = 0; !r && i < B->n; i++) {
+        if (i) { r |= ct_put(&ids, ",", 1); r |= ct_put(&sts, ",", 1); }
+        const gj_span *keep = NULL;
+        for (size_t q = 0; q < n1; q++) {          /* dict(...): the last token of an id wins */
+            long long x;
+            if (!sj_tok_ll(t, t1[q], &x) && (uint32_t)(x & 0xffffffffLL) == B->ids[i]) keep = &t1[q];
+        }
+        if (keep) r |= ct_put(&ids, t + keep->s, keep->e - keep->s);
+        else if (sgn && (B->ids[i] & 0x80000000u)) r |= ct_printf(&ids, "%lld", (long long)B->ids[i] - 4294967296LL);
+        else r |= ct_printf(&ids, "%u", B->ids[i]);
+        r |= ct_printf(&sts, "%d", B->st[i]);
+    }
+    free(t1);
+    free(t2);
+    gj_span hi = in1.s > in2.s ? in1 : in2, lo = in1.s > in2.s ? in2 : in1;
+    ctext *hr = in1.s > in2.s ? &ids : &sts, *lr = in1.s > in2.s ? &sts : &ids;
+    if (!r) r = ct_set(&nt, t, n);
+    if (!r) r = ct_splice(&nt, hi.s, hi.e, hr->p, hr->n);
+    if (!r) r = ct_splice(&nt, lo.s, lo.e, lr->p, lr->n);
+    if (!r) r = cs_set_i(s, (uint32_t)B->sec, nt.p, nt.n, err, err_sz);
+    else cmp_fail(err, err_sz, "out of memory");
+    ct_free(&ids);
+    ct_free(&sts);
+    ct_free(&nt);
+    return r ? -1 : 0;
+}
+
+int cmp_rangerewards_apply(gjsav_t *j, jv ch, gj_buf *log, char *err, size_t err_sz) {
+    if (jv_kind(ch) != JV_OBJ) return cmp_fail(err, err_sz, "bad_request");
+    for (size_t i = 0; i < jv_len(ch); i++) {
+        char key[24];
+        jv v;
+        if (jv_member_at(ch, i, key, sizeof key, &v) < 0 || (strcmp(key, "experimental") && strcmp(key, "give")))
+            return cmp_fail(err, err_sz, "bad_request");
+    }
+    jv give = jv_get(ch, "give");
+    int gk = jv_kind(give);
+    if (gk != JV_MISSING && gk != JV_NULL && !jv_str_eq(give, "all")) return cmp_fail(err, err_sz, "bad_request");
+    if (!jv_truthy(give)) return 0;
+    if (!jv_is_true(jv_get(ch, "experimental")))
+        return cmp_fail(err, err_sz, "experimental_off: the shooting range rewards are experimental");
+    gjsav_begin_feature(j);
+    rr_plan_t p;
+    if (rr_plan(j, &p, err, err_sz) < 0) return -1;
+    if (!p.ntodo) { rr_free(&p); return 0; }
+    if (p.gold < CMP_A2_COURSES_N) {
+        rr_free(&p);
+        return cmp_failf(err, err_sz, "range_not_gold: %d of %d courses at gold", p.gold, CMP_A2_COURSES_N);
+    }
+    uint32_t aw[CMP_RR_N];
+    for (int q = 0; q < p.ntodo; q++) aw[q] = CMP_RR[p.todo[q]].award;
+    int who = -1;
+    if (g6_wpn_give_awards(j, aw, p.ntodo, &who, err, err_sz) < 0) { rr_free(&p); return -1; }
+    csave s;
+    int rc = cs_open(&s, j, err, err_sz);
+    for (int k = 0; !rc && k < p.nb; k++) if (p.b[k].changed) rc = rr_write(&s, &p.b[k], err, err_sz);
+    if (!rc && cs_changed(&s)) rc = cs_build(&s, err, err_sz);
+    cs_close(&s);
+    if (rc) { rr_free(&p); return -1; }
+    /* read back: nothing left to give or raise, the lists as planned, the new awards under who */
+    rr_plan_t p2;
+    int bad = rr_plan(j, &p2, err, err_sz) < 0;
+    if (!bad) {
+        bad = p2.ntodo || p2.nb != p.nb;
+        for (int k = 0; !bad && k < p2.nb; k++) {
+            const rr_block *A = &p.b[k], *B = &p2.b[k];
+            bad = B->changed || A->n != B->n || memcmp(A->ids, B->ids, A->n * sizeof *A->ids) ||
+                  memcmp(A->st, B->st, A->n * sizeof *A->st);
+        }
+        for (int q = 0; !bad && q < p.ntodo; q++) bad = p2.who[p.todo[q]] != who;
+        for (int k = 0; !bad && k < CMP_RR_N; k++) bad = p.who[k] >= 0 && p2.who[k] < 0;
+        rr_free(&p2);
+    }
+    int given = CMP_RR_N - p.ntodo;
+    rr_free(&p);
+    if (bad) return cmp_fail(err, err_sz, "verify_failed");
+    cmp_log(log, "completion.rangeRewards: Shooting range rewards given (experimental): %d -> %d", given, CMP_RR_N);
+    return 0;
+}
+
 /* ================================================================ heistprep.py ({'towers': 2 | 3, 'intel': true})
  * ScriptHeist e9bcf3c7 / HeistUnlockEntrySaveData 13d56f77 [{HeistId, UnlockId}]: tower pairs {0,X},{bank,X} added
  * after the last tower record; Monty's intel {bank, fa0ce8b8} right after The Missing Link's {bank, d27a069b}. */
@@ -459,10 +887,13 @@ static const struct { const char *key; part_fn fn; int counts; } STEPS[] = {
     {"compendium", cmp_compendium_apply, 1}, {"discovery", cmp_discovery_apply, 1},
     {"challenges", cmp_challenges_apply, 1}, {"cheats", NULL, 0}, {"awards", cmp_awards_apply, 0},
     {"gyms", cmp_gyms_apply, 1}, {"activities", cmp_activities_apply, 1}, {"robberies", cmp_robberies_apply, 1},
-    {"fencing", cmp_fencing_apply, 1}, {"activities2", NULL, 1}, {"rangeRewards", NULL, 0}, {"hoops", cmp_hoops_apply, 1},
-    {"vehicles", cmp_vehicles_apply, 1}, {"gangs", NULL, 1}, {"collectibles", NULL, 1}, {"tasks", cmp_tasks_apply, 1},
-    {"sidemissions", NULL, 1}, {"missedEvents", NULL, 0}, {"storyFixes", NULL, 0}, {"hideoutWatches", NULL, 0},
+    {"fencing", cmp_fencing_apply, 1}, {"activities2", cmp_activities2_apply, 1}, {"rangeRewards", cmp_rangerewards_apply, 0}, {"hoops", cmp_hoops_apply, 1},
+    {"vehicles", cmp_vehicles_apply, 1}, {"gangs", cmp_gangs_apply, 1}, {"collectibles", cmp_collectibles_apply, 1}, {"tasks", cmp_tasks_apply, 1},
+    {"sidemissions", NULL, 1},
+    {"raceTrials", cmp_racetrials_apply, 1}, {"trackRaces", cmp_trackraces_apply, 1}, {"styleScans", cmp_stylescans_apply, 1},
+    {"missedEvents", NULL, 0}, {"storyFixes", NULL, 0}, {"hideoutWatches", NULL, 0},
     {"heistPrep", cmp_heistprep_apply, 0}, {"shopIntros", cmp_shopintros_apply, 0}, {"storyBlock", NULL, 0}, {"encounters", cmp_encounters_apply, 0},
+    {"restock", cmp_restock_apply, 0},
 };
 #define N_STEPS (sizeof STEPS / sizeof STEPS[0])
 
@@ -525,6 +956,7 @@ int g6_completion_inspect(const gjsav_t *jc, gj_buf *out, char *err, size_t err_
         {"gyms", cmp_read_gyms}, {"activities", cmp_read_activities}, {"tasks", cmp_read_tasks},
         {"robberies", cmp_read_robberies}, {"fencing", cmp_read_fencing}, {"hoops", cmp_read_hoops},
         {"vehicles", cmp_read_vehicles},
+        {"styleScans", cmp_read_stylescans}, {"rangeRewards", cmp_read_rangerewards}, {"raceTrials", cmp_read_racetrials}, {"trackRaces", cmp_read_trackraces},
     };
     gj_buf_puts(out, "{\"overall\":");
     {
@@ -575,6 +1007,14 @@ int g6_completion_inspect(const gjsav_t *jc, gj_buf *out, char *err, size_t err_
                           can_raise ? "true" : "false", have_intel ? "true" : "false", can_intel ? "true" : "false");
             free(r);
         }
+    }
+    {
+        gj_buf part;
+        gj_buf_init(&part);
+        char e2[96] = {0};
+        if (cmp_read_restock(j, &part, e2, sizeof e2) < 0) gj_buf_puts(out, ",\"restock\":{\"problem\":\"layout_changed\",\"risk\":\"experimental\"}");
+        else { gj_buf_puts(out, ",\"restock\":"); gj_buf_put(out, part.data, part.len); }
+        gj_buf_free(&part);
     }
     gj_buf_puts(out, "}");
     (void)err; (void)err_sz;

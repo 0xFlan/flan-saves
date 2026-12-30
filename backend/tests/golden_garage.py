@@ -110,7 +110,7 @@ def inspect_check(path, b):
     vk = ('model', 'item', 'label', 'where', 'storage', 'guid', 'tracked', 'modded', 'slotModel', 'owner', 'policeLook',
           'policeVariant', 'policeVariantLabel', 'property', 'spot', 'spotId', 'record', 'key', 'plate', 'plateEdit',
           'plateWhy', 'plateState', 'plateTested', 'plateReverts', 'upgradeEdit', 'upgradeWhy', 'upgrades', 'nameWords',
-          'trunkGame', 'repairCost')
+          'trunkGame', 'repairCost', 'modEdit', 'modWhy', 'mods', 'paintFinish')
     if len(mine['vehicles']) != len(ref['vehicles']):
         bad.append(('vehicles', len(mine['vehicles']), len(ref['vehicles'])))
     for a, z in zip(mine['vehicles'], ref['vehicles']):
@@ -127,6 +127,12 @@ def inspect_check(path, b):
         if (a['trunk']['size'], a['trunk']['item'], a['trunk']['guid'], a['trunk']['slots']) != \
                 (tr['size'], tr['item'], tr['guid'], len(tr['slots'])):
             bad.append(('vehicle %s trunk' % a['guid'], a['trunk'], tr))
+    # the car editor's catalogue: the slots, the options of the save's own models, the part names and the finishes
+    for k in ('slots', 'models', 'names', 'groups'):
+        if mine['mods'].get(k) != ref['mods'].get(k):
+            bad.append(('mods %s' % k, '...', '...'))
+    if mine['paintFinishes'] != ref['paintFinishes']:
+        bad.append(('paintFinishes', '...', '...'))
     refp = {p['id']: p for p in ref['properties']}
     for p in mine['properties']:
         q = refp[p['id']]
@@ -269,6 +275,70 @@ for path in saves:
              then={'plates': [{'key': v['key'], 'from': 'AB   CD', 'to': 'ZZ 9'}]})
         case('plate+upgrade %s' % base, b, {'plates': [{'key': v['key'], 'from': v['plate'] or '', 'to': 'AB CD'}],
                                             'upgrades': [{'key': v['key'], 'add': ['nitrous', 'turbo']}]})
+    # ---- the car editor: mods and paint finishes (experimental)
+    mcat = r['mods']['models']
+    for v in cars:
+        if not v['key'] or v['model'] not in mcat:
+            if v['key']:
+                case('mods-ro %s %s' % (base, v['key']), b, {'mods': [{'key': v['key'], 'set': {'bumper_f': None}}], 'experimental': True})
+            continue
+        slots = mcat[v['model']]
+        if not v['modEdit']:
+            case('mods-ro %s %s' % (base, v['key']), b, {'mods': [{'key': v['key'], 'set': {slots[0]['slot']: None}}], 'experimental': True})
+            case('finish-ro %s %s' % (base, v['key']), b, {'finishes': [{'key': v['key'], 'finish': r['paintFinishes']['items'][0]['item']}],
+                                                          'experimental': True})
+            continue
+        cur = v['mods']['slots']
+        other_model = next(m for m in mcat if m != v['model']) if len(mcat) > 1 else None
+        for sl in slots:
+            name = sl['slot']
+            now = cur.get(name, {}).get('part')
+            opts = [w for w in sl['options'] if w != now]
+            picks = opts[:2] + opts[-1:] if not quick else opts[:1] + opts[-1:]
+            for w in picks:
+                case('mods-set %s %s %s %s' % (base, v['key'], name, w), b, {'mods': [{'key': v['key'], 'set': {name: w}}], 'experimental': True})
+            if opts:
+                case('mods-noexp %s %s %s' % (base, v['key'], name), b, {'mods': [{'key': v['key'], 'set': {name: opts[0]}}]})
+                case('mods-list %s %s %s' % (base, v['key'], name), b, {'mods': [{'key': v['key'], 'set': [[name, opts[0]]]}], 'experimental': True})
+                case('mods-again %s %s %s' % (base, v['key'], name), b, {'mods': [{'key': v['key'], 'set': {name: opts[0]}}], 'experimental': True},
+                     then={'mods': [{'key': v['key'], 'set': {name: opts[0]}}], 'experimental': True})
+                case('mods-then-none %s %s %s' % (base, v['key'], name), b, {'mods': [{'key': v['key'], 'set': {name: opts[0]}}], 'experimental': True},
+                     then={'mods': [{'key': v['key'], 'set': {name: None}}], 'experimental': True})
+                case('mods-then-other %s %s %s' % (base, v['key'], name), b, {'mods': [{'key': v['key'], 'set': {name: opts[0]}}], 'experimental': True},
+                     then={'mods': [{'key': v['key'], 'set': {name: opts[-1]}}], 'experimental': True})
+            case('mods-none %s %s %s' % (base, v['key'], name), b, {'mods': [{'key': v['key'], 'set': {name: None}}], 'experimental': True})
+            wrong = next((w for o in slots if o['slot'] != name for w in o['options'] if w not in sl['options']), None)
+            if wrong:
+                case('mods-wrongslot %s %s %s' % (base, v['key'], name), b, {'mods': [{'key': v['key'], 'set': {name: wrong}}], 'experimental': True})
+            if other_model:
+                foreign = next((w for o in mcat[other_model] if o['slot'] == name for w in o['options'] if w not in sl['options']), None)
+                if foreign:
+                    case('mods-othercar %s %s %s' % (base, v['key'], name), b, {'mods': [{'key': v['key'], 'set': {name: foreign}}], 'experimental': True})
+        many = {}
+        for sl in slots:
+            opts = [w for w in sl['options'] if w != cur.get(sl['slot'], {}).get('part')]
+            if opts and len(many) < 6:
+                many[sl['slot']] = opts[-1]
+        if many:
+            case('mods-many %s %s' % (base, v['key']), b, {'mods': [{'key': v['key'], 'set': many}], 'experimental': True})
+        case('mods-unknown-slot %s %s' % (base, v['key']), b, {'mods': [{'key': v['key'], 'set': {'nope': None}}], 'experimental': True})
+        case('mods-unknown-part %s %s' % (base, v['key']), b, {'mods': [{'key': v['key'], 'set': {slots[0]['slot']: '12345678'}}], 'experimental': True})
+        case('mods-by-hash %s %s' % (base, v['key']), b, {'mods': [{'key': v['key'], 'set': {slots[0]['hash']: None}}], 'experimental': True})
+        case('mods-tracker %s %s' % (base, v['key']), b, {'mods': [{'key': v['key'], 'set': {slots[0]['slot']: 'bcd8a25f'}}], 'experimental': True})
+        case('mods-stale %s %s' % (base, v['key']), b, {'mods': [{'key': '12345678', 'set': {slots[0]['slot']: None}}], 'experimental': True})
+        for it in r['paintFinishes']['items']:
+            case('finish %s %s %s' % (base, v['key'], it['item']), b, {'finishes': [{'key': v['key'], 'finish': it['item']}], 'experimental': True})
+            if it is r['paintFinishes']['items'][0]:
+                case('finish-noexp %s %s' % (base, v['key']), b, {'finishes': [{'key': v['key'], 'finish': it['item']}]})
+                case('finish-then-other %s %s' % (base, v['key']), b, {'finishes': [{'key': v['key'], 'finish': it['item']}], 'experimental': True},
+                     then={'finishes': [{'key': v['key'], 'finish': r['paintFinishes']['items'][-1]['item']}], 'experimental': True})
+        case('finish-unknown %s %s' % (base, v['key']), b, {'finishes': [{'key': v['key'], 'finish': '12345678'}], 'experimental': True})
+    for bad in ({'mods': 'x'}, {'mods': [{'key': '00000000', 'set': {}}]}, {'mods': [{'key': 'zz', 'set': {'bumper_f': None}}]},
+                {'mods': [{'key': '12345678'}]}, {'mods': [{'key': '12345678', 'set': {}, 'extra': 1}]},
+                {'mods': [{'key': '12345678', 'set': {'bumper_f': None}, 'force': 'y'}]},
+                {'mods': [{'key': '12345678', 'set': [['bumper_f', None], ['bumper_f', None]]}]},
+                {'finishes': [{'key': '12345678'}]}, {'finishes': 'x'}, {'finishes': [{'key': '12345678', 'finish': 'zz'}]}):
+        case('refuse-mods %s %s' % (base, json.dumps(bad)), b, dict(bad, experimental=True))
     # refusals of the request shape
     for bad in ({'bogus': 1}, {'engine': True}, {'add': 'x'}, {'add': [{'model': cat[0]['model'], 'spot': 5}]},
                 {'experimental': 'yes'}, {'plates': [{'key': 'zz', 'from': '', 'to': 'A'}]},

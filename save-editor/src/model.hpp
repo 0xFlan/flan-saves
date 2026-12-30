@@ -14,7 +14,9 @@ constexpr int kMaxSnapshots = 32;
 constexpr int kGtaCheatCount = 62;
 constexpr int kStatPresetCount = 4;
 constexpr int kMaxNamedStats = 100;
-constexpr int kCmpParts = 17; // model.cpp kCmpPart: the Completion parts the app offers
+constexpr int kCmpParts = 25; // model.cpp kCmpPart: the Completion parts the app offers
+constexpr int kSliders = 40, kSliderOpts = 24;
+constexpr int kCarSlots = 48; // the mod slots one car model has (garage.mods.models[model]); the most seen is 33 // body sliders (inspect looks.sliders) and the amounts of one
 
 struct Cheat
 {
@@ -132,7 +134,7 @@ struct GtaState
     int ammo_count;
 
     bool world_ok;
-    int hour, minute, day, month, year;
+    int hour, minute, second, day, month, year;
     float health, health_max;
     float armour, armour_max;
 
@@ -201,6 +203,18 @@ struct GtaState
         bool cache_missing;
         int tattoos;       // a look's tattoos on the character
     } looks[2];
+    // Body sliders (inspect looks.sliders, Save Garage charlooks.py BODY SLIDERS): the game's body controls, one kit per amount
+    struct BodySlider
+    {
+        unsigned id;                       // the control's layer
+        char name[40];                     // "Weight: belly"
+        int count;
+        signed char amount[kSliderOpts];   // tenths: -10 .. 10
+        unsigned kit[kSliderOpts];
+    } sliders[kSliders];
+    int slider_count;
+    signed char shape_now[2][kSliders];    // the amount the save holds: an index into amount[], -1 none
+    bool shape_any[2];                     // any body-control kit in the look records (Take Out Every Slider offered)
     // Guns (inspect "guns", Save Garage guns.py): what each character can add, owns, and the legendary finishes.
     struct GunEntry
     {
@@ -262,6 +276,8 @@ struct GtaState
     bool cmp_ok;
     double cmp_overall;
     int cmp_done[kCmpParts], cmp_total[kCmpParts]; // cmp_done -2: the part isn't offered for this save (hidden)
+    bool cmp_rr_gold;     // rangeRewards: every shooting range course already reads gold
+    char cmp_tracks[160]; // trackRaces: the ids of the tracks it can still write, quoted and comma-separated
     // Garage (inspect "garage", garage.py): the cars the save has, its garage spots and properties
     bool gar_ok;
     char gar_problem[48];
@@ -275,8 +291,20 @@ struct GtaState
         char owner[8];
         bool tracked;
         int model;          // garage.hpp model index, or -1
+        // mods (garage._mods_view / _finish_view, EXPERIMENTAL): against the catalogue's model (gar_cat)
+        unsigned key;               // SaveKey, 0 for a car without one
+        int cat_model;              // index into the catalogue's models, or -1
+        bool mod_edit;              // the mods can be changed (a parked car)
+        char mod_why[24];
+        unsigned char mod_has[kCarSlots]; // per slot of the model: 0 not read, 1 nothing fitted, 2 mod_part fitted
+        unsigned char mod_locked[kCarSlots];
+        unsigned mod_part[kCarSlots];
+        bool fin_edit;              // the paint finish can be changed
+        char fin_why[24];
+        unsigned fin_item;          // the finish it has, 0 for none read
     } gar_vehicle[kGarMaxVehicles];
     int gar_vehicle_count;
+    int gar_cat;                        // the mod catalogue this state was read with (gar_cat()), -1 none
     bool gar_prop_owned[kGarMaxProps];  // garage.hpp property index
     bool gar_prop_known[kGarMaxProps];  // listed by the save's inspect
     bool gar_edition_owned[kGarMaxEditions];
@@ -313,6 +341,7 @@ struct GtaEdits
     bool armour_full;
     bool time_set;
     int hour, minute;
+    int days; // World: the clock moved this many days forward (0 to 30)
     bool ammo_refill;
     bool consumables_all;
     bool max_stats;
@@ -332,6 +361,8 @@ struct GtaEdits
     int look_parts[2];
     bool look_own_skin[2];
     const char *look_restore[2]; // the kept copy to put back exactly (overrides look_id), or null
+    signed char shape_pick[2][kSliders]; // body sliders: 0 untouched, 1 take the control's kit out, k + 2 amount k
+    bool shape_reset[2];                 // every body-slider kit taken out (alone, without a look)
     bool gun_add[2][96];          // GtaState::guns[who][i] to add
     bool legend_add[2][64];       // GtaState::legend[who][i] to add
     bool meter_full[2];
@@ -368,6 +399,9 @@ struct GtaEdits
     bool gar_edition_add[kGarMaxEditions];
     bool gar_give[kGarMaxProps];
     bool gar_remove[kGarMaxVehicles];
+    unsigned char mod_set[kGarMaxVehicles][kCarSlots]; // 0 untouched, 1 nothing fitted, 2 mod_pick fitted
+    unsigned mod_pick[kGarMaxVehicles][kCarSlots];
+    unsigned fin_pick[kGarMaxVehicles];               // a paint finish item, 0 untouched
 };
 // Garage: cars picked to add, spots they may still use (free + the given properties'), and whether experimental is needed
 // The Completion parts: label, description and whether Save Garage marks it experimental
@@ -390,6 +424,7 @@ int gta_count_edits(const GtaState &state, const GtaEdits &edits);
 bool gta_build_apply(const GtaState &state, const GtaEdits &edits, char *out, int capacity);
 // After a successful apply, fold the edits into the state and clear them.
 void gta_commit(GtaState &state, GtaEdits &edits);
+bool shape_changes(const GtaState &state, const GtaEdits &e, int who, int k); // a body-slider pick that changes the save
 
 bool money_editable(const GtaMoney &item);
 void money_label(const GtaState &state, int index, char *out, int capacity);
@@ -421,4 +456,45 @@ long long parse_iso_utc(const char *text);
 void merge_save_meta(SaveList &list, const char *body, int length);
 void format_when(char *out, int capacity, unsigned long long epoch);
 
+// The mod shop's catalogue for the save's own car models (inspect garage.mods + paintFinishes). Too big for GtaState
+// (the worker parses on a 512 KB stack), so two copies live outside it: the worker fills the one the screen isn't using.
+constexpr int kCatSlots = 96, kCatModels = 64, kCatModelSlots = 2048, kCatWords = 131072, kCatNames = 16384;
+struct GarModCat
+{
+    int slot_count;
+    char slot_name[kCatSlots][32];
+    char slot_label[kCatSlots][40];
+    bool slot_new[kCatSlots];
+    int model_count;
+    unsigned model[kCatModels];
+    int model_first[kCatModels], model_slots[kCatModels]; // into ms[]
+    struct ModelSlot
+    {
+        short slot;                 // into slot_name[]
+        bool nullable;
+        int first, count;           // options, in word[]
+        int stock_first, stock_count;
+    } ms[kCatModelSlots];
+    int ms_count;
+    unsigned word[kCatWords];
+    int word_count;
+    unsigned name_word[kCatNames];
+    int name_at[kCatNames], group_at[kCatNames]; // into pool, -1 none
+    int name_count;
+    char pool[393216];
+    int pool_used;
+    struct Finish
+    {
+        unsigned item;
+        char name[48];
+        bool shift;
+        bool flakes;   // metal flakes in the paint
+        float film;    // a colour shift's strength (0 none)
+    } fin[64];
+    int fin_count;
+};
+const GarModCat *gar_cat(const GtaState &state); // null when the save's inspect had no catalogue
+void gar_cat_live(int index);                     // the copy the screen uses (call before starting a job)
+const char *gar_part_name(const GarModCat &c, unsigned word, bool group); // null when the catalogue doesn't name it
+int gar_mod_changes(const GtaState &state, const GtaEdits &e, int vehicle); // slots and finish that change
 } // namespace se

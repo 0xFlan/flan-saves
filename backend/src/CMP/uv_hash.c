@@ -249,3 +249,5 @@ const char *uv_checksum_name(const uv_csum *c, char *buf, size_t cap) {
     snprintf(buf, cap, "%s %s", N[c->kind], where);
     return buf;
 }
+
+void uv_sha1(const uint8_t *d, size_t n, uint8_t out[20]) { sha1(d, n, out); }

@@ -17,6 +17,10 @@ typedef struct {
     unsigned parts;            /* bits 1 face, 2 hair, 3 body, 4 outfit */
     char preset[64];
     struct g6_look_restore *restore;
+    /* body sliders (charlooks.py BODY SLIDERS): {"shape": {layer: kit | ""}} alone or with a look, {"resetShape": true} */
+    int shape_n, reset;
+    uint32_t shape_layer[40], shape_kit[40];   /* sorted by layer; a kit of 0 takes that control's kit out */
+    long long size;                            /* a shape alone: the length of the file the own look's copy was kept from */
 } g6_look_pick_t;
 typedef struct g6_look_choice { g6_look_pick_t pick[2]; } g6_look_choice_t;
 
@@ -49,7 +53,7 @@ typedef struct {
     g6_change_t *money;
     size_t n_money;
     int has_max_stats;
-    int has_world, world_has_time, world_hour, world_minute, world_second;
+    int has_world, world_has_time, world_hour, world_minute, world_second, world_days;
     int world_has_health;
     double world_health;
     int world_has_armour;

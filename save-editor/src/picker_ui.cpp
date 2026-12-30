@@ -459,8 +459,13 @@ void picker_draw(Surface &s)
         fill_round_rect(s, kPanelX, kPanelTop, kPanelW, kPanelBottom - kPanelTop, 18.0f, with_alpha(rgba(255, 255, 255, 12), a));
         float y = kPanelTop + 70.0f;
         int pw = 0, ph = 0;
-        const unsigned char *pic = k.p.picture ? k.p.picture(k.ctx, k.tab, src(k.focus), &pw, &ph) : nullptr;
-        if (pic)
+        const float art = k.p.art ? k.p.art(k.ctx, k.tab, src(k.focus), s, kPanelX + 12.0f, kPanelTop + 12.0f, kPanelW - 24.0f, a) : 0.0f;
+        const unsigned char *pic = !art && k.p.picture ? k.p.picture(k.ctx, k.tab, src(k.focus), &pw, &ph) : nullptr;
+        if (art > 0.0f)
+        {
+            y = kPanelTop + 12.0f + art + 48.0f;
+        }
+        else if (pic)
         {
             draw_rgb_circle(s, pic, pw, ph, kPanelX + kPanelW * 0.5f, kPanelTop + 150.0f, 112.0f, a);
             y = kPanelTop + 322.0f;

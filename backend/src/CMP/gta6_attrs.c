@@ -1360,6 +1360,13 @@ static void l_looks(const gjsav_t *j, llook_t looks[2]) {
 }
 
 static long long in_range(long long v) { return v < 0 ? 0 : v > WEIGHT_MAX ? WEIGHT_MAX : v; }
+/* a level that moved: its sessions toward the next level start again, or the ring is full at the top (THE RING AT THE
+ * TOP, Save Garage 1.70.0: the counter holds 3 with the top strength or cardio level in game saves) */
+#define METER_TOP 3
+static void meter_set(sw_splices_t *sp, const ltok_t *m, long long v) {
+    if (m->have && m->v != v) sw_sp_addf(sp, m->span.s, m->span.e, "%lld", v);
+}
+
 static long long weight_with(int w, long long strength, long long weight) { return strength >= char_max(w, 0) ? WEIGHT_AT_TOP : weight; }
 static long long muscle_look(int w, long long i) {
     if (i < 0) i += MUSCLE_LOOK_N[w];
@@ -1654,7 +1661,7 @@ int g6_levels_apply(gjsav_t *j, const g6_levels_choice_t *ch, gj_buf *log, char 
             sw_stats_value(&st, qh("numleveldowns"), qh("weight"), o, &downs);
             if (now != sv) {
                 sw_sp_addf(&sp, ph[w].level[0].span.s, ph[w].level[0].span.e, "%lld", sv);
-                if (ph[w].meter[0].have && ph[w].meter[0].v) sw_sp_add(&sp, ph[w].meter[0].span.s, ph[w].meter[0].span.e, "0", 1);
+                meter_set(&sp, &ph[w].meter[0], now < sv && sv == char_max(w, 0) ? METER_TOP : 0);
             }
             if (points) sw_sp_add(&sp, ph[w].points[0].span.s, ph[w].points[0].span.e, "0", 1);
             if (raw != wv) sw_sp_addf(&sp, ph[w].wlevel.span.s, ph[w].wlevel.span.e, "%lld", wv);
@@ -1690,8 +1697,7 @@ int g6_levels_apply(gjsav_t *j, const g6_levels_choice_t *ch, gj_buf *log, char 
             int hs = sw_stats_value(&st, qh("currentlevel"), qh(L_ATTR[a]), o, &stat_now) == 0;
             if (now != v) {
                 sw_sp_addf(&sp, ph[w].level[a].span.s, ph[w].level[a].span.e, "%lld", v);
-                if (a < 2 && ph[w].meter[a].have && ph[w].meter[a].v)
-                    sw_sp_add(&sp, ph[w].meter[a].span.s, ph[w].meter[a].span.e, "0", 1);
+                if (a < 2) meter_set(&sp, &ph[w].meter[a], now < v && v == char_max(w, a) ? METER_TOP : 0);
                 if (points) sw_sp_add(&sp, ph[w].points[a].span.s, ph[w].points[a].span.e, "0", 1);
             }
             int moved = 0;

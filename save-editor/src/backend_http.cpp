@@ -25,7 +25,7 @@ namespace se
 namespace
 {
 constexpr int kBackendPort = 8082;
-constexpr int kMaxBody = 1048576;
+constexpr int kMaxBody = 3 * 1048576; // the garage mod catalogue adds ~31 KB per car model in the save
 
 struct SockAddrIn
 {
@@ -150,7 +150,7 @@ int http_request(const char *method, const char *path, const char *body, char *r
     }
     set_nonblocking(socket);
 
-    static char incoming[kMaxBody + 4096]; // a large save's inspect runs past 512 KB
+    static char incoming[kMaxBody + 4096]; // a large save's inspect runs past 1 MB
     int used = 0;
     int header_end = -1;
     int content_length = -1;
@@ -488,7 +488,8 @@ bool api_transfer(int list_index, const char *uid, const char *aid, const char *
     {
         char *at = append_text(url, url + sizeof url, "/api/import_finish?uid=");
         at = append_text(at, url + sizeof url, uid);
-        if (aid && aid[0]) at = append_text(append_text(at, url + sizeof url, "&aid="), url + sizeof url, aid);
+        // an account that isn't on this console: the signed copy goes to the USB drive, never over this user's save
+        if (aid && aid[0]) at = append_text(append_text(append_text(at, url + sizeof url, "&aid="), url + sizeof url, aid), url + sizeof url, "&usb=1");
         if (tid && tid[0]) at = append_text(append_text(at, url + sizeof url, "&tid="), url + sizeof url, tid);
         if (attempt) append_text(at, url + sizeof url, "&force=1");
         n = get(url, 120000, &status);
@@ -505,7 +506,7 @@ bool api_transfer(int list_index, const char *uid, const char *aid, const char *
         return false;
     }
     message[0] = 0;
-    read_string(g_body, g_body + n, "\"warning\":", message, capacity);
+    if (!read_string(g_body, g_body + n, "\"warning\":", message, capacity)) read_string(g_body, g_body + n, "\"note\":", message, capacity);
     return true;
 }
 

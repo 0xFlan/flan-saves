@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
         printf("skipped %d\n", skipped);
         return 0;
     }
-    int first = !strcmp(cmd, "apply") ? 4 : !strcmp(cmd, "browse") ? 5 : !strcmp(cmd, "fuzz") ? 4 : 2;
+    int first = !strcmp(cmd, "apply") ? 4 : !strcmp(cmd, "vfind") ? 5 : !strcmp(cmd, "browse") ? 5 : !strcmp(cmd, "fuzz") ? 4 : 2;
     rd_file files[64];
     size_t nf = 0;
     for (int i = first; i < argc && nf < 64; i++) {
@@ -112,6 +112,33 @@ int main(int argc, char **argv) {
         gj_buf_init(&o);
         if (uv_browse(files, nf, argv[2], argv[3], (size_t)atol(argv[4]), &o, err, sizeof err) < 0) { fprintf(stderr, "error: %s\n", err); return 1; }
         printf("%s\n", o.data ? o.data : "");
+        return 0;
+    }
+    if (!strcmp(cmd, "vfind")) {
+        /* vfind OLD NEW OUTDIR FILES...: the value finder on each file's unpacked bytes (u32), every hit set to NEW */
+        uint32_t ov = (uint32_t)strtoul(argv[2], NULL, 10), nv = (uint32_t)strtoul(argv[3], NULL, 10);
+        for (size_t k = 0; k < nf; k++) {
+            uint8_t *pl = NULL;
+            size_t pn = 0;
+            int un = uv_unwrap_file(&files[k], &pl, &pn);
+            const uint8_t *d = un == 1 ? pl : files[k].data;
+            size_t dn = un == 1 ? pn : files[k].len;
+            uint8_t *w = malloc(dn ? dn : 1);
+            memcpy(w, d, dn);
+            int hits = 0;
+            for (size_t o = 0; o + 4 <= dn; o++) if (!memcmp(w + o, &ov, 4)) { memcpy(w + o, &nv, 4); hits++; }
+            uint8_t *out = w;
+            size_t on = dn;
+            if (un == 1 && uv_rewrap_file(&files[k], w, dn, &out, &on) < 0) { printf("%s: packed=%d hits=%d rewrap FAILED\n", files[k].key, un, hits); continue; }
+            char path[1024];
+            snprintf(path, sizeof path, "%s/%s", argv[4], files[k].key);
+            FILE *o = fopen(path, "wb");
+            if (o) { fwrite(out, 1, on, o); fclose(o); }
+            printf("%s: packed=%d plain=%zu hits=%d\n", files[k].key, un, dn, hits);
+            if (out != w) free(out);
+            free(w);
+            free(pl);
+        }
         return 0;
     }
     if (!strcmp(cmd, "apply")) {
@@ -177,6 +204,23 @@ int main(int argc, char **argv) {
                 gj_buf_printf(&all, "{%s}", l.data ? l.data : "");
                 must_json("lists", all.data, all.len);
                 gj_buf_free(&all);
+            }
+            /* the value finder's unpack / pack again: a changed byte must come back through the layers */
+            if (r % 4 == 0) {
+                uint8_t *pl = NULL, *pk = NULL;
+                size_t pn = 0, kn = 0;
+                if (uv_unwrap_file(&one, &pl, &pn) == 1 && pn) {
+                    pl[rnd() % pn] ^= (uint8_t)(1 + rnd() % 255);
+                    if (uv_rewrap_file(&one, pl, pn, &pk, &kn) == 0) {
+                        rd_file back = {m.key, pk, kn};
+                        uint8_t *p2 = NULL;
+                        size_t n2 = 0;
+                        if (uv_unwrap_file(&back, &p2, &n2) != 1 || n2 != pn || memcmp(p2, pl, pn)) { fprintf(stderr, "repack mismatch %s round %ld\n", m.key, r); abort(); }
+                        free(p2);
+                        free(pk);
+                    }
+                }
+                free(pl);
             }
             /* pick another game item for the first choice the groups offer */
             const char *lf = g.data ? strstr(g.data, "\"list\":\"uvc.") : NULL;

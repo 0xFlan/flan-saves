@@ -57,7 +57,7 @@ static const ammo_kind_t AMMO_KINDS[] = {
     {0x90083d3bU, "shotgun", 100, "Shotgun ammo", 0, 0}, {0x4c98087bU, "sniper", 80, "Sniper rifle ammo", 0, 0},
     {0x7bcb8955U, "marksman", 120, "Tactical rifle ammo", 0, 0}, {0x6aa1343fU, "mg", 200, "Machine gun ammo", 0, 0},
     {0x9fc5c882U, "minigun", 300, "Minigun ammo", 0, 0}, {0x0fbfda6fU, "sporting", 200, "Small game rifle ammo", 0, 0},
-    {0x57bd498fU, "launched_grenade", 12, "Grenade launcher ammo", 1, 0}, {0x171f0cf9U, "special_flare", 5, "Flare gun ammo", 1, 0},
+    {0x57bd498fU, "launched_grenade", 12, "Grenade launcher ammo", 1, 0}, {0x171f0cf9U, "special_flare", 6, "Flare gun ammo", 1, 0},
     {0x7ee6caa1U, "special_stun", 12, "Coil Shocker charge", 1, 0}, {0x96a68870U, "launched_rpg", 5, "RPG ammo", 1, 0},
     {0x785b097bU, "speargun", 10, "Speargun ammo", 1, 0}, {0xc2a7045aU, "pistol_rubber", 100, "Rubber pistol ammo", 0, 1},
     {0x30240037U, "rifle_rubber", 300, "Rubber assault rifle ammo", 0, 1},

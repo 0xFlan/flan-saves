@@ -435,7 +435,11 @@ int g6_cons_inspect(const gjsav_t *j, gj_buf *out, char *err, size_t err_sz) {
 #define M_PENDING_ACCOUNT 0x72151ac3LL
 #define M_PENDING_SLOT 0xce548cf5LL       /* slotid_currency */
 #define M_PROPERTY_STORAGE 0xbad2e902LL   /* property_storage */
-#define M_STASH_PREFERRED 0xf03af3b9LL
+/* property_jason_safehouse_cash_storage: the one property_storage box the game treats as the bed stash (stat
+ * moneyownednowstash counts only this box, PS5-confirmed, GitHub #619). The other nine boxes are per-sender mailboxes
+ * (uncollected fence/payout cash) and other properties: read-only here, never written (writing into them moves cash
+ * the player can never see, which eats it). */
+#define M_SAFEHOUSE_BOX 0xf03af3b9LL
 #define M_BANK_ROOT 0x33d93b8cLL          /* bank_checking */
 #define M_SAVINGS_ROOT 0x3cc125deLL       /* bank_savings */
 #define M_STACK_BOX 0x33894998LL
@@ -644,6 +648,12 @@ int g6_money_parse(const uint8_t *t, size_t n, gj_span arr, g6_money_choice_t *o
                 else if (gj_tok_raw_eq(t, b, "false")) *bv[k] = 0;
                 else *bv[k] = -1;
             }
+            ch.tier = -1;                               /* ch.get('tier'): missing or null is None */
+            gj_span tv;
+            if (gj_member(t, n, tok.s, "tier", &tv) == 0 && !gj_tok_raw_eq(t, tv, "null")) {
+                ch.tier = -2;
+                for (int k = 0; k < 4; k++) if (gj_tok_streq(t, tv, M_TIERS[k])) ch.tier = k;
+            }
         }
         if (out->n == cap) {
             cap = cap ? cap * 2 : 8;
@@ -841,7 +851,28 @@ static int mdef_cap(const mdef_t *d, int nd, long long box, long long *cap) {
     return 0;
 }
 
-/* kind: MK_BANK, MK_SAVINGS or MK_STASH. */
+/* _stash_rows: every currency_cash row under every property_storage box (the safehouse box, the mailboxes and the other
+ * properties). The scan keeps all of them out of the editable 'other' money list. */
+static int mstash_rows(const mview_t *v, llv_t *seen) {
+    long long root = mfirst_item(v, M_PROPERTY_STORAGE);
+    if (root < 0) return 0;
+    llv_t ch, sub;
+    memset(&ch, 0, sizeof(ch));
+    memset(&sub, 0, sizeof(sub));
+    int rc = mchildren(v, (size_t)root, &ch);
+    for (size_t i = 0; rc == 0 && i < ch.n; i++) {
+        size_t r = (size_t)ch.v[i];
+        if (v->slot.v[r] != M_BOX_SLOT) continue;
+        if (mchildren(v, r, &sub) < 0) { rc = -1; break; }
+        for (size_t q = 0; q < sub.n; q++)
+            if (v->item.v[sub.v[q]] == M_MONEY_CAT && llv_push(seen, sub.v[q]) < 0) { rc = -1; break; }
+    }
+    llv_free(&ch);
+    llv_free(&sub);
+    return rc;
+}
+
+/* kind: MK_BANK, MK_SAVINGS or MK_STASH (the safehouse box only). */
 static int mcollect(const mview_t *v, int kind, mboxes_t *out) {
     memset(out, 0, sizeof(*out));
     long long root_item = kind == MK_BANK ? M_BANK_ROOT : kind == MK_SAVINGS ? M_SAVINGS_ROOT : M_PROPERTY_STORAGE;
@@ -855,6 +886,7 @@ static int mcollect(const mview_t *v, int kind, mboxes_t *out) {
     for (size_t i = 0; i < ch.n; i++) {
         size_t r = (size_t)ch.v[i];
         if (v->slot.v[r] != M_BOX_SLOT) continue;
+        if (kind == MK_STASH && v->item.v[r] != M_SAFEHOUSE_BOX) continue;     /* _safehouse_box: the bed stash only */
         mbox_t b;
         memset(&b, 0, sizeof(b));
         b.box = v->item.v[r];
@@ -882,10 +914,11 @@ static int mcollect(const mview_t *v, int kind, mboxes_t *out) {
         if (!p) { llv_free(&b.rows); goto oom; }
         out->b = p;
         out->b[out->n++] = b;
+        if (kind == MK_STASH) break;                    /* the first safehouse box */
     }
     llv_free(&ch);
     llv_free(&sub);
-    if (kind == MK_STASH && out->n == 0) out->present = 0;      /* `out or None` */
+    if (kind == MK_STASH && out->n == 0) out->present = 0;      /* None without that box */
     return 0;
 oom:
     llv_free(&ch);
@@ -934,7 +967,8 @@ static void mcheck_caps(const mboxes_t *b, int have[4], long long caps[4]) {
         for (size_t i = 0; i < b->n; i++) {
             if (b->b[i].box != CHECKING_DEF[k].box) continue;
             have[k] = 1;
-            if (b->b[i].first > caps[k]) caps[k] = b->b[i].first;
+            /* an amount past BANK_CEILING says nothing about a box's size (it raised the limit with it) */
+            if (b->b[i].first <= M_BANK_CEILING && b->b[i].first > caps[k]) caps[k] = b->b[i].first;
         }
     }
 }
@@ -944,8 +978,9 @@ static long long mown_limit(const mboxes_t *b) {
     long long caps[4], s = 0;
     mcheck_caps(b, have, caps);
     for (int k = 0; k < 4; k++) if (have[k]) s += caps[k];
-    for (size_t i = 0; i < b->n; i++) if (!b->b[i].has_cap && !b->b[i].foreign) s += b->b[i].qty;
-    return s;
+    long long other = 0;
+    for (size_t i = 0; i < b->n; i++) if (!b->b[i].has_cap && !b->b[i].foreign) other += b->b[i].qty;
+    return s + (other <= M_BANK_CEILING ? other : 0);       /* as _checking_caps */
 }
 
 static long long mstack_count(const mboxes_t *b) {
@@ -993,6 +1028,43 @@ static long long mlimit(int kind, const mboxes_t *b, long long items_n) {
     return s;
 }
 
+/* _tier_missing: checking's own boxes up to and including `tier` that the save does not have (k indexes into
+ * CHECKING_DEF); returns how many. */
+static int mtier_missing(const mboxes_t *b, int tier, int miss[4]) {
+    int n = 0;
+    for (int k = 0; k <= tier; k++) {
+        int have = 0;
+        for (size_t i = 0; i < b->n; i++) if (b->b[i].box == CHECKING_DEF[k].box) have = 1;
+        if (!have) miss[n++] = k;
+    }
+    return n;
+}
+
+/* _tiers: the BuckMe tiers above the save's own. tier_of[i] / tier_max[i] for the n returned; 0 when it is at the top,
+ * has none of the boxes, or lacks one below its own. */
+static int mtiers(const mboxes_t *b, int tier_of[3], long long tier_max[3]) {
+    int have = 0, any_gap = 0, seen_gap = 0;
+    for (int k = 0; k < 4; k++) {
+        int h = 0;
+        for (size_t i = 0; i < b->n; i++) if (b->b[i].box == CHECKING_DEF[k].box) h = 1;
+        if (h) { have++; if (seen_gap) any_gap = 1; }
+        else seen_gap = 1;
+    }
+    if (!have || any_gap) return 0;
+    int n = 0;
+    long long own = mown_limit(b);
+    for (int t = have; t < 4; t++) {
+        int miss[4];
+        int nm = mtier_missing(b, t, miss);
+        long long mx = own;
+        for (int q = 0; q < nm; q++) mx += CHECKING_DEF[miss[q]].cap;
+        tier_of[n] = t;
+        tier_max[n] = mx;
+        n++;
+    }
+    return n;
+}
+
 /* ---- scan ---- */
 
 typedef struct {
@@ -1006,10 +1078,10 @@ typedef struct {
     /* bank */
     long long max_stacks, spendable, stuck, box_max, stacks, extra_rows, foreign_boxes, extra_limit;
     int tier;
+    int ntiers, tier_of[3];
+    long long tier_max[3], outside;
     /* pending */
     long long chunk, entries;
-    /* stash */
-    long long boxes;
 } mitem_t;
 
 typedef struct {
@@ -1273,6 +1345,8 @@ static int mscan(const uint8_t *it, size_t itn, const uint8_t *stt, size_t stn, 
                 }
                 for (int k = 0; k < 4; k++)
                     for (size_t i = 0; i < bx.n; i++) if (bx.b[i].box == CHECKING_DEF[k].box) x.tier = k;
+                x.ntiers = mtiers(&bx, x.tier_of, x.tier_max);
+                for (size_t i = 0; i < bx.n; i++) if (!bx.b[i].has_cap && !bx.b[i].foreign) x.outside += bx.b[i].qty;
                 bank_at = m->n;
                 bank_max = x.max;
             }
@@ -1307,28 +1381,22 @@ static int mscan(const uint8_t *it, size_t itn, const uint8_t *stt, size_t stn, 
             if (mitem_add(m, &x) < 0) { llv_free(&pd.rows); goto oom_v; }
         }
         llv_free(&pd.rows);
+        if (mstash_rows(&v, &seen) < 0) goto oom_v;      /* every property_storage money row stays read-only */
         mboxes_t sb;
         if (mcollect(&v, MK_STASH, &sb) < 0) goto oom_v;
-        if (sb.present) {
+        if (sb.present && sb.n) {
             mitem_t x;
             memset(&x, 0, sizeof(x));
             x.inv = nth;
             x.kind = MK_STASH;
             x.tier = -1;
-            long long first_row = -1;
-            for (size_t i = 0; i < sb.n; i++) {
-                for (size_t q = 0; q < sb.b[i].rows.n; q++)
-                    if (llv_push(&seen, sb.b[i].rows.v[q]) < 0) { mboxes_free(&sb); goto oom_v; }
-                if (sb.b[i].money_row >= 0 && first_row < 0) first_row = sb.b[i].money_row;
-                x.value += sb.b[i].qty;
-                x.max += sb.b[i].cap;
-            }
-            x.idx = first_row >= 0 ? first_row : (long long)sb.b[0].box_row;
-            x.type = first_row >= 0 ? v.slot.v[first_row] : M_CASH_SLOT;
+            x.idx = sb.b[0].money_row >= 0 ? sb.b[0].money_row : (long long)sb.b[0].box_row;
+            x.type = sb.b[0].money_row >= 0 ? v.slot.v[sb.b[0].money_row] : M_CASH_SLOT;
+            x.value = sb.b[0].qty;
+            x.max = sb.b[0].cap;
             x.has_max = 1;
-            x.boxes = (long long)sb.n;
             x.has_empty = 1;
-            x.empty = first_row < 0;
+            x.empty = sb.b[0].money_row < 0;
             x.experimental = 1;
             if (mitem_add(m, &x) < 0) { mboxes_free(&sb); goto oom_v; }
         }
@@ -1409,14 +1477,17 @@ static void mitem_json(gj_buf *o, const mitem_t *x) {
                          "\"stackCap\":%lld,\"tier\":", x->max_stacks, x->spendable, x->stuck, x->box_max, x->stacks, M_STACK_CAP);
         if (x->tier >= 0) gj_buf_printf(o, "\"%s\"", M_TIERS[x->tier]);
         else gj_buf_puts(o, "null");
-        gj_buf_printf(o, ",\"extraRows\":%lld,\"foreignBoxes\":%lld,\"extraLimit\":%lld", x->extra_rows, x->foreign_boxes,
-                      x->extra_limit);
+        gj_buf_printf(o, ",\"tiers\":[");
+        for (int i = 0; i < x->ntiers; i++)
+            gj_buf_printf(o, "%s{\"tier\":\"%s\",\"max\":%lld}", i ? "," : "", M_TIERS[x->tier_of[i]], x->tier_max[i]);
+        gj_buf_printf(o, "],\"extraRows\":%lld,\"outside\":%lld,\"foreignBoxes\":%lld,\"extraLimit\":%lld", x->extra_rows,
+                      x->outside, x->foreign_boxes, x->extra_limit);
     } else if (x->kind == MK_PENDING) {
         gj_buf_printf(o, ",\"chunkSize\":%lld,\"maxEntries\":%lld,\"entries\":%lld,\"maxStacks\":%lld,\"empty\":%s,"
                          "\"experimental\":true,\"tested\":true", x->chunk, M_PENDING_MAX, x->entries, x->max_stacks,
                       x->empty ? "true" : "false");
     } else if (x->kind == MK_STASH) {
-        gj_buf_printf(o, ",\"boxes\":%lld,\"empty\":%s,\"experimental\":true", x->boxes, x->empty ? "true" : "false");
+        gj_buf_printf(o, ",\"empty\":%s,\"experimental\":true", x->empty ? "true" : "false");
     }
     gj_buf_putc(o, '}');
 }
@@ -1756,7 +1827,6 @@ static int mset_account(mtxt_t *m, int nth, int kind, long long target, const g6
     if (!bx.present) { mboxes_free(&bx); mview_free(&v); return mfail(err, err_sz, "bad_request: the account is missing"); }
     long long left = target;
     for (size_t i = 0; i < bx.n; i++) if (!bx.b[i].has_cap && !bx.b[i].foreign) left -= bx.b[i].qty;
-    if (left < 0) { mboxes_free(&bx); mview_free(&v); return mfail(err, err_sz, "out_of_range"); }
     int have[4] = {0, 0, 0, 0};
     long long caps[4] = {0, 0, 0, 0};
     if (kind == MK_BANK) mcheck_caps(&bx, have, caps);
@@ -1773,6 +1843,26 @@ static int mset_account(mtxt_t *m, int nth, int kind, long long target, const g6
                 long long r = bx.b[i].rows.v[q];
                 if (v.qty.v[r]) zero[nz++] = (mset_t){r, v.qty.v[r], 0};
             }
+    if (left < 0) {
+        /* a box that is not in the table keeps its money, unless that alone is more than the target: then it keeps only
+         * what the account's own boxes have no room for (any lower amount, even 0, was out_of_range) */
+        long long room = 0;
+        for (int k = 0; k < nt; k++) {
+            if (kind == MK_BANK) { if (have[k]) room += caps[k]; }
+            else room += table[k].cap;
+        }
+        long long keep = target - room > 0 ? target - room : 0;
+        left = target - keep;
+        for (size_t i = 0; i < bx.n; i++) {
+            if (bx.b[i].has_cap || bx.b[i].foreign) continue;
+            for (size_t q = 0; q < bx.b[i].rows.n; q++) {
+                long long r = bx.b[i].rows.v[q], qv = v.qty.v[r];
+                long long stay = qv < keep ? qv : keep;
+                keep -= stay;
+                if (stay != qv) zero[nz++] = (mset_t){r, qv, stay};
+            }
+        }
+    }
     long long need = 0, rem = left;
     for (int k = 0; k < nt; k++) {
         long long cap = table[k].cap;
@@ -1845,85 +1935,77 @@ static int mset_account(mtxt_t *m, int nth, int kind, long long target, const g6
     return 0;
 }
 
+/* _add_tier: add checking's missing own boxes up to `tier`, empty (each box is one row under the account, slot
+ * BOX_SLOT, quantity 1, no money row until money goes in). *added = how many. */
+static int madd_tier(mtxt_t *m, int nth, int tier, const g6_money_choice_t *c, int *added, char *err, size_t err_sz) {
+    mview_t v;
+    mboxes_t bx;
+    *added = 0;
+    if (mread_boxes(m, nth, MK_BANK, &v, &bx, err, err_sz) < 0) return -1;
+    int miss[4];
+    int nm = bx.present ? mtier_missing(&bx, tier, miss) : 0;
+    if (!nm) { mboxes_free(&bx); mview_free(&v); return 0; }
+    int tier_of[3];
+    long long tier_max[3];
+    int nt = mtiers(&bx, tier_of, tier_max), ok = 0;
+    for (int i = 0; i < nt; i++) if (tier_of[i] == tier) ok = 1;
+    if (!ok) { mboxes_free(&bx); mview_free(&v); return mfail(err, err_sz, "layout_changed"); }
+    if (mitem_over(c, nth, (long long)v.items_n, nm, err, err_sz)) { mboxes_free(&bx); mview_free(&v); return -1; }
+    long long root_guid = v.guid.v[mfirst_item(&v, M_BANK_ROOT)];
+    mboxes_free(&bx);
+    mview_free(&v);
+    long long root_idx;
+    if (mparent_index(m, nth, root_guid, &root_idx, err, err_sz) < 0) return -1;
+    for (int q = 0; q < nm; q++)
+        if (madd_row(m, nth, root_idx, CHECKING_DEF[miss[q]].box, M_BOX_SLOT, 1, NULL, err, err_sz) < 0) return -1;
+    if (mread_boxes(m, nth, MK_BANK, &v, &bx, err, err_sz) < 0) return -1;
+    int own = 0, miss2[4];
+    for (size_t i = 0; i < bx.n; i++) if (bx.b[i].has_cap) own++;
+    int bad = own != tier + 1 || mtier_missing(&bx, tier, miss2) != 0;
+    mboxes_free(&bx);
+    mview_free(&v);
+    if (bad) return mfail(err, err_sz, "verify_failed");
+    *added = nm;
+    return 0;
+}
+
+/* _set_stash: set the safehouse bed stash (property_jason_safehouse_cash_storage) to target. Writes only that one box,
+ * capped at $20,000, and creates its currency_cash row when the box has none. Never touches the mailbox or other
+ * property_storage boxes, so a stash edit cannot move cash into a box the game never shows and eat it (GitHub #619). */
 static int mset_stash(mtxt_t *m, int nth, long long target, const g6_money_choice_t *c, char *err, size_t err_sz) {
     mview_t v;
     mboxes_t bx;
     if (mread_boxes(m, nth, MK_STASH, &v, &bx, err, err_sz) < 0) return -1;
-    if (!bx.present) { mboxes_free(&bx); mview_free(&v); return mfail(err, err_sz, "layout_changed"); }
-    long long total = 0;
-    for (size_t i = 0; i < bx.n; i++) total += bx.b[i].cap;
-    if (target > total) { mboxes_free(&bx); mview_free(&v); return mfail(err, err_sz, "out_of_range"); }
-    /* ordered: boxes with money, then the preferred empty box, then the other empty boxes */
-    size_t *ord = malloc((bx.n ? bx.n : 1) * sizeof(size_t));
-    long long *ord_cap = malloc((bx.n ? bx.n : 1) * sizeof(long long));
-    if (!ord || !ord_cap) { free(ord); free(ord_cap); mboxes_free(&bx); mview_free(&v); return mfail(err, err_sz, "out of memory"); }
-    size_t no = 0;
-    for (size_t i = 0; i < bx.n; i++) if (bx.b[i].money_row >= 0) ord[no++] = i;
-    for (size_t i = 0; i < bx.n; i++) if (bx.b[i].money_row < 0 && bx.b[i].box == M_STASH_PREFERRED) ord[no++] = i;
-    for (size_t i = 0; i < bx.n; i++) if (bx.b[i].money_row < 0 && bx.b[i].box != M_STASH_PREFERRED) ord[no++] = i;
-    long long need = 0, rem = target;
-    for (size_t k = 0; k < no; k++) {
-        mbox_t *x = &bx.b[ord[k]];
-        long long amount = x->cap < rem ? x->cap : rem;
-        rem -= amount;
-        if (amount && x->money_row < 0) need++;
+    if (!bx.present || !bx.n) { mboxes_free(&bx); mview_free(&v); return mfail(err, err_sz, "layout_changed"); }
+    mbox_t *box = &bx.b[0];
+    if (target > box->cap) { mboxes_free(&bx); mview_free(&v); return mfail(err, err_sz, "out_of_range"); }
+    if (box->money_row < 0) {
+        if (!target) { mboxes_free(&bx); mview_free(&v); return 0; }
+        if (mitem_over(c, nth, (long long)v.items_n, 1, err, err_sz)) { mboxes_free(&bx); mview_free(&v); return -1; }
+        long long box_guid = v.guid.v[box->box_row];
+        mboxes_free(&bx);
+        mview_free(&v);
+        long long box_idx;
+        if (mparent_index(m, nth, box_guid, &box_idx, err, err_sz) < 0) return -1;
+        return madd_row(m, nth, box_idx, M_MONEY_CAT, M_CASH_SLOT, target, NULL, err, err_sz) < 0 ? -1 : 0;
     }
-    if (mitem_over(c, nth, (long long)v.items_n, need, err, err_sz)) goto out_fail;
-    size_t zcap = 1;
-    for (size_t i = 0; i < bx.n; i++) zcap += bx.b[i].rows.n;
-    mset_t *zero = malloc(zcap * sizeof(*zero));
-    if (!zero) { fail(err, err_sz, "out of memory"); goto out_fail; }
+    /* any extra rows under the safehouse box only */
+    mset_t *zero = malloc((box->rows.n ? box->rows.n : 1) * sizeof(*zero));
+    if (!zero) { mboxes_free(&bx); mview_free(&v); return mfail(err, err_sz, "out of memory"); }
     size_t nz = 0;
-    for (size_t i = 0; i < bx.n; i++)
-        for (size_t q = 1; q < bx.b[i].rows.n; q++) {
-            long long r = bx.b[i].rows.v[q];
-            if (v.qty.v[r]) zero[nz++] = (mset_t){r, v.qty.v[r], 0};
-        }
-    for (size_t k = 0; k < no; k++) ord_cap[k] = (long long)bx.b[ord[k]].box_row;   /* box rows, in order */
-    long long caps_in_order[64];
-    long long *capv = no <= 64 ? caps_in_order : malloc(no * sizeof(long long));
-    if (!capv) { free(zero); fail(err, err_sz, "out of memory"); goto out_fail; }
-    for (size_t k = 0; k < no; k++) capv[k] = bx.b[ord[k]].cap;
+    for (size_t q = 1; q < box->rows.n; q++) {
+        long long r = box->rows.v[q];
+        if (v.qty.v[r]) zero[nz++] = (mset_t){r, v.qty.v[r], 0};
+    }
+    long long mr = box->money_row, first = box->first;
     mboxes_free(&bx);
     mview_free(&v);
     int rc = 0;
     if (nz && mset_qty(m, nth, zero, nz, err, err_sz) < 0) rc = -1;
     free(zero);
-    long long left = target;
-    for (size_t k = 0; k < no && !rc; k++) {
-        long long amount = capv[k] < left ? capv[k] : left;
-        left -= amount;
-        if (mread_boxes(m, nth, MK_STASH, &v, &bx, err, err_sz) < 0) { rc = -1; break; }
-        mbox_t *cur = NULL;
-        for (size_t i = 0; i < bx.n; i++) if ((long long)bx.b[i].box_row == ord_cap[k]) { cur = &bx.b[i]; break; }
-        if (!cur) { mboxes_free(&bx); mview_free(&v); rc = mfail(err, err_sz, "layout_changed"); break; }
-        if (cur->money_row >= 0) {
-            long long mr = cur->money_row, first = cur->first;
-            mboxes_free(&bx);
-            mview_free(&v);
-            if (first != amount && mset_one(m, nth, mr, first, amount, err, err_sz) < 0) rc = -1;
-            continue;
-        }
-        long long box_guid = v.guid.v[cur->box_row];
-        mboxes_free(&bx);
-        mview_free(&v);
-        if (!amount) continue;
-        long long box_idx;
-        if (mparent_index(m, nth, box_guid, &box_idx, err, err_sz) < 0 ||
-            madd_row(m, nth, box_idx, M_MONEY_CAT, M_CASH_SLOT, amount, NULL, err, err_sz) < 0) rc = -1;
-    }
-    if (capv != caps_in_order) free(capv);
-    free(ord);
-    free(ord_cap);
     if (rc) return -1;
-    if (left) return mfail(err, err_sz, "out_of_range");
+    if (first != target && mset_one(m, nth, mr, first, target, err, err_sz) < 0) return -1;
     return 0;
-out_fail:
-    free(ord);
-    free(ord_cap);
-    mboxes_free(&bx);
-    mview_free(&v);
-    return -1;
 }
 
 static int mset_pending(mtxt_t *m, int nth, long long target, const g6_money_choice_t *c, char *err, size_t err_sz) {
@@ -2576,6 +2658,8 @@ int g6_money_patch(gjsav_t *j, const g6_money_choice_t *c, gj_buf *log, char *er
     long long *vals = NULL;
     size_t *order = NULL;
     long long *found = NULL;
+    long long *eff_lim = NULL;          /* per change: the limit its readback is checked against (after a tier added boxes) */
+    unsigned char *skip_check = NULL;   /* per change: a limit-only change leaves the amount as it is */
     int rc = -1;
     /* bank_now / pend_now */
     long long *bank_v = NULL, *bank_s = NULL, *bank_m = NULL;
@@ -2588,11 +2672,13 @@ int g6_money_patch(gjsav_t *j, const g6_money_choice_t *c, gj_buf *log, char *er
     vals = malloc((info.stats.n ? info.stats.n : 1) * sizeof(long long));
     order = malloc((c->n ? c->n : 1) * sizeof(size_t));
     found = malloc((c->n ? c->n : 1) * sizeof(long long));
+    eff_lim = calloc(c->n ? c->n : 1, sizeof(long long));
+    skip_check = calloc(c->n ? c->n : 1, 1);
     bank_v = calloc((size_t)ninv, sizeof(long long));
     bank_s = calloc((size_t)ninv, sizeof(long long));
     bank_m = calloc((size_t)ninv, sizeof(long long));
     bank_has = calloc((size_t)ninv, sizeof(int));
-    if (!vals || !order || !found || !bank_v || !bank_s || !bank_m || !bank_has) { fail(err, err_sz, "out of memory"); goto out; }
+    if (!vals || !order || !found || !eff_lim || !skip_check || !bank_v || !bank_s || !bank_m || !bank_has) { fail(err, err_sz, "out of memory"); goto out; }
     if (info.stats.n) memcpy(vals, info.stats.v, info.stats.n * sizeof(long long));
     for (size_t i = 0; i < info.n; i++) {
         const mitem_t *x = &info.items[i];
@@ -2621,7 +2707,8 @@ int g6_money_patch(gjsav_t *j, const g6_money_choice_t *c, gj_buf *log, char *er
     for (size_t oi = 0; oi < no; oi++) {
         const g6_money_change_t *ch = &c->v[order[oi]];
         if (found[order[oi]] < 0) { fail(err, err_sz, "stale_item"); goto out; }
-        const mitem_t *it = &info.items[found[order[oi]]];
+        mitem_t cur = info.items[found[order[oi]]];     /* a copy: a tier changes its limits */
+        const mitem_t *it = &cur;
         if (ch->value.t == 0) { fail(err, err_sz, "bad_request: a money change has no value"); goto out; }
         if (!mnum_eq(&ch->value, it->value)) { fail(err, err_sz, "stale_item"); goto out; }
         if (ch->stacks < 0 || ch->repair < 0 || (ch->repair && it->kind != MK_BANK)) { fail(err, err_sz, "bad_request: stacks / repair"); goto out; }
@@ -2631,12 +2718,32 @@ int g6_money_patch(gjsav_t *j, const g6_money_choice_t *c, gj_buf *log, char *er
         else if (q->t == 2) {
             if (isnan(q->d) || isinf(q->d)) { fail(err, err_sz, "bad_request: newValue is not a number"); goto out; }
             double r = nearbyint(q->d);
-            if (r < 0 || r > 2147483647.0) { fail(err, err_sz, "out_of_range"); goto out; }
-            nv = (long long)r;
+            nv = r < -4e18 ? -4000000000000000000LL : r > 4e18 ? 4000000000000000000LL : (long long)r;
         } else { fail(err, err_sz, "bad_request: newValue is not a number"); goto out; }
-        if (nv < 0 || nv > 2147483647LL) { fail(err, err_sz, "out_of_range"); goto out; }
+        /* a change with a tier and the same amount only raises the limit (an amount above it, in extra stacks, stays) */
+        int limit_only = ch->tier != -1 && nv == it->value && !ch->repair && !(it->kind == MK_BANK && it->stuck);
+        if (!limit_only && (nv < 0 || nv > 2147483647LL)) { fail(err, err_sz, "out_of_range"); goto out; }
+        if (ch->tier != -1) {
+            if (ch->tier < 0 || it->kind != MK_BANK) { fail(err, err_sz, "bad_request: tier"); goto out; }
+            int added = 0;
+            if (madd_tier(&inv, it->inv, ch->tier, c, &added, err, err_sz) < 0) goto out;
+            if (added) {
+                mview_t tv;
+                mboxes_t tb;
+                if (mread_boxes(&inv, it->inv, MK_BANK, &tv, &tb, err, err_sz) < 0) goto out;
+                long long to = mown_limit(&tb);
+                cur.max = to;
+                cur.max_stacks = mlimit(MK_BANK, &tb, (long long)tv.items_n);
+                mboxes_free(&tb);
+                mview_free(&tv);
+                mlog_line(log, "money: BuckMe limit %lld -> %lld (%s, %d boxes added up to %s)\n", info.items[found[order[oi]]].max, to,
+                          mwho(it->inv), added, M_TIERS[ch->tier]);
+            }
+        }
         long long lim = it->has_max ? it->max : nv;
         if (ch->stacks && (it->kind == MK_BANK || it->kind == MK_PENDING)) lim = it->max_stacks;
+        eff_lim[order[oi]] = lim;
+        if (limit_only) { skip_check[order[oi]] = 1; continue; }
         if (nv > lim) nv = lim;
         long long old = it->value;
         int nth = it->inv;
@@ -2795,8 +2902,8 @@ int g6_money_patch(gjsav_t *j, const g6_money_choice_t *c, gj_buf *log, char *er
             long long want = 0;
             const g6_money_num_t *q = &ch->new_value;
             want = (q->t == 2) ? (long long)nearbyint(q->d) : q->i;
-            long long lim = it->has_max ? it->max : want;
-            if (ch->stacks && (it->kind == MK_BANK || it->kind == MK_PENDING)) lim = it->max_stacks;
+            if (skip_check[order[oi]]) continue;
+            long long lim = it->has_max ? eff_lim[order[oi]] : want;
             if (want > lim) want = lim;
             const mitem_t *a = NULL;
             for (size_t i = 0; i < after.n; i++) if (after.items[i].inv == it->inv && after.items[i].kind == it->kind) { a = &after.items[i]; break; }
@@ -2810,7 +2917,7 @@ out:
     mt_free(&inv);
     mt_free(&st);
     mt_free(&led);
-    free(vals); free(order); free(found);
+    free(vals); free(order); free(found); free(eff_lim); free(skip_check);
     free(bank_v); free(bank_s); free(bank_m); free(bank_has);
     minfo_free(&info);
     return rc;

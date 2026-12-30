@@ -9,7 +9,7 @@
 extern const cmp_line_t CMP_LINES[];
 #define CMP_LINES_N 35
 extern const cmp_cand_t CMP_CANDS[];
-#define CMP_CANDS_N 759
+#define CMP_CANDS_N 774
 extern const cmp_dcat_t CMP_DCATS[];
 #define CMP_DCATS_N 73
 extern const cmp_named_t CMP_CH_CATS[];
@@ -158,20 +158,20 @@ extern const uint32_t CMP_ST_DISCOVERY[4];
 extern const cmp_fix_t CMP_FIXES[];
 #define CMP_FIXES_N 1
 extern const cmp_named_t CMP_SP_EVENTS[];
-#define CMP_SP_EVENTS_N 1
 extern const int CMP_SP_EVENT_SLOT[];
 extern const uint32_t CMP_SP_EVENT_DONE[];
 extern const uint32_t CMP_SP_EVENT_ACCOUNT[];
 extern const int CMP_SP_EVENT_CHAPTER[];
 extern const char *const CMP_SP_EVENT_STATUS[];
 extern const cmp_named_t CMP_SP_CHAPTER_TAGS[];
-#define CMP_SP_CHAPTER_TAGS_N 5
 extern const cmp_named_t CMP_SP_CHAPTER_DONE_TAGS[];
-#define CMP_SP_CHAPTER_DONE_TAGS_N 4
 extern const uint32_t CMP_SP_NP_BOOLS_K[4];
-#define CMP_SP_NP_BOOLS_K_N 4
 extern const int CMP_SP_NP_BOOLS_V[];
 extern const uint32_t CMP_SP_NP_FLOW_DONE[2];
+#define CMP_SP_EVENTS_N 1
+#define CMP_SP_CHAPTER_TAGS_N 5
+#define CMP_SP_CHAPTER_DONE_TAGS_N 4
+#define CMP_SP_NP_BOOLS_K_N 4
 #define CMP_SP_NP_FLOW_DONE_N 2
 #define CMP_SP_NP_MET 0x222ce3c0u
 #define CMP_SP_NP_TAG 0x289f15b1u

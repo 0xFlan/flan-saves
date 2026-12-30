@@ -177,6 +177,23 @@
  static int g_image_fresh = 0;
 
  /* Protected PS5PARAM cache and validation live in CMP/ps5param.c. */
+ /* the save a kept copy (mount_copy keep=1) was made from: a copy never goes back over it unchanged */
+ static char g_copy_src[MAX_PATH_LEN];
+
+ /* the first USB drive Flan Saves can write to (/mnt/usbN), or -1 */
+ static int writable_usb(void) {
+     for (int u = 0; u < 8; u++) {
+         char m[32], probe[48];
+         struct stat ust;
+         snprintf(m, sizeof(m), "/mnt/usb%d", u);
+         if (stat(m, &ust) != 0 || !S_ISDIR(ust.st_mode)) continue;
+         snprintf(probe, sizeof(probe), "/mnt/usb%d/.flan-probe", u);
+         int fd = open(probe, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+         if (fd >= 0) { close(fd); unlink(probe); return u; }
+     }
+     return -1;
+ }
+
  /* ── Server-side editor buffer ─────────────────────────────────── */
  static char g_ed_image[MAX_PATH_LEN];
  static char  g_ed_name[512] = {0};   /* file path relative to mount */
@@ -193,6 +210,7 @@
  static title_entry_t *g_titles = NULL;
  static int g_title_count = 0;
  static int g_title_cap = 0;
+ static void lt_remember(const char *tid, const char *name);
 
  static void load_app_db(void) {
      const char *db_path = "/system_data/priv/mms/app.db";
@@ -223,6 +241,7 @@
          title_entry_t *t = &g_titles[g_title_count++];
          strncpy(t->title_id, tid, sizeof(t->title_id) - 1);
          strncpy(t->title_name, tname, sizeof(t->title_name) - 1);
+         lt_remember(t->title_id, t->title_name);       /* so its saves keep the name once the game is deleted */
      }
      sqlite3_finalize(stmt);
      sqlite3_close(db);
@@ -309,13 +328,96 @@
      pthread_mutex_unlock(&g_lt_mtx);
  }
 
- /* games whose saves don't carry their name (their save title is "Save Data") */
+ /* a name app.db gives an installed game, written down for when the game is deleted (its saves stay, app.db forgets
+  * it). Only game title ids (4 letters, 5 digits; not the system's NPXS apps), once per name. */
+ static void lt_remember(const char *tid, const char *name) {
+     if (!tid || strlen(tid) != 9 || !strncmp(tid, "NPXS", 4) || !name || !name[0] || lt_generic(name)) return;
+     for (int i = 0; i < 9; i++) if (i < 4 ? (tid[i] < 'A' || tid[i] > 'Z') : (tid[i] < '0' || tid[i] > '9')) return;
+     char clean[128];
+     size_t w = 0;
+     for (const char *c = name; *c && w + 1 < sizeof(clean); c++) clean[w++] = (*c == '\t' || *c == '\n' || *c == '\r') ? ' ' : *c;
+     clean[w] = 0;
+     while (w && clean[w - 1] == ' ') clean[--w] = 0;
+     if (!clean[0]) return;
+     pthread_mutex_lock(&g_lt_mtx);
+     if (g_nlt < 0) lt_load_locked();
+     int at = -1;
+     for (int i = 0; i < g_nlt; i++) if (!strcmp(g_lt[i].tid, tid)) at = i;      /* the latest, as lt_get reads it */
+     if ((at < 0 || strcmp(g_lt[at].name, clean)) && g_nlt < LT_MAX) {
+         snprintf(g_lt[g_nlt].tid, sizeof(g_lt[0].tid), "%s", tid);
+         snprintf(g_lt[g_nlt].name, sizeof(g_lt[0].name), "%s", clean);
+         g_nlt++;
+         mkdir("/data/flan-saves", 0777);
+         FILE *f = fopen("/data/flan-saves/title_names.txt", "a");
+         if (f) { fprintf(f, "%s\t%s\n", tid, clean); fclose(f); }
+     }
+     pthread_mutex_unlock(&g_lt_mtx);
+ }
+
+ /* games Flan Saves edits, named even when the game was deleted before this version wrote its name down, and games
+  * whose saves don't carry their name (their save title is "Save Data") */
  static const struct { const char *tid, *name; } KNOWN_TITLES[] = {
      {"PPSA02269", "Armored Core VI Fires of Rubicon"}, {"PPSA06774", "Armored Core VI Fires of Rubicon"},
+     {"PPSA18605", "Ready Or Not"}, {"PPSA09663", "Dragon's Dogma 2"},
+     {"PPSA01547", "Grand Theft Auto VI"}, {"PPSA29660", "Grand Theft Auto VI"}, {"PPSA38500", "Grand Theft Auto VI"},
  };
 
+ /* ── Every PS4 and PS5 game's name: titles.pak (save-editor/tools/make_titles.py, from the PlayStation Store's
+  *    list), shipped next to the app. One name per Title ID, the same whether the game is installed or not. ── */
+ static unsigned char *g_tp = NULL;                  /* the whole file */
+ static unsigned g_tp_count = 0, g_tp_pool = 0;
+ static int g_tp_tried = 0;
+ static pthread_mutex_t g_tp_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+ static unsigned tp_u32(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (unsigned)p[3] << 24; }
+
+ static void tp_load_locked(void) {
+     g_tp_tried = 1;
+     FILE *f = fopen("/data/homebrew/PPSA99801/titles.pak", "rb");
+     if (!f) return;
+     unsigned char h[16];
+     long size = -1;
+     if (fread(h, 1, 16, f) == 16 && !memcmp(h, "FLTP", 4) && tp_u32(h + 4) == 1 && fseek(f, 0, SEEK_END) == 0) size = ftell(f);
+     unsigned count = tp_u32(h + 8), pool = tp_u32(h + 12);
+     if (size < 16 || count > 1000000 || pool > (64u << 20) || (unsigned long)size != 16ul + 12ul * count + pool) { fclose(f); return; }
+     unsigned char *b = malloc((size_t)size + 1);
+     if (b && fseek(f, 0, SEEK_SET) == 0 && fread(b, 1, (size_t)size, f) == (size_t)size) {
+         b[size] = 0;
+         g_tp = b;
+         g_tp_count = count;
+         g_tp_pool = pool;
+         logprintf("[Flan Saves] %u game names\n", count);
+     } else free(b);
+     fclose(f);
+ }
+
+ /* the game's name for a Title ID ("PPSA01547", "CUSA00419"), NULL when the list hasn't got it */
+ static const char *tp_name(const char *tid) {
+     if (!tid || strlen(tid) < 9) return NULL;
+     unsigned prefix = !strncmp(tid, "CUSA", 4) ? 0 : !strncmp(tid, "PPSA", 4) ? 1 : 2, number = 0;
+     if (prefix > 1) return NULL;
+     for (int i = 4; i < 9; i++) { if (tid[i] < '0' || tid[i] > '9') return NULL; number = number * 10 + (unsigned)(tid[i] - '0'); }
+     const unsigned key = prefix << 20 | number;
+     pthread_mutex_lock(&g_tp_mtx);
+     if (!g_tp_tried) tp_load_locked();
+     pthread_mutex_unlock(&g_tp_mtx);
+     if (!g_tp) return NULL;
+     unsigned lo = 0, hi = g_tp_count;
+     while (lo < hi) {
+         unsigned mid = (lo + hi) / 2;
+         if (tp_u32(g_tp + 16 + 12 * mid) < key) lo = mid + 1; else hi = mid;
+     }
+     if (lo >= g_tp_count || tp_u32(g_tp + 16 + 12 * lo) != key) return NULL;
+     unsigned off = tp_u32(g_tp + 16 + 12 * lo + 8) >> 8;
+     if (off >= g_tp_pool) return NULL;
+     const char *n = (const char *)g_tp + 16 + 12 * g_tp_count + off;
+     return n[0] ? n : NULL;
+ }
+
  static const char *title_name_for(const char *tid) {
-     const char *t = lookup_title(tid);
+     const char *t = tp_name(tid);                   /* the standard name first */
+     if (t) return t;
+     t = lookup_title(tid);
      if (t && *t) return t;
      t = lt_get(tid);
      if (t && *t) return t;
@@ -6167,6 +6269,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
  #define VF_MAX_FILES 256
  #define VF_MAX_HITS 4000000
  #define VF_WRITE_MAX 16
+ #define VF_SNAP_MAX (48u * 1024 * 1024)
  typedef struct { uint16_t file; uint32_t off; } vf_hit;
  static struct {
      char save[MAX_PATH_LEN];
@@ -6176,7 +6279,31 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      int nfiles;
      vf_hit *hits;
      size_t nhits;
+     /* a search without a number: each file's bytes as they were at the last search, every place a candidate (all)
+      * until the first "how it changed" */
+     int unknown, all, capped;
+     size_t nall;
+     uint8_t *snap[VF_MAX_FILES];
+     size_t snap_len[VF_MAX_FILES];
  } g_vf;
+
+ static void vf_reset(void) {
+     free(g_vf.hits);
+     for (int f = 0; f < VF_MAX_FILES; f++) free(g_vf.snap[f]);
+     memset(&g_vf, 0, sizeof(g_vf));
+ }
+
+ /* the number of this type at p */
+ static double vf_value(const uint8_t *p, int type) {
+     switch (type) {
+     case VF_U8: return p[0];
+     case VF_I16: return (double)(int16_t)(p[0] | p[1] << 8);
+     case VF_I32: { int32_t x; memcpy(&x, p, 4); return x; }
+     case VF_I64: { int64_t x; memcpy(&x, p, 8); return (double)x; }
+     case VF_F32: { float x; memcpy(&x, p, 4); return x; }
+     default: { double x; memcpy(&x, p, 8); return x; }
+     }
+ }
 
  static void vf_encode(int type, double v, uint8_t out[8]) {
      memset(out, 0, 8);
@@ -6229,24 +6356,68 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      return k;
  }
 
+ /* a file as the value finder searches it: a compressed or encoded file unpacked (packed again by vf_write).
+  * *raw gets the file's bytes when asked for. NULL when it can't be read. */
+ static uint8_t *vf_load(const char *rel, size_t *len, uint8_t **raw, size_t *raw_len, int *packed) {
+     char path[MAX_PATH_LEN];
+     snprintf(path, sizeof(path), "%s/%s", g_mount_point, rel);
+     size_t rl = 0;
+     uint8_t *d = game_read_file(path, &rl);
+     if (packed) *packed = 0;
+     if (raw) { *raw = NULL; *raw_len = 0; }
+     if (!d) return NULL;
+     rd_file f = {rel, d, rl};
+     uint8_t *plain = NULL;
+     size_t pn = 0;
+     if (uv_unwrap_file(&f, &plain, &pn) == 1) {
+         if (packed) *packed = 1;
+         if (raw) { *raw = d; *raw_len = rl; } else free(d);
+         *len = pn;
+         return plain;
+     }
+     if (raw) {
+         *raw = malloc(rl ? rl : 1);
+         if (!*raw) { free(d); return NULL; }
+         memcpy(*raw, d, rl);
+         *raw_len = rl;
+     }
+     *len = rl;
+     return d;
+ }
+
+ static void vf_snap_refresh(void);
+
+ /* places that overlap in a file can't all be the value: of each such run one is kept, the one on a multiple of the
+  * number's size if there is one (where a game keeps it), else the first */
+ static void vf_dedupe(void) {
+     const size_t sz = (size_t)VF_SIZE[g_vf.type];
+     size_t w = 0;
+     for (size_t i = 0; i < g_vf.nhits;) {
+         size_t j = i + 1;
+         while (j < g_vf.nhits && g_vf.hits[j].file == g_vf.hits[i].file && g_vf.hits[j].off < g_vf.hits[j - 1].off + sz) j++;
+         size_t keep = i;
+         for (size_t k = i; k < j; k++) if (g_vf.hits[k].off % sz == 0) { keep = k; break; }
+         g_vf.hits[w++] = g_vf.hits[keep];
+         i = j;
+     }
+     g_vf.nhits = w;
+ }
+
  static int vf_search(int fresh, int type, double v, char *err, size_t err_sz) {
      const char *save = g_saves[g_mounted_idx].path;
      uint8_t pat[8];
      vf_encode(type, v, pat);
      int sz = VF_SIZE[type];
-     if (fresh || strcmp(g_vf.save, save) || g_vf.type != type) {
-         free(g_vf.hits);
-         memset(&g_vf, 0, sizeof(g_vf));
+     if (fresh || strcmp(g_vf.save, save) || g_vf.type != type || g_vf.all) {
+         vf_reset();
          snprintf(g_vf.save, sizeof(g_vf.save), "%s", save);
          g_vf.type = type;
          vf_walk("", g_vf.files, &g_vf.nfiles);
          g_vf.hits = malloc(sizeof(vf_hit) * 65536);
          size_t cap = 65536;
          for (int f = 0; f < g_vf.nfiles; f++) {
-             char path[MAX_PATH_LEN];
-             snprintf(path, sizeof(path), "%s/%s", g_mount_point, g_vf.files[f]);
              size_t len;
-             uint8_t *d = game_read_file(path, &len);
+             uint8_t *d = vf_load(g_vf.files[f], &len, NULL, NULL, NULL);
              if (!d) continue;
              for (size_t o = 0; o + (size_t)sz <= len && g_vf.nhits < VF_MAX_HITS; o++) {
                  if (memcmp(d + o, pat, (size_t)sz)) continue;
@@ -6269,25 +6440,116 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          for (size_t i = 0; i < g_vf.nhits; i++) {
              if (g_vf.hits[i].file != cur) {
                  free(d);
-                 char path[MAX_PATH_LEN];
                  cur = g_vf.hits[i].file;
-                 snprintf(path, sizeof(path), "%s/%s", g_mount_point, g_vf.files[cur]);
-                 d = game_read_file(path, &len);
+                 d = vf_load(g_vf.files[cur], &len, NULL, NULL, NULL);
              }
              if (d && g_vf.hits[i].off + (size_t)sz <= len && !memcmp(d + g_vf.hits[i].off, pat, (size_t)sz)) g_vf.hits[w++] = g_vf.hits[i];
          }
          free(d);
          g_vf.nhits = w;
+         vf_snap_refresh();
      }
+     if (g_vf.nhits <= VF_WRITE_MAX * 8) vf_dedupe();
      g_vf.searches++;
      g_vf.last = v;
      (void)err; (void)err_sz;
      return 0;
  }
 
+ /* a search without a number: every value of every file noted as it is now */
+ static void vf_start_unknown(int type) {
+     vf_reset();
+     snprintf(g_vf.save, sizeof(g_vf.save), "%s", g_saves[g_mounted_idx].path);
+     g_vf.type = type;
+     g_vf.unknown = g_vf.all = 1;
+     vf_walk("", g_vf.files, &g_vf.nfiles);
+     size_t total = 0, sz = (size_t)VF_SIZE[type];
+     for (int f = 0; f < g_vf.nfiles; f++) {
+         size_t len;
+         uint8_t *d = vf_load(g_vf.files[f], &len, NULL, NULL, NULL);
+         if (!d) continue;
+         if (len < sz || total + len > VF_SNAP_MAX) { free(d); if (len >= sz) g_vf.capped = 1; continue; }
+         g_vf.snap[f] = d;
+         g_vf.snap_len[f] = len;
+         total += len;
+         g_vf.nall += len - sz + 1;
+     }
+     g_vf.searches = 1;
+ }
+
+ /* the noted bytes again, for the files that still have places found (the rest are let go) */
+ static void vf_snap_refresh(void) {
+     if (!g_vf.unknown) return;
+     for (int f = 0; f < g_vf.nfiles; f++) {
+         int used = 0;
+         for (size_t i = 0; i < g_vf.nhits && !used; i++) used = g_vf.hits[i].file == f;
+         free(g_vf.snap[f]);
+         g_vf.snap[f] = NULL;
+         g_vf.snap_len[f] = 0;
+         if (used) g_vf.snap[f] = vf_load(g_vf.files[f], &g_vf.snap_len[f], NULL, NULL, NULL);
+     }
+ }
+
+ /* keep the places whose value went up (0), down (1), changed (2) or stayed the same (3) since the last search */
+ static int vf_compare(int how, char *err, size_t err_sz) {
+     if (g_vf.all && how == 3) { snprintf(err, err_sz, "bad_request: change the value in the game first, then say how it changed"); return -1; }
+     const int type = g_vf.type, sz = VF_SIZE[type];
+     size_t cap = 65536, n = 0, i = 0;
+     vf_hit *nh = malloc(sizeof(vf_hit) * cap);
+     if (!nh) { snprintf(err, err_sz, "out_of_memory"); return -1; }
+     g_vf.capped = 0;
+     for (int f = 0; f < g_vf.nfiles; f++) {
+         while (!g_vf.all && i < g_vf.nhits && g_vf.hits[i].file < f) i++;
+         if (!g_vf.snap[f]) continue;
+         if (!g_vf.all && (i >= g_vf.nhits || g_vf.hits[i].file != f)) continue;
+         size_t len;
+         uint8_t *cur = vf_load(g_vf.files[f], &len, NULL, NULL, NULL);
+         const uint8_t *was = g_vf.snap[f];
+         size_t m = len < g_vf.snap_len[f] ? len : g_vf.snap_len[f];
+         size_t o = 0, end = m >= (size_t)sz ? m - (size_t)sz + 1 : 0;
+         for (;;) {
+             size_t at;
+             if (g_vf.all) { if (o >= end) break; at = o++; }
+             else { if (i >= g_vf.nhits || g_vf.hits[i].file != f) break; at = g_vf.hits[i++].off; if (at >= end) continue; }
+             if (!cur) { if (g_vf.all) break; continue; }
+             double a = vf_value(was + at, type), b = vf_value(cur + at, type);
+             if (a != a || b != b) continue;
+             int keep = how == 0 ? b > a : how == 1 ? b < a : how == 2 ? b != a : b == a;
+             if (!keep) continue;
+             if (n == cap) {
+                 if (cap * 2 > VF_MAX_HITS) { g_vf.capped = 1; break; }
+                 vf_hit *g2 = realloc(nh, sizeof(vf_hit) * cap * 2);
+                 if (!g2) { g_vf.capped = 1; break; }
+                 nh = g2;
+                 cap *= 2;
+             }
+             nh[n++] = (vf_hit){(uint16_t)f, (uint32_t)at};
+         }
+         if (!g_vf.all) while (i < g_vf.nhits && g_vf.hits[i].file == f) i++;
+         free(cur);
+     }
+     free(g_vf.hits);
+     g_vf.hits = nh;
+     g_vf.nhits = n;
+     g_vf.all = 0;
+     if (g_vf.nhits <= VF_WRITE_MAX * 8) vf_dedupe();
+     g_vf.searches++;
+     vf_snap_refresh();
+     return 0;
+ }
+
  static int vf_write(double v, char *err, size_t err_sz) {
      if (!g_vf.nhits) { snprintf(err, err_sz, "bad_request: the last search found nothing to change"); return -1; }
      if (g_vf.nhits > VF_WRITE_MAX) { snprintf(err, err_sz, "bad_request: search until %d places or fewer are left", VF_WRITE_MAX); return -1; }
+     {
+         /* the number has to fit its kind, or other bytes would change with it */
+         static const double LO[6] = {0, -32768, -2147483648.0, -9007199254740992.0, -3.4e38, -1.7e308};
+         static const double HI[6] = {255, 65535, 4294967295.0, 9007199254740992.0, 3.4e38, 1.7e308};
+         if (v != v || v < LO[g_vf.type] || v > HI[g_vf.type] || (g_vf.type < VF_F32 && v != (double)(long long)v)) {
+             snprintf(err, err_sz, "bad_value: %.6g doesn't fit a %s", v, VF_LABELS[g_vf.type]);
+             return -1;
+         }
+     }
      uint8_t pat[8];
      vf_encode(g_vf.type, v, pat);
      int sz = VF_SIZE[g_vf.type];
@@ -6295,18 +6557,18 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          int f = g_vf.hits[i].file;
          char path[MAX_PATH_LEN];
          snprintf(path, sizeof(path), "%s/%s", g_mount_point, g_vf.files[f]);
-         size_t len;
-         uint8_t *d = game_read_file(path, &len);
-         if (!d) { snprintf(err, err_sz, "Couldn't read %s", g_vf.files[f]); return -1; }
+         size_t len, orig_len = 0;
+         uint8_t *orig = NULL;
+         int packed = 0;
+         uint8_t *d = vf_load(g_vf.files[f], &len, &orig, &orig_len, &packed);
+         if (!d || !orig) { free(d); free(orig); snprintf(err, err_sz, "Couldn't read %s", g_vf.files[f]); return -1; }
          char bname[300];
          snprintf(bname, sizeof(bname), "%s-%s", g_saves[g_mounted_idx].save_name, g_vf.files[f]);
          for (char *c = bname; *c; c++) if (*c == '/') *c = '_';
-         game_backup(g_saves[g_mounted_idx].title_id, bname, d, len);
+         game_backup(g_saves[g_mounted_idx].title_id, bname, orig, orig_len);
          /* a checksum the file keeps over itself: found on the original, made again after the change */
          uv_csum cs;
          int has_cs = uv_checksum_find(d, len, &cs);
-         uint8_t *orig = malloc(len ? len : 1);
-         if (orig) memcpy(orig, d, len);
          for (; i < g_vf.nhits && g_vf.hits[i].file == f; i++)
              if (g_vf.hits[i].off + (size_t)sz <= len) memcpy(d + g_vf.hits[i].off, pat, (size_t)sz);
          if (has_cs) {
@@ -6314,13 +6576,24 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              uv_checksum_fix(d, len, &cs);
              logprintf("[Flan Saves] value finder: %s made again in %s\n", uv_checksum_name(&cs, nm, sizeof nm), g_vf.files[f]);
          }
-         int rc = game_write_checked(path, d, len, orig, len);
+         int rc;
+         if (packed) {
+             /* packed again the way the game keeps it, and read back to check */
+             rd_file of = {g_vf.files[f], orig, orig_len};
+             uint8_t *out = NULL;
+             size_t out_len = 0;
+             rc = uv_rewrap_file(&of, d, len, &out, &out_len);
+             if (rc == 0) rc = game_write_checked(path, out, out_len, orig, orig_len);
+             else logprintf("[Flan Saves] value finder: %s couldn't be packed again; left as it was\n", g_vf.files[f]);
+             free(out);
+         } else rc = game_write_checked(path, d, len, orig, orig_len);
          free(orig);
          free(d);
          if (rc < 0) { snprintf(err, err_sz, "Couldn't write %s", g_vf.files[f]); return -1; }
      }
      g_vf.last = v;
      logprintf("[Flan Saves] value finder: %zu place(s) written\n", g_vf.nhits);
+     vf_snap_refresh();
      return 0;
  }
 
@@ -6411,7 +6684,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              snprintf(err, err_sz, "bad_request");
              return -1;
          }
-         int type = same ? g_vf.type : VF_I32, have_find = 0, have_again = 0, have_write = 0;
+         int type = same ? g_vf.type : VF_I32, have_find = 0, have_again = 0, have_write = 0, have_unknown = 0, how = -1;
          double find = 0, again = 0, wv = 0;
          size_t k = 0;
          gj_array_len(t, body_len, edits.s, &k);
@@ -6428,14 +6701,22 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              else if (!strcmp(id, "finder.find")) { have_find = 1; find = x; }
              else if (!strcmp(id, "finder.again")) { have_again = 1; again = x; }
              else if (!strcmp(id, "finder.write")) { have_write = 1; wv = x; }
+             else if (!strcmp(id, "finder.unknown")) have_unknown = !strcmp(txt, "true");
+             else if (!strcmp(id, "finder.compare")) {
+                 static const char *const HOW[4] = {"up", "down", "changed", "same"};
+                 for (int q = 0; q < 4; q++) if (!strcmp(txt, HOW[q])) how = q;
+             }
          }
          int rc;
          const char *what;
          if (have_write) { rc = vf_write(wv, err, err_sz); what = "written"; }
+         else if (how >= 0 && same && g_vf.unknown && type == g_vf.type) { rc = vf_compare(how, err, err_sz); what = "left"; }
+         else if (have_unknown) { vf_start_unknown(type); rc = 0; what = "noted"; }
          else if (have_again && same && type == g_vf.type) { rc = vf_search(0, type, again, err, err_sz); what = "found"; }
          else { rc = vf_search(1, type, have_find ? find : have_again ? again : 0, err, err_sz); what = "found"; }
          if (rc < 0) return -1;
-         gj_buf_printf(out, "{\"ok\":true,\"snapshot\":null,\"changed\":[\"%zu place%s %s\"]}", g_vf.nhits, g_vf.nhits == 1 ? "" : "s", what);
+         size_t places = g_vf.all ? g_vf.nall : g_vf.nhits;
+         gj_buf_printf(out, "{\"ok\":true,\"snapshot\":null,\"changed\":[\"%zu place%s %s\"]}", places, places == 1 ? "" : "s", what);
          return 0;
      }
      int type = same ? g_vf.type : VF_I32;
@@ -6519,10 +6800,45 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      gj_buf_printf(out, "{\"id\":\"finder.find\",\"label\":\"Search For\",\"type\":\"%s\",\"value\":", num_type);
      vf_num(out, same ? g_vf.last : 0, type);
      gj_buf_printf(out, ",\"min\":-2147483648,\"max\":4294967295,\"step\":%s,\"desc\":\"Enter the value the game shows now, then press Save to search this save for it.\",\"experimental\":false,\"readonly\":false}", step);
+     gj_buf_puts(out, ",{\"id\":\"finder.unknown\",\"label\":\"Search Without a Number\",\"type\":\"bool\",\"value\":false,"
+                      "\"desc\":\"For a value the game doesn't show as a number, like a health bar. Turn this on and press Save to note every value now. After it changes in the game, say how it changed.\","
+                      "\"experimental\":false,\"readonly\":false}");
+     if (same && g_vf.unknown && (g_vf.all || g_vf.nhits)) {
+         gj_buf_puts(out, ",{\"id\":\"finder.compare\",\"label\":\"Since the Last Search\",\"type\":\"enum\",\"value\":\"pick\",\"options\":["
+                          "{\"value\":\"pick\",\"label\":\"Choose How It Changed\"},{\"value\":\"up\",\"label\":\"It Went Up\"},"
+                          "{\"value\":\"down\",\"label\":\"It Went Down\"},{\"value\":\"changed\",\"label\":\"It Changed\"}");
+         if (!g_vf.all) gj_buf_puts(out, ",{\"value\":\"same\",\"label\":\"It Stayed the Same\"}");
+         gj_buf_puts(out, "],\"desc\":\"Change the value in the game and save there, then come back, pick how it changed and press Save.\",\"experimental\":false,\"readonly\":false}");
+     }
      if (same) {
-         gj_buf_printf(out, ",{\"id\":\"finder.found\",\"label\":\"Places Found\",\"type\":\"info\",\"value\":\"%zu\",\"desc\":\"%s\",\"experimental\":false,\"readonly\":true}",
-                       g_vf.nhits, g_vf.nhits > VF_WRITE_MAX ? "Too many to change yet. Change the value in the game, save there, then search again." :
+         const size_t places = g_vf.all ? g_vf.nall : g_vf.nhits;
+         gj_buf_printf(out, ",{\"id\":\"finder.found\",\"label\":\"Places Found\",\"type\":\"info\",\"value\":\"%zu%s\",\"desc\":\"%s\",\"experimental\":false,\"readonly\":true}",
+                       places, g_vf.capped ? "+" : "",
+                       g_vf.all ? "Every value is noted. Change it in the game, save there, then say how it changed." :
+                       g_vf.nhits > VF_WRITE_MAX ? "Too many to change yet. Change the value in the game, save there, then search again." :
                        g_vf.nhits ? "Few enough to change." : "Nothing matched. Check the number and its kind, then search again.");
+         double now = g_vf.last;
+         if (g_vf.nhits && g_vf.nhits <= VF_WRITE_MAX) {
+             /* what those places hold now */
+             char vals[256] = "";
+             size_t vl = 0;
+             int cur = -1;
+             uint8_t *d = NULL;
+             size_t len = 0;
+             for (size_t i = 0; i < g_vf.nhits && vl < sizeof(vals) - 32; i++) {
+                 if (g_vf.hits[i].file != cur) { free(d); cur = g_vf.hits[i].file; d = vf_load(g_vf.files[cur], &len, NULL, NULL, NULL); }
+                 if (!d || g_vf.hits[i].off + (size_t)VF_SIZE[type] > len) continue;
+                 double x = vf_value(d + g_vf.hits[i].off, type);
+                 if (!i) now = x;
+                 vl += (size_t)snprintf(vals + vl, sizeof(vals) - vl, type >= VF_F32 ? "%s%.6g" : "%s%.0f", vl ? ", " : "", x);
+             }
+             free(d);
+             if (vl) {
+                 gj_buf_puts(out, ",{\"id\":\"finder.now\",\"label\":\"Values There Now\",\"type\":\"info\",\"value\":\"");
+                 gj_buf_esc(out, vals);
+                 gj_buf_puts(out, "\",\"desc\":\"What each place found holds in the save.\",\"experimental\":false,\"readonly\":true}");
+             }
+         }
          if (g_vf.nhits) {
              gj_buf_printf(out, ",{\"id\":\"finder.again\",\"label\":\"Search Again For\",\"type\":\"%s\",\"value\":", num_type);
              vf_num(out, g_vf.last, type);
@@ -6530,7 +6846,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
          if (g_vf.nhits && g_vf.nhits <= VF_WRITE_MAX) {
              gj_buf_printf(out, ",{\"id\":\"finder.write\",\"label\":\"Change It To\",\"type\":\"%s\",\"value\":", num_type);
-             vf_num(out, g_vf.last, type);
+             vf_num(out, now, type);
              gj_buf_printf(out, ",\"min\":-2147483648,\"max\":4294967295,\"step\":%s,\"desc\":\"Writes the new value in all %zu place%s. A backup of each file is made first.\",\"experimental\":true,\"readonly\":false}",
                            step, g_vf.nhits, g_vf.nhits == 1 ? "" : "s");
          }
@@ -7389,7 +7705,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      }
 
      /* GET /api/mount?idx=N */
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/mount", 10) == 0) {
+     /* /api/mount itself, not /api/mount_copy (handled further down) */
+     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/mount", 10) == 0 && (url[10] == 0 || url[10] == '?')) {
          if (g_mounted) unmount_save();
 
          int idx = -1;
@@ -9489,8 +9806,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
 
          /* keep=1: a full copy, for copying a save to another user/account/title (Save Options) */
+         g_copy_src[0] = 0;
          if (strstr(url, "keep=1")) {
              if (s->is_ps4) { unmount_save(); unlink(tmp); http_json(sock, "{\"error\":\"PS4 saves can't be copied this way yet\"}"); return; }
+             snprintf(g_copy_src, sizeof(g_copy_src), "%s", s->path);
              http_json(sock, "{\"ok\":true,\"kept\":true}");
              return;
          }
@@ -10907,6 +11226,39 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              owner_warning=metadata_warning;
          }
 
+         /* usb=1: a copy signed for an account that isn't on this console goes to the USB drive, for that console */
+         if (strstr(url, "usb=1")) {
+             int u = writable_usb();
+             char dir[MAX_PATH_LEN], dst[MAX_PATH_LEN];
+             time_t now = time(NULL);
+             struct tm tmv; gmtime_r(&now, &tmv);
+             if (u >= 0) {
+                 snprintf(dir, sizeof(dir), "/mnt/usb%d/PS5/FLAN-SAVES", u);
+                 recursive_mkdir(dir);
+                 snprintf(dir, sizeof(dir), "/mnt/usb%d/PS5/FLAN-SAVES/%s_%s_for_%016llX_%04d%02d%02d-%02d%02d%02d", u,
+                          sfo.title_id, sfo.dir_name, (unsigned long long)local_aid, tmv.tm_year + 1900, tmv.tm_mon + 1,
+                          tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+                 for (char *c = dir + strlen("/mnt/usb0/PS5/FLAN-SAVES/"); *c; c++) if (strchr(":*?\"<>|\\", *c)) *c = '_';
+                 recursive_mkdir(dir);
+                 snprintf(dst, sizeof(dst), "%s/sdimg_%s", dir, sfo.dir_name);
+             }
+             int ok = u >= 0 && copy_file(tmp_path, dst) == 0;
+             if (strncmp(tmp_path, "/mnt/usb", 8) != 0) unlink(tmp_path);
+             if (icon_tmp[0]) unlink(icon_tmp);
+             if (!ok) {
+                 http_json(sock, u < 0 ? "{\"error\":\"No USB drive found. Connect a USB drive formatted exFAT or FAT32.\"}"
+                                       : "{\"error\":\"Could not write the copy to the USB drive\"}");
+                 return;
+             }
+             logprintf("[Flan Saves] copy for account %016llX written to %s\n", (unsigned long long)local_aid, dst);
+             char json[MAX_PATH_LEN + 256], esc[MAX_PATH_LEN * 2];
+             chives_escape(dir + strlen("/mnt/usb0/"), esc, sizeof(esc));
+             snprintf(json, sizeof(json), "{\"ok\":true,\"usb\":true,\"note\":\"The copy is on the USB drive in %s. "
+                      "Install it on the console of that account.\"}", esc);
+             http_json(sock, json);
+             return;
+         }
+
          /* Build destination paths — PS4: savedata/, PS5: savedata_prospero/ */
          char sd_dir[MAX_PATH_LEN], sd_dst[MAX_PATH_LEN];
          snprintf(sd_dir, sizeof(sd_dir),
@@ -10914,6 +11266,14 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                   g_enc_ps4 ? "savedata" : "savedata_prospero", sfo.title_id);
          snprintf(sd_dst, sizeof(sd_dst),
                   "%s/sdimg_%s", sd_dir, sfo.dir_name);
+
+         /* a copy that would go back over the save it was made from, signed for the same account: nothing to do */
+         if (g_copy_src[0] && !strcmp(sd_dst, g_copy_src) && sfo.account_id == local_aid) {
+             if (strncmp(tmp_path, "/mnt/usb", 8) != 0) unlink(tmp_path);
+             if (icon_tmp[0]) unlink(icon_tmp);
+             http_json(sock, "{\"error\":\"That copy would be the same as this save (same user, account and Title ID), so nothing was copied.\"}");
+             return;
+         }
 
          /* Create directories */
          recursive_mkdir(sd_dir);

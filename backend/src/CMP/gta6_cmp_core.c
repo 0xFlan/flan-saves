@@ -179,7 +179,7 @@ static int comp_run(gjsav_t *j, const comp_choice *c, int *added_out, gj_buf *lo
         int typ = group_type(c->groups[gi]);
         int gflag = typ == 5 ? 1 : c->flag;
         size_t na = 0;
-        int cnt[5] = {0, 0, 0, 0, 0};     /* animals vehicles base weapons standard */
+        int cnt[6] = {0, 0, 0, 0, 0, 0};  /* animals vehicles base weapons standard tabs */
         for (int k = 0; k < CMP_CANDS_N; k++) {
             const cmp_cand_t *cd = &CMP_CANDS[k];
             if (cd->type != typ) continue;
@@ -187,7 +187,7 @@ static int comp_run(gjsav_t *j, const comp_choice *c, int *added_out, gj_buf *lo
             if (c->has_only && !in_u32(c->only, c->nonly, cd->hash)) continue;
             if (!cd->seen && typ == 5 && !c->unverified) continue;
             add[na++] = cd->hash;
-            for (int b = 0; b < 5; b++) if (cd->counts & (1 << b)) cnt[b]++;
+            for (int b = 0; b < 6; b++) if (cd->counts & (1 << b)) cnt[b]++;
         }
         if (!na) continue;
         if (comp_append(&t, typ, add, na, gflag, err, err_sz) < 0) goto out;
@@ -201,7 +201,7 @@ static int comp_run(gjsav_t *j, const comp_choice *c, int *added_out, gj_buf *lo
             cur2 = cst_value(st, J("studied"), C_ANIMALS2, CST_STORY);
             if (cur.k == CV_NONE || cur2.k == CV_NONE) { cmp_fail(err, err_sz, "bad_request"); goto out; }
             cst_set(st, J("studied"), J("animals"), CST_STORY, cv_int(cur.i + cnt[0]));
-            long long m = cur2.i + cnt[0] < 232 ? cur2.i + cnt[0] : 232;
+            long long m = cur2.i + cnt[5] < 232 ? cur2.i + cnt[5] : 232;   /* the tabs' count: not the pets in costume */
             cst_set(st, J("studied"), C_ANIMALS2, CST_STORY, cv_int(cur2.i > m ? cur2.i : m));
             cst_set(st, CMP_TP, J("animalsdiscovered"), CST_STORY, cv_float(cmp_pct32(cur.i + cnt[0], 100)));
         } else if (typ == 5) {

@@ -3246,9 +3246,9 @@ int g6_nails_apply(gjsav_t *j, const g6_nails_t *c, gj_buf *log, char *err, size
 static const struct { const char *key, *name; uint32_t hash; int most, exp; } CONS[] = {
     {"adrenaline", "consumable_pocket_bullshark_001", 0, 3, 0}, {"zombix", "consumable_pocket_pills_001", 0, 5, 0},
     {"cigarettes", "consumable_pocket_cigarettes_001", 0, 40, 0}, {"cigar", "consumable_pocket_cigars_001", 0, 3, 0},
-    {"vape", "consumable_pocket_vape_001", 0, 2, 0}, {"joint", "consumable_pocket_weed_420", 0, 1, 0},
-    {"manifestick", "consumable_pocket_manifestick_001", 0, 5, 0},
-    {"manifestick_pure", "consumable_pocket_manifestick_002", 0, 5, 0}, {"coke", NULL, 0x86c4f67du, 1, 0},
+    {"vape", "consumable_pocket_vape_001", 0, 3, 0}, {"joint", "consumable_pocket_weed_420", 0, 3, 0},
+    {"manifestick", "consumable_pocket_manifestick_001", 0, 10, 0},
+    {"manifestick_pure", "consumable_pocket_manifestick_002", 0, 10, 0}, {"coke", NULL, 0x86c4f67du, 5, 0},
     {"trauma_kit", "consumable_pocket_trauma_kit_001", 0, 10, 1}, {"first_aid_kit", "consumable_pocket_first_aid_kit_001", 0, 10, 1},
     {"energy_bar", "consumable_pocket_health_bar_001", 0, 10, 1}, {"vet_pills", "consumable_pocket_vet_pills_001", 0, 2, 1},
     {"pet_snacks", "consumable_pocket_petsnack_001", 0, 10, 1},

@@ -7,6 +7,7 @@
 #include "miniz_tinfl.h"
 #include "universal.h"
 #include "uv_hash.h"
+#include "uv_es3.h"
 #include "uv_lzs.h"
 #include "uv_sql.h"
 #include "uv_tree.h"
@@ -14,7 +15,7 @@
 #include "uv_zstd.h"
 
 enum { UF_NONE, UF_GVAS, UF_JSON, UF_XML, UF_KV, UF_MSGPACK, UF_NRBF, UF_SQLITE, UF_BPLIST, UF_GODOT, UF_GM, UF_PB };
-enum { UC_GZIP = 1, UC_ZLIB, UC_B64, UC_LZ4, UC_LZS, UC_PREFIX, UC_UECHUNK, UC_XOR, UC_ZSTD, UC_HEX };
+enum { UC_GZIP = 1, UC_ZLIB, UC_B64, UC_LZ4, UC_LZS, UC_PREFIX, UC_UECHUNK, UC_XOR, UC_ZSTD, UC_HEX, UC_ES3 };
 
 typedef struct {
     int kind;
@@ -496,6 +497,7 @@ static void unwrap(ufile *u) {
         L.in_len = n;
         uint8_t *o = NULL;
         size_t on = 0;
+        int es3pw = 0;
         if (n > 18 && d[0] == 0x1f && d[1] == 0x8b && d[2] == 8) {
             size_t p = 10;
             uint8_t fl = d[3];
@@ -554,6 +556,10 @@ static void unwrap(ufile *u) {
                 L.kind = UC_XOR;
                 L.hdr = (size_t)xk;
             } else L.kind = UC_B64;
+        } else if (n >= 32 && n % 16 == 0 && !known_magic(d, n) && !printable(d, n) && (o = uv_es3_decrypt(d, n, &on, &es3pw)) != NULL) {
+            /* Easy Save 3 (Unity) encrypted with the library's own password; the IV (its first 16 bytes) is kept */
+            L.kind = UC_ES3;
+            L.hdr = (size_t)es3pw;
         } else {
             /* a game's own header in front of a format this editor reads (kept, its length field updated) */
             size_t k = 0;
@@ -588,7 +594,8 @@ static const char *layers_text(rd_arena *a, const ufile *u) {
     const char *s = "";
     for (int i = 0; i < u->nl; i++) {
         const char *k = u->layers[i].kind == UC_GZIP ? "gzip" : u->layers[i].kind == UC_ZLIB ? "zlib" : u->layers[i].kind == UC_LZ4 ? "LZ4" : u->layers[i].kind == UC_LZS ? "LZString" : u->layers[i].kind == UC_PREFIX ? "a header" :
-                        u->layers[i].kind == UC_UECHUNK ? "Unreal compression" : u->layers[i].kind == UC_ZSTD ? "Zstandard" : u->layers[i].kind == UC_HEX ? "hex text" : u->layers[i].kind == UC_XOR ? "XOR" : "base64";
+                        u->layers[i].kind == UC_UECHUNK ? "Unreal compression" : u->layers[i].kind == UC_ZSTD ? "Zstandard" : u->layers[i].kind == UC_HEX ? "hex text" : u->layers[i].kind == UC_XOR ? "XOR" :
+                        u->layers[i].kind == UC_ES3 ? "Easy Save encryption" : "base64";
         s = rd_printf(a, "%s%s%s", s, *s ? " + " : "", k);
     }
     return rd_printf(a, " (in %s)", s);
@@ -2223,9 +2230,16 @@ static int rewrap(const ufile *u, const uint8_t *content, size_t clen, uint8_t *
             next = malloc(hb.len + 1);
             if (next) { memcpy(next, hb.data, hb.len); nl = hb.len; }
             gj_buf_free(&hb);
+        } else if (L->kind == UC_ES3) {
+            if (L->in_len < 16 || uv_es3_encrypt(cur, cl, (int)L->hdr, L->in, &next, &nl) < 0) next = NULL;
         } else if (L->kind == UC_B64) {
-            int padded = L->in_len && memchr(L->in, '=', L->in_len) != NULL;
-            if (!padded) padded = cl % 3 == 0;      /* no padding was needed before: keep writing none */
+            /* no padding only when the game left it off: its text came out short of a multiple of 4 characters */
+            size_t chars = 0;
+            for (size_t q = 0; q < L->in_len; q++) {
+                uint8_t c = L->in[q];
+                chars += (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_' || c == '=';
+            }
+            int padded = memchr(L->in, '=', L->in_len) != NULL || chars % 4 == 0;
             if (b64_encode(cur, cl, L, padded, &next, &nl) < 0) next = NULL;
         }
         free(cur);
@@ -2884,5 +2898,125 @@ int uv_detail_group(const rd_file *files, size_t n, const char *name, const char
     gj_buf_free(&fields);
     free(kv);
     scan_free(&s);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- the value finder's view of a file */
+/* The value finder searches a file's bytes. A file kept compressed or encoded (gzip, zlib, LZ4, base64, XOR...) is
+ * searched as its unpacked bytes and packed again after a change. Zip containers are searched as they are. Base64 and
+ * hex text are taken here even when what they hold isn't a format this editor reads. */
+
+/* the whole file as hex digits of one case (a line ending after them allowed): 0 and the bytes, else -1 */
+static int fv_hex(const uint8_t *d, size_t n, uint8_t **o, size_t *on, ulayer *L) {
+    size_t e = n;
+    if (e && d[e - 1] == '\n') e -= e > 1 && d[e - 2] == '\r' ? 2 : 1;
+    if (e < 32 || e % 2) return -1;
+    int up = 0, low = 0;
+    for (size_t i = 0; i < e; i++) {
+        uint8_t c = d[i];
+        if (c >= 'a' && c <= 'f') low = 1;
+        else if (c >= 'A' && c <= 'F') up = 1;
+        else if (c < '0' || c > '9') return -1;
+    }
+    if (up && low) return -1;
+    uint8_t *b = malloc(e / 2);
+    if (!b) return -1;
+    for (size_t i = 0; i < e / 2; i++) {
+        uint8_t h = d[2 * i], l = d[2 * i + 1];
+        h = h <= '9' ? h - '0' : (h | 0x20) - 'a' + 10;
+        l = l <= '9' ? l - '0' : (l | 0x20) - 'a' + 10;
+        b[i] = (uint8_t)(h << 4 | l);
+    }
+    L->kind = UC_HEX;
+    L->line = up;
+    L->trail_nl = e < n;
+    L->crlf = n - e == 2;
+    *o = b;
+    *on = e / 2;
+    return 0;
+}
+
+/* the file as the finder sees it: 1 with *u its packed view (scan's, or one made in lone), 0 searched as it is */
+static int fv_open(const rd_file *f, uscan *s, ufile *lone, const ufile **u) {
+    *u = NULL;
+    memset(lone, 0, sizeof *lone);
+    if (scan(f, 1, s) < 0) return -1;
+    if (s->nf != 1 || s->f[0].zip1) return 0;
+    if (s->f[0].nl > 0) { if (!s->f[0].data || !s->f[0].len) return 0; *u = &s->f[0]; return 1; }
+    if (s->f[0].tree.root || !f->data || !printable(f->data, f->len)) return 0;
+    ulayer L;
+    memset(&L, 0, sizeof L);
+    L.in = f->data;
+    L.in_len = f->len;
+    uint8_t *o = NULL;
+    size_t on = 0;
+    if (fv_hex(f->data, f->len, &o, &on, &L) < 0) {
+        memset(&L, 0, sizeof L);
+        L.in = f->data;
+        L.in_len = f->len;
+        o = f->len >= 32 ? b64_decode(f->data, f->len, &on, &L) : NULL;
+        if (!o || !on) { free(o); return 0; }
+        L.kind = UC_B64;
+    }
+    lone->src = f;
+    lone->layers[0] = L;
+    lone->nl = 1;
+    lone->owned[0] = o;
+    lone->nowned = 1;
+    lone->data = o;
+    lone->len = on;
+    *u = lone;
+    return 1;
+}
+
+static void fv_close(uscan *s, ufile *lone) {
+    scan_free(s);
+    for (int k = 0; k < lone->nowned; k++) free(lone->owned[k]);
+}
+
+int uv_unwrap_file(const rd_file *f, uint8_t **plain, size_t *plen) {
+    *plain = NULL;
+    *plen = 0;
+    uscan s;
+    ufile lone;
+    const ufile *u;
+    int rc = fv_open(f, &s, &lone, &u);
+    if (rc == 1) {
+        uint8_t *d = malloc(u->len);
+        if (!d) rc = -1;
+        else { memcpy(d, u->data, u->len); *plain = d; *plen = u->len; }
+    }
+    if (rc >= 0) fv_close(&s, &lone);
+    return rc;
+}
+
+int uv_rewrap_file(const rd_file *f, const uint8_t *plain, size_t plen, uint8_t **out, size_t *out_len) {
+    *out = NULL;
+    *out_len = 0;
+    uscan s;
+    ufile lone;
+    const ufile *u;
+    int open = fv_open(f, &s, &lone, &u);
+    if (open < 0) return -1;
+    int rc = -1;
+    uint8_t *packed = NULL;
+    size_t pl = 0;
+    if (open == 1 && rewrap(u, plain, plen, &packed, &pl) == 0 && packed) {
+        /* read it again: the same layers must give back exactly these bytes */
+        rd_file chk = {f->key, packed, pl};
+        uscan s2;
+        ufile lone2;
+        const ufile *u2;
+        int o2 = fv_open(&chk, &s2, &lone2, &u2);
+        if (o2 == 1 && u2->nl == u->nl && u2->len == plen && !memcmp(u2->data, plain, plen)) {
+            rc = 0;
+            for (int k = 0; k < u->nl; k++) if (u2->layers[k].kind != u->layers[k].kind) rc = -1;
+        }
+        if (o2 >= 0) fv_close(&s2, &lone2);
+    }
+    fv_close(&s, &lone);
+    if (rc) { free(packed); return -1; }
+    *out = packed;
+    *out_len = pl;
     return 0;
 }

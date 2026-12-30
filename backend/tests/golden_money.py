@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Golden tests for money: Flan Saves' C engine (money_tool, gta6_inventory.c) vs Save Garage's money.scan / money.patch.
 
-  python3 golden_money.py MONEY_TOOL SAVEGARAGE_ENGINE JSAV [JSAV ...] [-v]
+  python3 golden_money.py MONEY_TOOL SAVEGARAGE_ENGINE JSAV [JSAV ...] [-v] [--only=VARIANT,VARIANT]
 
 Build the tool first (see money_tool.c). For every save, and for test variants of it
 built with Save Garage's own row helpers (foreign Family Savings boxes under checking, extra rows under own boxes,
@@ -17,8 +17,9 @@ import subprocess
 import sys
 import tempfile
 
-args = [a for a in sys.argv[1:] if a != '-v']
+args = [a for a in sys.argv[1:] if a != '-v' and not a.startswith('--only=')]
 verbose = '-v' in sys.argv
+only = next((a[7:].split(',') for a in sys.argv[1:] if a.startswith('--only=')), None)    # --only=base,tier_gold: just these variants
 tool, engine, saves = args[0], args[1], args[2:]
 sys.path.insert(0, engine)
 import money as M  # noqa: E402
@@ -165,8 +166,54 @@ def pending_rows(v):
 
 
 def stash_box_rows(v):
-    s = M._stash(v) or []
-    return [r for x in s for r in [x['box_row']] + x['rows']]
+    s = M._safehouse_box(v)
+    return [r for r in [s['box_row']] + s['rows']] if s else []
+
+
+def mailbox_cash(txt):
+    """Uncollected mailbox cash: money under property_storage boxes other than the safehouse box (#619), which a stash
+    edit must never touch."""
+    v = M._inventory(txt, 0)
+    boxes = [r for r in M._children(v, v['item'].index(M.PROPERTY_STORAGE))
+             if v['slot'][r] == M.BOX_SLOT and v['item'][r] != M.SAFEHOUSE_BOX]
+    for r, amt in zip(boxes[:3], (15000, 777, 20000)):
+        txt, bidx = M._parent_index(txt, 0, M._inventory(txt, 0)['guid'][r])
+        txt, _, _ = M._add_row(txt, 0, M._inventory(txt, 0), bidx, M.MONEY_CAT, M.CASH_SLOT, amt)
+    return txt
+
+
+def safehouse_cash(amounts):
+    def fn(txt):
+        v = M._inventory(txt, 0)
+        x = M._safehouse_box(v)
+        for a in amounts:
+            txt, bidx = M._parent_index(txt, 0, M._inventory(txt, 0)['guid'][x['box_row']])
+            txt, _, _ = M._add_row(txt, 0, M._inventory(txt, 0), bidx, M.MONEY_CAT, M.CASH_SLOT, a)
+        return txt
+    return fn
+
+
+def outside_box(amount, own_first=None):
+    """Money in a box under checking that is not in the game's table ('outside'), and optionally an own box whose first
+    row is far past the limit (squated, 1.69.0: $4,002,082,972 in the bank)."""
+    def fn(txt):
+        txt = add_box(txt, 0, M.ACCOUNTS['bank'][0], 0x1badf00d, M.CASH_SLOT, [amount])
+        if own_first is not None:
+            v = M._inventory(txt, 0)
+            x = next(x for x in M._account(v, 'bank') if x['box'] == M.STACK_BOX)
+            txt = M._set(txt, M._qty_span(txt, 0), x['money_row'], x['first'], own_first)
+        return txt
+    return fn
+
+
+def fewer_tiers(keep):
+    """Checking with only its first `keep` own boxes."""
+    def fn(txt):
+        v = M._inventory(txt, 0)
+        gone = set(box for box, _, _ in M.CHECKING_BOXES[keep:])
+        rows = [r for x in M._account(v, 'bank') if x['box'] in gone for r in [x['box_row']] + x['rows']]
+        return M._remove_rows(txt, 0, rows)
+    return fn
 
 
 def lucia_cash(txt):
@@ -227,6 +274,17 @@ def variants(b):
     add('no_stack_box', lambda: edit_sec(b, inv, remove(stack_box_rows)))
     add('pending_empty', lambda: edit_sec(b, inv, remove(pending_rows)))
     add('no_stash', lambda: edit_sec(b, inv, remove(stash_box_rows)))
+    add('mailbox_cash', lambda: edit_sec(b, inv, mailbox_cash))
+    add('mailbox_and_safehouse_cash', lambda: edit_sec(edit_sec(b, inv, mailbox_cash), inv, safehouse_cash([4000])))
+    add('safehouse_extra_rows', lambda: edit_sec(b, inv, safehouse_cash([12000, 700, 0, 33])))
+    add('safehouse_over_cap', lambda: edit_sec(b, inv, safehouse_cash([25000])))
+    add('outside_box', lambda: edit_sec(b, inv, outside_box(30000)))
+    add('outside_box_big', lambda: edit_sec(b, inv, outside_box(4002082972)))
+    add('own_box_past_ceiling', lambda: edit_sec(b, inv, outside_box(1000, own_first=4002082972)))
+    add('tier_standard_only', lambda: edit_sec(b, inv, fewer_tiers(1)))
+    add('tier_gold', lambda: edit_sec(b, inv, fewer_tiers(3)))
+    add('tier_black', lambda: sg_patch(b, [dict(bank_change(b), newValue=bank_item(b)['value'], tier='black')])[0])
+    add('tier_standard_crowded', lambda: edit_sec(edit_sec(b, inv, fewer_tiers(1)), inv, crowd(5791)))
     add('lucia_cash_other', lambda: edit_sec(edit_sec(b, inv, lucia_cash), inv, other_row))
     add('crowded_3790', lambda: edit_sec(b, inv, crowd(3790)))
     add('crowded_5791_empty_bank', lambda: edit_sec(edit_sec(b, inv, remove(empty_bank_rows)), inv, crowd(5791)))
@@ -270,6 +328,10 @@ def values_for(it):
         vals |= {c, c + 1, c * 3 + 5, c * 99, c * 100, c * 100 + 1, v * 2, v // 2, v + c * 2 + 3}
     if it['kind'] == 'stash':
         vals |= {20000, 20001, 39999, 40000, 100000}
+    if it['kind'] == 'bank':
+        vals |= {it['value'] + 1, 4002082972 % 2147483647, 2147483647 - 1}
+        for t in it.get('tiers', ()):
+            vals |= {t['max'], t['max'] - 1, t['max'] + 1}
     if it['kind'] == 'savings':
         vals |= {5000, 4999, 5001, 100000, 100001, 500000, 999999, 1000000}
     return sorted(vals)
@@ -287,6 +349,25 @@ def cases_for(b):
             if it['kind'] == 'bank':
                 cases.append([ch(it, nv, repair=True)])
                 cases.append([ch(it, nv, stacks=True, repair=True)])
+        if it['kind'] == 'bank':
+            for tn in ('standard', 'silver', 'gold', 'black'):
+                for nv in {it['value'], 0, 1, it['max'] + 1, 2147483647}:
+                    cases.append([ch(it, nv, tier=tn)])
+            for t in it.get('tiers', ()):
+                for nv in {0, t['max'], t['max'] - 1, t['max'] + 1, it['value'], it['value'] + 1, it['max'] + 1000}:
+                    cases.append([ch(it, nv, tier=t['tier'])])
+                    cases.append([ch(it, nv, tier=t['tier'], stacks=True)])
+                cases.append([ch(it, it['value'], tier=t['tier'], repair=True)])
+                cases.append([ch(it, -1, tier=t['tier'])])
+                cases.append([ch(it, 2147483648, tier=t['tier'])])
+            cases.append([ch(it, 5, tier='platinum')])
+            cases.append([ch(it, 5, tier=3)])
+            cases.append([ch(it, 5, tier=['gold'])])
+            cases.append([ch(it, 5, tier=None)])
+            cases.append([ch(it, it['value'], tier='')])
+        else:
+            cases.append([ch(it, it['value'], tier='gold')])
+            cases.append([ch(it, 5, tier='silver')])
         # the request's own checks
         cases.append([ch(it, it['value'] + 1, stacks=False, repair=False)])
         cases.append([dict(ch(it, 5), value=it['value'] + 1)])                        # stale
@@ -362,6 +443,11 @@ def chains_for(b):
         out.append(([ch(it, 1)], lambda i: [ch(i, i['max'], stacks=True)], 'pending'))
         out.append(([ch(it, it['chunkSize'] * 120, stacks=True)], lambda i: [ch(i, i['value'] + 7)], 'pending'))
         out.append(([ch(it, 7)], lambda i: [ch(i, 3)], 'pending'))
+    for it in by.get('bank', ()):
+        for t in it.get('tiers', ())[:1]:
+            out.append(([ch(it, t['max'], tier=t['tier'])], lambda i: [ch(i, 5)], 'bank'))
+            out.append(([ch(it, t['max'], tier=t['tier'])], lambda i: [ch(i, i['max'], stacks=True)], 'bank'))
+            out.append(([ch(it, it['value'], tier=t['tier'])], lambda i: [ch(i, i['max'])], 'bank'))
     for it in by.get('stash', ()):
         out.append(([ch(it, 55555)], lambda i: [ch(i, 12345)], 'stash'))
         out.append(([ch(it, 55555)], lambda i: [ch(i, i['max'])], 'stash'))
@@ -393,6 +479,8 @@ for path in saves:
     base = open(path, 'rb').read()
     name = os.path.basename(path)
     for vname, b in variants(base):
+        if only and vname not in only:
+            continue
         total += 1
         ok, detail = scan_matches(b)
         if not ok:

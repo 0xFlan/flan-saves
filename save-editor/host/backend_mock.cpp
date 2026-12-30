@@ -286,6 +286,8 @@ int file_read_at(const char *name, long long offset, char *buffer, int length)
     char path[256];
     if (std::strcmp(name, "faces.pak") == 0)
         std::snprintf(path, sizeof path, "%s/Documents/PS5 UI Reference/faces.pak", std::getenv("HOME"));
+    else if (std::strcmp(name, "cars.pak") == 0 || std::strcmp(name, "titles.pak") == 0)
+        std::snprintf(path, sizeof path, "%s/Developer/ps5-save-manager/save-editor/packs/%s", std::getenv("HOME"), name);
     else
         std::snprintf(path, sizeof path, "/tmp/flan-saves/mockfs-%s", name);
     std::FILE *f = std::fopen(path, "rb");

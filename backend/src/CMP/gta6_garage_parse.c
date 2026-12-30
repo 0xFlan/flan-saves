@@ -214,10 +214,71 @@ static const g6g_variant_t *variant_of(uint32_t vh, uint32_t mh) {
     return v && v->model == mh && v->build >= 0 ? v : NULL;
 }
 
+/* garage._mod_set: {slot: part} or [[slot, part], ...]; a slot by its suffix or its hash, a part as 8 hex digits (or an int),
+ * null for the stock. mod_unknown_slot, mod_slot_twice, mod_unknown_part, bad_request (nothing set, another shape). */
+static int mod_set(const uint8_t *t, size_t n, gj_span sv, g6_garage_mod_t *m, char *err, size_t err_sz) {
+    if (gm_load(err, err_sz) < 0) return -1;
+    size_t cnt = 0;
+    int is_dict = jtype(t, sv) == JT_DICT, is_list = jtype(t, sv) == JT_LIST;
+    if (is_dict) cnt = (size_t)nkeys(t, n, sv);
+    else if (is_list) { if (list_n(t, n, sv, &cnt) < 0) return gg_fail(err, err_sz, "bad_request"); }
+    else return gg_fail(err, err_sz, "bad_request");
+    if (is_list)                                       /* every element a two-element list */
+        for (size_t i = 0; i < cnt; i++) {
+            gj_span e;
+            size_t en;
+            gj_array_n(t, n, sv.s, i, &e);
+            if (jtype(t, e) != JT_LIST || list_n(t, n, e, &en) < 0 || en != 2) return gg_fail(err, err_sz, "bad_request");
+        }
+    if (!cnt) return gg_fail(err, err_sz, "bad_request");
+    if (cnt > G6G_MOD_MAX) return gg_fail(err, err_sz, "mod_slot_twice");
+    for (size_t i = 0; i < cnt; i++) {
+        gj_span kspan, pv;
+        char name[64] = {0};
+        int slot_is_str;
+        if (is_dict) {
+            gj_span kk;
+            if (gj_member_n(t, n, sv.s, i, &kk, &pv) != 0) return gg_fail(err, err_sz, "bad_request");
+            slot_is_str = 1;
+            size_t kl = kk.e - kk.s;
+            if (kl >= sizeof name) return gg_fail(err, err_sz, "mod_unknown_slot");
+            memcpy(name, t + kk.s, kl);
+            if (strchr(name, '\\')) return gg_fail(err, err_sz, "mod_unknown_slot");
+        } else {
+            gj_span e;
+            gj_array_n(t, n, sv.s, i, &e);
+            gj_array_n(t, n, e.s, 0, &kspan);
+            gj_array_n(t, n, e.s, 1, &pv);
+            slot_is_str = jtype(t, kspan) == JT_STR && gj_tok_str(t, kspan, name, sizeof name) == 0;
+        }
+        if (!slot_is_str) return gg_fail(err, err_sz, "mod_unknown_slot");
+        for (char *q = name; *q; q++) if (*q >= 'A' && *q <= 'Z') *q = (char)(*q - 'A' + 'a');
+        const char *low = name[0] == '0' && name[1] == 'x' ? name + 2 : name;
+        int slot = gm_slot_index(low);
+        if (slot < 0) {
+            for (int q = 0; q < gm_n_slots() && slot < 0; q++) {
+                char hx[12];
+                snprintf(hx, sizeof hx, "%08x", g6_joaat(gm_slot_name(q)));
+                if (!strcmp(hx, low)) slot = q;
+            }
+        }
+        if (slot < 0) return gg_fail(err, err_sz, "mod_unknown_slot");
+        for (int q = 0; q < m->n; q++) if (m->slot[q] == slot) return gg_fail(err, err_sz, "mod_slot_twice");
+        m->slot[m->n] = slot;
+        if (jtype(t, pv) == JT_NULL) { m->has_word[m->n] = 0; m->word[m->n] = 0; }
+        else {
+            if (jhexid(t, pv, &m->word[m->n]) < 0) return gg_fail(err, err_sz, "mod_unknown_part");
+            m->has_word[m->n] = 1;
+        }
+        m->n++;
+    }
+    return 0;
+}
+
 void g6_garage_free(g6_garage_choice_t *c) {
     if (!c) return;
     free(c->add); free(c->give); free(c->unown); free(c->plates); free(c->upgrades); free(c->remove); free(c->replace);
-    free(c->untag); free(c->untrack); free(c->owners); free(c->renumber);
+    free(c->untag); free(c->untrack); free(c->owners); free(c->renumber); free(c->mods); free(c->finishes);
     memset(c, 0, sizeof *c);
 }
 
@@ -361,8 +422,60 @@ int g6_garage_parse(const uint8_t *t, size_t n, gj_span obj, g6_garage_choice_t 
         c->autosave = jbool(t, v);
     }
     /* the car editor and the rest not ported yet */
-    static const char *const LATER[] = {"mods", "partSwaps", "mmSwaps", "bulletproof", "finishes", "sirens", "specs", NULL};
+    /* mods: the visible mods of parked cars (garage.py MODS), EXPERIMENTAL only */
+    if (getv(t, n, obj, "mods", &v)) {
+        if (jtype(t, v) != JT_LIST || list_n(t, n, v, &cnt) < 0) BAD("bad_request");
+        c->mods = calloc(cnt + 1, sizeof *c->mods);
+        if (!c->mods) BAD("out of memory");
+        for (size_t i = 0; i < cnt; i++) {
+            gj_span x, kv, sv, fv;
+            gj_array_n(t, n, v.s, i, &x);
+            if (jtype(t, x) != JT_DICT || gj_member(t, n, x.s, "key", &kv) != 0 || gj_member(t, n, x.s, "set", &sv) != 0) BAD("bad_request");
+            for (size_t q = 0;; q++) {
+                gj_span k2, v2;
+                int r = gj_member_n(t, n, x.s, q, &k2, &v2);
+                if (r < 0) BAD("bad_request");
+                if (r == 1) break;
+                if (!gg_key_is(t, k2, "key") && !gg_key_is(t, k2, "set") && !gg_key_is(t, k2, "force")) BAD("bad_request");
+            }
+            int force = 0;
+            if (gj_member(t, n, x.s, "force", &fv) == 0) {
+                if (jtype(t, fv) != JT_BOOL) BAD("bad_request");
+                force = jbool(t, fv);
+            }
+            g6_garage_mod_t *m = &c->mods[c->n_mods];
+            if (jhexid(t, kv, &m->key) < 0 || !m->key) BAD("bad_request");
+            for (size_t j = 0; j < c->n_mods; j++) if (c->mods[j].key == m->key) BAD("bad_request");
+            if (mod_set(t, n, sv, m, err, err_sz) < 0) { g6_garage_free(c); return -1; }
+            if (force) BAD("not_supported_yet");           /* the FORCE override of expcodes' fork is not ported */
+            c->n_mods++;
+        }
+    }
+    static const char *const LATER[] = {"partSwaps", "mmSwaps", "bulletproof", "sirens", "specs", NULL};
     for (int i = 0; LATER[i]; i++) if (later(t, n, obj, LATER[i], err, err_sz) < 0) { g6_garage_free(c); return -1; }
+    if (c->n_mods && !c->experimental) BAD("experimental_only");
+    /* finishes: the paint finish of parked cars (garage.py PAINT FINISH), EXPERIMENTAL only */
+    if (getv(t, n, obj, "finishes", &v)) {
+        if (jtype(t, v) != JT_LIST || list_n(t, n, v, &cnt) < 0) BAD("bad_request");
+        if (gm_load(err, err_sz) < 0) { g6_garage_free(c); return -1; }
+        c->finishes = calloc(cnt + 1, sizeof *c->finishes);
+        if (!c->finishes) BAD("out of memory");
+        for (size_t i = 0; i < cnt; i++) {
+            gj_span x, kv, fv;
+            gj_array_n(t, n, v.s, i, &x);
+            if (jtype(t, x) != JT_DICT || nkeys(t, n, x) != 2 || gj_member(t, n, x.s, "key", &kv) != 0 ||
+                gj_member(t, n, x.s, "finish", &fv) != 0)
+                BAD("bad_request");
+            g6_garage_mod_t *m = &c->finishes[c->n_finishes];
+            if (jhexid(t, kv, &m->key) < 0) BAD("bad_request");
+            if (jhexid(t, fv, &m->finish) < 0) BAD("paint_unknown");
+            if (!m->key) BAD("bad_request");
+            for (size_t j = 0; j < c->n_finishes; j++) if (c->finishes[j].key == m->key) BAD("bad_request");
+            if (!gm_finish(m->finish)) BAD("paint_unknown");
+            c->n_finishes++;
+        }
+        if (c->n_finishes && !c->experimental) BAD("experimental_only");
+    }
     /* owners */
     if (getv(t, n, obj, "owners", &v)) {
         if (jtype(t, v) != JT_LIST || list_n(t, n, v, &cnt) < 0) BAD("bad_request");

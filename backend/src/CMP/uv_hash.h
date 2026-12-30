@@ -25,5 +25,6 @@ void uv_checksum_fix(uint8_t *d, size_t n, const uv_csum *c);
 const char *uv_checksum_name(const uv_csum *c, char *buf, size_t cap);
 
 uint32_t uv_crc32(const uint8_t *d, size_t n);
+void uv_sha1(const uint8_t *d, size_t n, uint8_t out[20]);
 
 #endif

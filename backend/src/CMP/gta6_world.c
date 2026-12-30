@@ -121,6 +121,19 @@ static long long epoch_utc(const wclock_t *c, int h, int m, int s) {
            (long long)h * 3600 + (long long)m * 60 + s;
 }
 
+/* The date of a day count since 1970-01-01 (Howard Hinnant's civil_from_days); month 1-12. */
+static void civil_from_days(long long z, long long *y, unsigned *m, unsigned *d) {
+    z += 719468;
+    long long era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153;
+    *d = doy - (153 * mp + 2) / 5 + 1;
+    *m = mp < 10 ? mp + 3 : mp - 9;
+    *y = (long long)yoe + era * 400 + (*m <= 2);
+}
+
 static int payload_member_n(const uint8_t *t, size_t n, gj_span payload, uint32_t key, gj_span *val) {
     return payload_member(t, n, payload, key, val);
 }
@@ -138,7 +151,12 @@ static int apply_time(gjsav_t *j, const g6_edits_t *e, gj_buf *log, char *err, s
     if (clock_fields(t, tn, payload, &old) < 0) return layout_fail(err, err_sz, "clock");
     if (old.month < 0 || old.month > 11 || old.day < 1 || old.day > 31 || old.year < 1970 || old.year > 2199)
         return layout_fail(err, err_sz, "clock date");
-    long long epoch = epoch_utc(&old, e->world_hour, e->world_minute, e->world_second);
+    if (e->world_days < 0 || e->world_days > 30) return fail(err, err_sz, "bad_time: days must be from 0 to 30");
+    long long epoch = epoch_utc(&old, e->world_hour, e->world_minute, e->world_second) + e->world_days * 86400LL;
+    /* days later: the date moves with the clock (world.py writes day, month from 0 and year only then) */
+    long long ny = old.year;
+    unsigned nm = 0, nd = 0;
+    civil_from_days(epoch >= 0 ? epoch / 86400 : (epoch - 86399) / 86400, &ny, &nm, &nd);
 
     for (int which = 0; which < 2; which++) {
         uint32_t sec = which == 0 ? SEC_SIMPLE : SEC_PERSIST;
@@ -150,6 +168,10 @@ static int apply_time(gjsav_t *j, const g6_edits_t *e, gj_buf *log, char *err, s
             payload_member_n(t, tn, payload, K_MINUTE, &mv) != 0 ||
             payload_member_n(t, tn, payload, K_SECOND, &sev) != 0)
             return layout_fail(err, err_sz, "clock");
+        gj_span dv, mov, yv;
+        if (e->world_days && (payload_member_n(t, tn, payload, K_DAY, &dv) != 0 || payload_member_n(t, tn, payload, K_MONTH, &mov) != 0 ||
+                              payload_member_n(t, tn, payload, K_YEAR, &yv) != 0))
+            return layout_fail(err, err_sz, "clock");
         gj_edits ed;
         gj_edits_init(&ed);
         char tok[32];
@@ -159,6 +181,14 @@ static int apply_time(gjsav_t *j, const g6_edits_t *e, gj_buf *log, char *err, s
         int b = a == 0 ? gj_edits_add(&ed, mv.s, mv.e, tok, strlen(tok)) : a;
         snprintf(tok, sizeof(tok), "%d", e->world_second);
         int c = b == 0 ? gj_edits_add(&ed, sev.s, sev.e, tok, strlen(tok)) : b;
+        if (c == 0 && e->world_days) {
+            snprintf(tok, sizeof(tok), "%u", nd);
+            c = gj_edits_add(&ed, dv.s, dv.e, tok, strlen(tok));
+            snprintf(tok, sizeof(tok), "%u", nm - 1);
+            if (c == 0) c = gj_edits_add(&ed, mov.s, mov.e, tok, strlen(tok));
+            snprintf(tok, sizeof(tok), "%lld", ny);
+            if (c == 0) c = gj_edits_add(&ed, yv.s, yv.e, tok, strlen(tok));
+        }
         if (c < 0) { gj_edits_free(&ed); return fail(err, err_sz, "out of memory"); }
         int r = apply_section_edits(j, idx, t, tn, &ed, err, err_sz);
         gj_edits_free(&ed);
@@ -193,6 +223,7 @@ static int apply_time(gjsav_t *j, const g6_edits_t *e, gj_buf *log, char *err, s
     if (log)
         gj_buf_printf(log, "world: time %02lld:%02lld -> %02d:%02d\n", old.hour, old.minute,
                       e->world_hour, e->world_minute);
+    if (log && e->world_days) gj_buf_printf(log, "world: days later 0 -> %d\n", e->world_days);
     return 0;
 }
 
@@ -351,7 +382,7 @@ int g6_world_inspect(const gjsav_t *j, gj_buf *out, char *err, size_t err_sz) {
     }
 
     gj_buf_printf(out, "{\"clock\":{\"hour\":%lld,\"minute\":%lld,\"second\":%lld,\"day\":%lld,"
-                  "\"month\":%lld,\"year\":%lld},\"health\":", c.hour, c.minute, c.second, c.day,
+                  "\"month\":%lld,\"year\":%lld},\"daysMax\":30,\"health\":", c.hour, c.minute, c.second, c.day,
                   c.month + 1, c.year);
     if (hi) gj_buf_printf(out, "%lld", hl);
     else gj_buf_printf(out, "%.6f", health);

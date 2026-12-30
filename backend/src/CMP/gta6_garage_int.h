@@ -224,4 +224,59 @@ int gg_stats_row_type(gg_stats_t *s, uint32_t base, uint32_t qual, uint32_t owne
 /* writes the pending changes: 1 changed (out allocated), 0 nothing to write, -1 error */
 int gg_stats_write(gg_stats_t *s, uint8_t **out, size_t *out_n, char *err, size_t err_sz);
 
+/* ---- the mod shop (gta6_garage_mods.c; garagemods.py, garagepaint.py, garage._check_mods; EXPERIMENTAL) ---- */
+typedef struct {
+    int slot;                     /* index into the editor's slots */
+    int nullable, union_sorted;   /* a configuration of the model has no word there; the options are the sorted union with lists */
+    const uint32_t *own; uint32_t n_own;
+    const uint32_t *refs; uint32_t n_refs;
+    const uint32_t *stock; uint32_t n_stock;
+} gm_slot_t;
+typedef struct { uint32_t hash, n_slots; gm_slot_t *slots; } gm_model_t;
+typedef struct {
+    uint32_t item, word, parts[3];
+    const char *name, *film, *flake_size;
+    int has_name, flakes, shift, shop;
+    uint32_t n_seen; const uint32_t *seen;
+} gm_finish_t;
+
+int gm_load(char *err, size_t err_sz);
+int gm_n_slots(void);
+const char *gm_slot_name(int i);
+const char *gm_slot_label(int i);
+unsigned gm_slot_flags(int i);                      /* 1 new, 2 no 3D part, 4 a slot parts from other cars may fill */
+int gm_slot_index(const char *name);                /* -1 unknown */
+const gm_model_t *gm_model(uint32_t hash);
+const gm_slot_t *gm_model_slot(const gm_model_t *m, int slot);
+int gm_has_option(const gm_slot_t *s, uint32_t w);
+uint32_t *gm_options(const gm_slot_t *s, size_t *n);   /* words() of the options, malloc'd, in Python's order */
+int gm_item(uint32_t word, uint32_t *item);         /* the mod-shop item of a part (1 when it has one) */
+int gm_loose_slot(uint32_t word);                   /* LOOSE_SLOT, -1 none */
+int gm_swap_slot(uint32_t word);                    /* garage._swap_slot_of, -1 none */
+const char *gm_name(uint32_t word);
+const char *gm_group(uint32_t word);
+int gm_livery(uint32_t model, uint32_t word, const char **name);
+const uint32_t *gm_liveries(uint32_t model, size_t *n, const char ***names);
+int gm_is_tracker_word(uint32_t w);
+int gm_is_tracker_item(uint32_t i);
+int gm_is_omitted(uint32_t w);
+int gm_boost_crash(uint32_t model);
+int gm_is_in_swap_never(uint32_t w);
+uint32_t gm_swap_donor(uint32_t w);
+const char *gm_str(uint32_t idx);
+const char *gm_plate_name(uint32_t word);
+uint32_t gm_rear_tint_none(void);
+int gm_n_finishes(void);
+const gm_finish_t *gm_finish_at(int i);             /* sorted by item */
+const gm_finish_t *gm_finish(uint32_t item);
+const gm_finish_t *gm_finish_of_part(uint32_t part);   /* PART_ITEM */
+int gm_n_offer(void);
+uint32_t gm_offer_at(int i);
+/* garage._slot_words: the record's words that belong to a slot of the model */
+size_t gm_slot_words(const gm_model_t *m, const gm_slot_t *s, const uint32_t *w, size_t n, uint32_t *out);
+/* garage._check_mods: {slot: (word or none, item or 0)}; returns 0 or a refusal code in *code */
+typedef struct { int slot, has_word; uint32_t word, item; } gm_want_t;
+int gm_check(uint32_t model, const int *slots, const uint32_t *words, const int *has_word, size_t n, int force,
+             gm_want_t *out, const char **code);
+
 #endif

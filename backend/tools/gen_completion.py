@@ -122,7 +122,7 @@ w('#define CMP_LINES_N %d' % len(checklist.LINES))
 w()
 
 # ---------------------------------------------------------------- compendium
-CNT = {'animals': 1, 'vehicles': 2, 'base': 4, 'weapons': 8, 'standard': 16}
+CNT = {'animals': 1, 'vehicles': 2, 'base': 4, 'weapons': 8, 'standard': 16, 'tabs': 32}
 w('/* compendium.CANDIDATES (types 1 animals, 3 vehicles, 5 weapons), in add order */')
 w('static const cmp_cand_t CMP_CANDS[] = {')
 for t in (compendium.T_ANIMALS, compendium.T_VEHICLES, compendium.T_WEAPONS):
@@ -488,38 +488,54 @@ for f in storyfixes.FIXES:
                                                   f['triggeredResults'], cstr(f['status'])))
 w('};')
 w('#define CMP_FIXES_N %d' % len(storyfixes.FIXES))
-w('static const cmp_named_t CMP_SP_EVENTS[] = {  /* post, key, name */')
-for e in socialposts.EVENTS:
-    w('    {%s, %s, %s},' % (hx(e['post']), cstr(e['key']), cstr(e['name'])))
-w('};')
-w('#define CMP_SP_EVENTS_N %d' % len(socialposts.EVENTS))
-w('static const int CMP_SP_EVENT_SLOT[] = {%s};' % ', '.join(str(e['slot']) for e in socialposts.EVENTS))
-w('static const uint32_t CMP_SP_EVENT_DONE[] = {%s};' % ', '.join(hx(e.get('donePost') or 0) for e in socialposts.EVENTS))
-w('static const uint32_t CMP_SP_EVENT_ACCOUNT[] = {%s};' % ', '.join(hx(e['account']) for e in socialposts.EVENTS))
-w('static const int CMP_SP_EVENT_CHAPTER[] = {%s};' % ', '.join(str(e['chapter']) for e in socialposts.EVENTS))
-w('static const char *const CMP_SP_EVENT_STATUS[] = {%s};' % ', '.join(cstr(e['status']) for e in socialposts.EVENTS))
-w('static const cmp_named_t CMP_SP_CHAPTER_TAGS[] = {')
-for h, n in socialposts.CHAPTER_TAGS.items():
-    w('    {%s, NULL, %s},' % (hx(h), cstr(str(n))))
-w('};')
-w('#define CMP_SP_CHAPTER_TAGS_N %d' % len(socialposts.CHAPTER_TAGS))
-w('static const cmp_named_t CMP_SP_CHAPTER_DONE_TAGS[] = {')
-for h, n in socialposts.CHAPTER_DONE_TAGS.items():
-    w('    {%s, NULL, %s},' % (hx(h), cstr(str(n))))
-w('};')
-w('#define CMP_SP_CHAPTER_DONE_TAGS_N %d' % len(socialposts.CHAPTER_DONE_TAGS))
-u32list('CMP_SP_NP_BOOLS_K', list(socialposts.NP_BOOLS))
-w('static const int CMP_SP_NP_BOOLS_V[] = {%s};' % ', '.join('1' if v else '0' for v in socialposts.NP_BOOLS.values()))
-u32list('CMP_SP_NP_FLOW_DONE', socialposts.NP_FLOW_DONE)
-w('#define CMP_SP_NP_MET %s' % hx(socialposts.NP_MET))
-w('#define CMP_SP_NP_TAG %s' % hx(socialposts.NP_TAG))
-w('#define CMP_SP_NP_RESCUED_TAG %s' % hx(socialposts.NP_RESCUED_TAG))
-w('#define CMP_SP_NP_FLOW_WAIT %s' % hx(socialposts.NP_FLOW_WAIT))
-w('#define CMP_SP_NP_ARTICLE %s' % hx(dict(socialposts.MISSABLES[0]['missed'])['article']))
-w('#define CMP_SP_NP_POST %s' % hx(dict(socialposts.MISSABLES[0]['done'])['post']))
-w('#define CMP_SP_BADDRIVER %s' % hx(dict(socialposts.MISSABLES[1]['done'])['record']))
-w('#define CMP_SP_MODE_READ %d' % socialposts.MODES['read'])
-w('#define CMP_SP_MODE_DELIVERED %d' % socialposts.MODES['delivered'])
+# socialposts (missed events) is not ported past Save Garage 1.69: when its module has moved on (NP_BOOLS gone), keep the
+# block already in the generated file, so a refresh of the other tables doesn't change what the port does.
+SP_FIRST, SP_LAST = 'static const cmp_named_t CMP_SP_EVENTS[]', '#define CMP_SP_MODE_DELIVERED'
+if hasattr(socialposts, 'NP_BOOLS'):
+    w('static const cmp_named_t CMP_SP_EVENTS[] = {  /* post, key, name */')
+    for e in socialposts.EVENTS:
+        w('    {%s, %s, %s},' % (hx(e['post']), cstr(e['key']), cstr(e['name'])))
+    w('};')
+    w('#define CMP_SP_EVENTS_N %d' % len(socialposts.EVENTS))
+    w('static const int CMP_SP_EVENT_SLOT[] = {%s};' % ', '.join(str(e['slot']) for e in socialposts.EVENTS))
+    w('static const uint32_t CMP_SP_EVENT_DONE[] = {%s};' % ', '.join(hx(e.get('donePost') or 0) for e in socialposts.EVENTS))
+    w('static const uint32_t CMP_SP_EVENT_ACCOUNT[] = {%s};' % ', '.join(hx(e['account']) for e in socialposts.EVENTS))
+    w('static const int CMP_SP_EVENT_CHAPTER[] = {%s};' % ', '.join(str(e['chapter']) for e in socialposts.EVENTS))
+    w('static const char *const CMP_SP_EVENT_STATUS[] = {%s};' % ', '.join(cstr(e['status']) for e in socialposts.EVENTS))
+    w('static const cmp_named_t CMP_SP_CHAPTER_TAGS[] = {')
+    for h, n in socialposts.CHAPTER_TAGS.items():
+        w('    {%s, NULL, %s},' % (hx(h), cstr(str(n))))
+    w('};')
+    w('#define CMP_SP_CHAPTER_TAGS_N %d' % len(socialposts.CHAPTER_TAGS))
+    w('static const cmp_named_t CMP_SP_CHAPTER_DONE_TAGS[] = {')
+    for h, n in socialposts.CHAPTER_DONE_TAGS.items():
+        w('    {%s, NULL, %s},' % (hx(h), cstr(str(n))))
+    w('};')
+    w('#define CMP_SP_CHAPTER_DONE_TAGS_N %d' % len(socialposts.CHAPTER_DONE_TAGS))
+    u32list('CMP_SP_NP_BOOLS_K', list(socialposts.NP_BOOLS))
+    w('static const int CMP_SP_NP_BOOLS_V[] = {%s};' % ', '.join('1' if v else '0' for v in socialposts.NP_BOOLS.values()))
+    u32list('CMP_SP_NP_FLOW_DONE', socialposts.NP_FLOW_DONE)
+    w('#define CMP_SP_NP_MET %s' % hx(socialposts.NP_MET))
+    w('#define CMP_SP_NP_TAG %s' % hx(socialposts.NP_TAG))
+    w('#define CMP_SP_NP_RESCUED_TAG %s' % hx(socialposts.NP_RESCUED_TAG))
+    w('#define CMP_SP_NP_FLOW_WAIT %s' % hx(socialposts.NP_FLOW_WAIT))
+    w('#define CMP_SP_NP_ARTICLE %s' % hx(dict(socialposts.MISSABLES[0]['missed'])['article']))
+    w('#define CMP_SP_NP_POST %s' % hx(dict(socialposts.MISSABLES[0]['done'])['post']))
+    w('#define CMP_SP_BADDRIVER %s' % hx(dict(socialposts.MISSABLES[1]['done'])['record']))
+    w('#define CMP_SP_MODE_READ %d' % socialposts.MODES['read'])
+    w('#define CMP_SP_MODE_DELIVERED %d' % socialposts.MODES['delivered'])
+else:
+    old = open(out_path).read()
+    oldh = open(os.path.join(os.path.dirname(out_path), 'gta6_completion_data.h')).read()
+    i = old.index('const cmp_named_t CMP_SP_EVENTS[]')
+    j = old.index('/* heistprep.HEISTS */')
+    for line in old[i:j].splitlines():
+        if line.strip():
+            w(('static ' + line) if line.startswith('const ') else line)
+    for line in oldh.splitlines():
+        if line.startswith('#define CMP_SP_'):
+            w(line)
+    print('socialposts: kept the checked-in block (module changed upstream)')
 w()
 w('/* heistprep.HEISTS */')
 for H_ in heistprep.HEISTS:

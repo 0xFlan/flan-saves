@@ -17,6 +17,7 @@
 #include "gta6_internal.h"
 #include "miniz_tinfl.h"
 #include "gta6_looks_blob.inc"
+#include "gta6_bodysliders.inc"
 
 #define SEC_LOOKS 0x9653b39dU
 #define SEC_INV 0xd3f59a5eU
@@ -446,6 +447,106 @@ static int reskin(int who, const kv_t *kits, const look_t *p, unsigned groups, c
     }
     free(put);
     return rc;
+}
+
+/* ---------------------------------------------------------------- body sliders */
+
+/* BODY SLIDERS (charlooks.py; experimental): the game's body-shape table gives every body control one kit per amount on a
+ * control layer of its own (tools/gen_bodysliders.py). A pick is {layer: kit, or 0 to take that control's kit out}. */
+typedef struct { int n; const uint32_t *layer, *kit; } shape_t;
+
+static uint32_t shape_layer_of(uint32_t kit) {          /* SHAPE_LAYER.get(kit), 0 for none */
+    size_t lo = 0, hi = sizeof G6_SL_LAYERS / sizeof G6_SL_LAYERS[0];
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (G6_SL_LAYERS[mid][0] < kit) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < sizeof G6_SL_LAYERS / sizeof G6_SL_LAYERS[0] && G6_SL_LAYERS[lo][0] == kit ? G6_SL_LAYERS[lo][1] : 0;
+}
+
+static int slider_index(uint32_t layer) {               /* the slider of a layer id, or -1 */
+    for (int i = 0; i < G6_SL_N; i++) if (G6_SL_IDS[i] == layer) return i;
+    return -1;
+}
+
+static int slider_of_kit(uint32_t kit) {                /* SLIDER_KITS.get(kit): the slider a kit is an amount of, or -1 */
+    size_t lo = 0, hi = sizeof G6_SL_OPTS / sizeof G6_SL_OPTS[0];
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (G6_SL_OPTS[mid][0] < kit) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < sizeof G6_SL_OPTS / sizeof G6_SL_OPTS[0] && G6_SL_OPTS[lo][0] == kit ? (int)G6_SL_OPTS[lo][1] : -1;
+}
+
+static int in_pick(const shape_t *sh, uint32_t layer) {
+    for (int i = 0; layer && i < sh->n; i++) if (sh->layer[i] == layer) return 1;
+    return 0;
+}
+
+/* body_shape(): a record's kits with a slider pick put in: after the last body-shape kit, but before the first hair or
+ * facial hair kit the barber writes (GROOM_FIRST). */
+static int body_shape(int who, const kv_t *kits, const shape_t *sh, kv_t *out) {
+    if (!sh || !sh->n) return kv_copy(out, kits);
+    size_t n = kits->n;
+    long shaped = -1, lastbody = -1, groom = -1;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t k = kits->v[i].k, a = ka(who, k), bk = A_BKIND(a);
+        if (shape_layer_of(k)) shaped = (long)i;
+        if (A_GROUP(a) == G_BODY) lastbody = (long)i;
+        if (groom < 0 && bk >= K_STYLE && bk <= K_SHADE) groom = (long)i;
+    }
+    size_t at;
+    if (shaped >= 0) at = (size_t)shaped + 1;
+    else {
+        if (lastbody < 0) return kv_copy(out, kits);   /* a body with no control of its own and no body kit */
+        at = (size_t)lastbody + 1;
+    }
+    if (groom >= 0 && (size_t)groom < at) at = (size_t)groom;
+    int rc = 0;
+    for (size_t i = 0; i < n && i < at && !rc; i++)
+        if (!in_pick(sh, shape_layer_of(kits->v[i].k))) rc = kv_push(out, kits->v[i].k, kits->v[i].s);
+    for (size_t i = at; i < n && !rc; i++) {            /* an earlier version's slider kits, after them: ahead of the new ones */
+        uint32_t l = shape_layer_of(kits->v[i].k);
+        if (!in_pick(sh, l) && slider_index(l) >= 0) rc = kv_push(out, kits->v[i].k, kits->v[i].s);
+    }
+    for (int i = 0; i < sh->n && !rc; i++)
+        if (sh->kit[i]) rc = kv_push(out, sh->kit[i], BASE);
+    for (size_t i = at; i < n && !rc; i++) {
+        uint32_t l = shape_layer_of(kits->v[i].k);
+        if (!in_pick(sh, l) && slider_index(l) < 0) rc = kv_push(out, kits->v[i].k, kits->v[i].s);
+    }
+    return rc;
+}
+
+/* reset_shape(): every slider-layer kit out (the build and the layers the sliders don't govern stay) */
+static int reset_shape(const kv_t *kits, kv_t *out) {
+    for (size_t i = 0; i < kits->n; i++)
+        if (slider_index(shape_layer_of(kits->v[i].k)) < 0 && kv_push(out, kits->v[i].k, kits->v[i].s) < 0) return -1;
+    return 0;
+}
+
+static int cmp_kp(const void *a, const void *b) {
+    const kp_t *x = a, *y = b;
+    return x->k != y->k ? (x->k < y->k ? -1 : 1) : (x->s < y->s ? -1 : (x->s > y->s));
+}
+
+static int same_kits_any_order(const kv_t *a, const kv_t *b) {
+    if (a->n != b->n) return 0;
+    if (!a->n) return 1;
+    kp_t *x = malloc(sizeof(kp_t) * a->n), *y = malloc(sizeof(kp_t) * b->n);
+    int same = 0;
+    if (x && y) {
+        memcpy(x, a->v, sizeof(kp_t) * a->n);
+        memcpy(y, b->v, sizeof(kp_t) * b->n);
+        qsort(x, a->n, sizeof(kp_t), cmp_kp);
+        qsort(y, b->n, sizeof(kp_t), cmp_kp);
+        same = !memcmp(x, y, sizeof(kp_t) * a->n);
+    }
+    free(x);
+    free(y);
+    return same;
 }
 
 /* ---------------------------------------------------------------- the save: entry, records, worn state */
@@ -1000,15 +1101,20 @@ typedef struct {
 
 static void info_free(info_t *i) { kv_free(&i->worn); ents_free(&i->cache); memset(i, 0, sizeof *i); }
 
-/* plan(): the records that change, as cuts */
-static int plan(const uint8_t *t, size_t n, int who, const look_t *p, unsigned parts, const look_t *own, cuts_t *cuts,
-                int *changed, char *err, size_t err_sz) {
+/* plan(): the records that change, as cuts (and, with want, as the kit lists they become). kind: a look (with a slider
+ * pick, or none), a slider pick alone, or the sliders reset */
+enum { PK_PRESET, PK_SHAPE, PK_RESET };
+
+static int plan(const uint8_t *t, size_t n, int who, int kind, const look_t *p, unsigned parts, const look_t *own,
+                const shape_t *sh, cuts_t *cuts, int *changed, recs_t *want, char *err, size_t err_sz) {
     recs_t recs;
     *changed = 0;
+    if (want) memset(want, 0, sizeof *want);
     if (records(t, n, who, &recs, err, err_sz) < 0) return -1;
-    if (!recs.n) { recs_free(&recs); return fail(err, err_sz, "no_look", NULL); }
-    unsigned groups = parts & ((1u << G_FACE) | (1u << G_HAIR) | (1u << G_BODY));
+    if (!recs.n && kind != PK_RESET) { recs_free(&recs); return fail(err, err_sz, "no_look", NULL); }
+    unsigned groups = p ? parts & ((1u << G_FACE) | (1u << G_HAIR) | (1u << G_BODY)) : 0;
     int rc = 0;
+    if (want && recs.n && !(want->v = calloc(recs.n, sizeof(rec_t)))) { recs_free(&recs); return fail(err, err_sz, "out of memory", NULL); }
     for (size_t i = 0; i < recs.n && !rc; i++) {
         rec_t *r = &recs.v[i];
         if (r->odd) {
@@ -1018,19 +1124,63 @@ static int plan(const uint8_t *t, size_t n, int who, const look_t *p, unsigned p
             break;
         }
         kv_t nw = {0};
-        if (reskin(who, &r->kits, p, groups, own, &nw) < 0) { rc = fail(err, err_sz, "out of memory", NULL); break; }
+        int bad = 0;
+        if (kind == PK_RESET) bad = reset_shape(&r->kits, &nw);
+        else if (kind == PK_SHAPE) bad = body_shape(who, &r->kits, sh, &nw);
+        else {
+            kv_t a = {0};
+            bad = reskin(who, &r->kits, p, groups, own, &a);
+            if (!bad) bad = body_shape(who, &a, sh, &nw);
+            kv_free(&a);
+            /* look_shape(): the next write of a look puts its body where the record's first body kit is, which is then a
+             * slider kit; the order the second write gives is the one that stays (same kits, another order) */
+            for (int again = 0; !bad && sh && sh->n && again < 3; again++) {
+                kv_t a2 = {0}, nx = {0};
+                bad = reskin(who, &nw, p, groups, own, &a2);
+                if (!bad) bad = body_shape(who, &a2, sh, &nx);
+                kv_free(&a2);
+                if (bad || kv_eq(&nx, &nw) || !same_kits_any_order(&nx, &nw)) { kv_free(&nx); break; }
+                kv_free(&nw);
+                nw = nx;
+            }
+        }
+        if (bad) { kv_free(&nw); rc = fail(err, err_sz, "out of memory", NULL); break; }
         if (!kv_eq(&nw, &r->kits)) {
             gj_buf b;
             gj_buf_init(&b);
             kits_text(&b, &nw);
             if (cuts) cuts_add(cuts, r->span.s, r->span.e, &b);
             else gj_buf_free(&b);
+            if (want) {
+                want->v[want->n].slot = r->slot;
+                want->v[want->n].kits = nw;
+                want->n++;
+                memset(&nw, 0, sizeof nw);
+            }
             (*changed)++;
         }
         kv_free(&nw);
     }
     recs_free(&recs);
+    if (rc && want) recs_free(want);
     return rc;
+}
+
+/* the read-back of a write: the section holds exactly the planned kit lists in the records that changed */
+static int want_holds(const uint8_t *t, size_t n, int who, const recs_t *want) {
+    if (!want || !want->n) return 1;
+    recs_t now;
+    char e[64];
+    if (records(t, n, who, &now, e, sizeof e) < 0) return 0;
+    int ok = 1;
+    for (size_t i = 0; i < want->n && ok; i++) {
+        int hit = 0;
+        for (size_t q = 0; q < now.n && !hit; q++)
+            if (now.v[q].slot == want->v[i].slot) hit = kv_eq(&now.v[q].kits, &want->v[i].kits);
+        ok = hit;
+    }
+    recs_free(&now);
+    return ok;
 }
 
 /* _cache_extras: the render cache's new text, or why it is left as the game wrote it */
@@ -1388,11 +1538,13 @@ int g6_looks_parse(const uint8_t *t, size_t n, gj_span obj, g6_look_choice_t *ou
         g6_look_pick_t *pk = &out->pick[who];
         pk->set = 1;
         pk->parts = 0;
+        int has_size = 0, nkeys = 0;
         for (size_t q = 0;; q++) {
             gj_span ck, cv;
             int rr = gj_member_n(t, n, v.s, q, &ck, &cv);
             if (rr < 0) return fail(err, err_sz, "bad_request", WHO[who]);
             if (rr == 1) break;
+            nkeys++;
             if (key_eq(t, ck, "preset")) {
                 if (gj_tok_str(t, cv, pk->preset, sizeof pk->preset) < 0) return fail(err, err_sz, "bad_request", WHO[who]);
             } else if (key_eq(t, ck, "ownSkin")) {
@@ -1484,6 +1636,56 @@ int g6_looks_parse(const uint8_t *t, size_t n, gj_span obj, g6_look_choice_t *ou
                     }
                 }
                 if (!r->n) return fail(err, err_sz, "bad_request", WHO[who]);
+            } else if (key_eq(t, ck, "shape")) {
+                /* _sliders(): {layer: kit, or "" to take that control's kit out}, every layer one of the sliders, every kit
+                 * an amount of that layer's slider */
+                if (t[cv.s] != '{') return fail(err, err_sz, "bad_request", WHO[who]);
+                pk->shape_n = 0;
+                for (size_t z = 0;; z++) {
+                    gj_span sk, sv;
+                    int r3 = gj_member_n(t, n, cv.s, z, &sk, &sv);
+                    if (r3 < 0) return fail(err, err_sz, "bad_request", WHO[who]);
+                    if (r3 == 1) break;
+                    uint32_t layer, kit = 0;
+                    char hx[16], chk[12];
+                    if (sk.e - sk.s != 8 || hex8(t + sk.s, &layer) < 0) return fail(err, err_sz, "bad_request", WHO[who]);
+                    snprintf(chk, sizeof chk, "%08x", layer);
+                    int si = memcmp(chk, t + sk.s, 8) ? -1 : slider_index(layer);
+                    if (si < 0 || t[sv.s] != '"' || gj_tok_str(t, sv, hx, sizeof hx) < 0)
+                        return fail(err, err_sz, "bad_request", WHO[who]);
+                    if (hx[0]) {
+                        if (strlen(hx) != 8 || hex8((const uint8_t *)hx, &kit) < 0) return fail(err, err_sz, "bad_request", WHO[who]);
+                        snprintf(chk, sizeof chk, "%08x", kit);
+                        if (strcmp(chk, hx) || slider_of_kit(kit) != si) return fail(err, err_sz, "bad_request", WHO[who]);
+                    }
+                    int at = -1;
+                    for (int q = 0; q < pk->shape_n; q++) if (pk->shape_layer[q] == layer) at = q;
+                    if (at < 0) {
+                        if (pk->shape_n >= G6_SL_N) return fail(err, err_sz, "bad_request", WHO[who]);
+                        at = pk->shape_n++;
+                    }
+                    pk->shape_layer[at] = layer;
+                    pk->shape_kit[at] = kit;
+                }
+                if (!pk->shape_n) return fail(err, err_sz, "bad_request", WHO[who]);
+                /* sorted by layer (sorted(pick.items())) */
+                for (int a = 1; a < pk->shape_n; a++)
+                    for (int q = a; q > 0 && pk->shape_layer[q - 1] > pk->shape_layer[q]; q--) {
+                        uint32_t x = pk->shape_layer[q], y = pk->shape_kit[q];
+                        pk->shape_layer[q] = pk->shape_layer[q - 1]; pk->shape_kit[q] = pk->shape_kit[q - 1];
+                        pk->shape_layer[q - 1] = x; pk->shape_kit[q - 1] = y;
+                    }
+            } else if (key_eq(t, ck, "resetShape")) {
+                if (!gj_tok_raw_eq(t, cv, "true")) return fail(err, err_sz, "bad_request", WHO[who]);
+                pk->reset = 1;
+            } else if (key_eq(t, ck, "size")) {
+                /* a shape alone: the length of the file the own look's copy was kept from (a take-out gives that file back) */
+                long long v;
+                for (size_t z = cv.s; z < cv.e; z++)
+                    if (t[z] < '0' || t[z] > '9') return fail(err, err_sz, "bad_request", WHO[who]);
+                if (gj_i64(t, cv, &v) < 0 || v <= 0 || v >= (1LL << 31)) return fail(err, err_sz, "bad_request", WHO[who]);
+                pk->size = v;
+                has_size = 1;
             } else if (key_eq(t, ck, "parts")) {
                 gj_span *els = NULL;
                 size_t ne = 0;
@@ -1501,7 +1703,14 @@ int g6_looks_parse(const uint8_t *t, size_t n, gj_span obj, g6_look_choice_t *ou
                 return fail(err, err_sz, "bad_request", "unsupported look choice");
             }
         }
-        if (!pk->preset[0] == !pk->restore) return fail(err, err_sz, "bad_request", WHO[who]);
+        if (pk->reset) {                             /* resetShape: take every slider kit out, alone */
+            if (nkeys != 1) return fail(err, err_sz, "bad_request", WHO[who]);
+        } else if (!pk->preset[0] && !pk->restore) {   /* body sliders alone */
+            if (!pk->shape_n || pk->parts_given || pk->own_skin) return fail(err, err_sz, "bad_request", WHO[who]);
+        } else {
+            if (!pk->preset[0] == !pk->restore || has_size || (pk->restore && pk->shape_n))
+                return fail(err, err_sz, "bad_request", WHO[who]);
+        }
     }
     if (!experimental) return fail(err, err_sz, "experimental_off", NULL);
     if (!out->pick[0].set && !out->pick[1].set) return fail(err, err_sz, "bad_request", "looks names no character");
@@ -1623,6 +1832,47 @@ int g6_looks_apply(gjsav_t *j, const g6_look_choice_t *c, gj_buf *log, char *err
             info_free(&info);
             continue;
         }
+        const g6_look_pick_t *pk = &c->pick[who];
+        shape_t sh = {pk->shape_n, pk->shape_layer, pk->shape_kit};
+        if (pk->reset || !pk->preset[0]) {              /* body sliders alone, or reset: the look records only */
+            int kind = pk->reset ? PK_RESET : PK_SHAPE;
+            cuts_t cuts = {0};
+            recs_t want;
+            int changed = 0;
+            if (plan(t, n, who, kind, NULL, 0, NULL, &sh, &cuts, &changed, &want, err, err_sz) < 0) {
+                cuts_free(&cuts);
+                rc = -1;
+                break;
+            }
+            if (cuts.n) {
+                uint8_t *t2 = NULL;
+                size_t n2 = 0;
+                if (apply_cuts(t, n, &cuts, &t2, &n2) < 0) rc = fail(err, err_sz, "verify_failed", "edit");
+                if (!rc) {
+                    /* the read-back: valid JSON, exactly the planned kit lists, and the same edit again changes nothing */
+                    gj_span whole;
+                    int ch2 = 0;
+                    char e2[128];
+                    if (gj_value(t2, n2, 0, &whole) < 0 || whole.e != n2 ||
+                        plan(t2, n2, who, kind, NULL, 0, NULL, &sh, NULL, &ch2, NULL, e2, sizeof e2) < 0 || ch2 ||
+                        !want_holds(t2, n2, who, &want))
+                        rc = fail(err, err_sz, "verify_failed", WHO[who]);
+                }
+                if (!rc) {
+                    free(t);
+                    t = t2;
+                    n = n2;
+                    any = 1;
+                    if (pk->size) size = pk->size;
+                    if (log) gj_buf_printf(log, "look: body sliders%s (%s)\n", pk->reset ? " reset" : "", who ? "Jason" : "Lucia");
+                } else {
+                    free(t2);
+                }
+            }
+            recs_free(&want);
+            cuts_free(&cuts);
+            continue;
+        }
         look_t p, own;
         unsigned parts = 0;
         if (choose(who, &c->pick[who], &p, &parts, err, err_sz) < 0) { rc = -1; break; }
@@ -1630,9 +1880,11 @@ int g6_looks_apply(gjsav_t *j, const g6_look_choice_t *c, gj_buf *log, char *err
         cuts_t cuts = {0};
         info_t info;
         int changed = 0;
-        if (plan(t, n, who, &p, parts, &own, &cuts, &changed, err, err_sz) < 0 ||
+        recs_t want = {0};
+        if (plan(t, n, who, PK_PRESET, &p, parts, &own, &sh, &cuts, &changed, &want, err, err_sz) < 0 ||
             extras(t, n, who, &p, parts, &own, &cuts, &info, err, err_sz) < 0) {
             rc = -1;
+            recs_free(&want);
             cuts_free(&cuts);
             look_free(&p);
             look_free(&own);
@@ -1683,7 +1935,8 @@ int g6_looks_apply(gjsav_t *j, const g6_look_choice_t *c, gj_buf *log, char *err
                 cuts_t c2 = {0};
                 char e2[128];
                 if (gj_value(t2, n2, 0, &whole) < 0 || whole.e != n2 ||
-                    plan(t2, n2, who, &p, parts, &own, NULL, &ch2, e2, sizeof e2) < 0 || ch2 ||
+                    plan(t2, n2, who, PK_PRESET, &p, parts, &own, &sh, NULL, &ch2, NULL, e2, sizeof e2) < 0 || ch2 ||
+                    !want_holds(t2, n2, who, &want) ||
                     extras(t2, n2, who, &p, parts, &own, &c2, &again, e2, sizeof e2) < 0 || c2.n)
                     rc = fail(err, err_sz, "verify_failed", WHO[who]);
                 else {
@@ -1710,8 +1963,8 @@ int g6_looks_apply(gjsav_t *j, const g6_look_choice_t *c, gj_buf *log, char *err
                 n = n2;
                 any = 1;
                 if (log) {
-                    gj_buf_printf(log, "look: %s (%s)%s%s%s%s%s\n", p.name, who ? "Jason" : "Lucia",
-                                  info.worn_set ? ", worn" : "", info.cache_set ? ", render cache" : "",
+                    gj_buf_printf(log, "look: %s (%s)%s%s%s%s%s%s\n", p.name, who ? "Jason" : "Lucia",
+                                  sh.n ? ", body sliders" : "", info.worn_set ? ", worn" : "", info.cache_set ? ", render cache" : "",
                                   (info.ptr_set[0] || info.ptr_set[1]) ? ", pointers" : "",
                                   row_done ? ", hairstyle row out" : "", row_why ? ", hairstyle row kept" : "");
                     if (info.cache_skipped[0]) gj_buf_printf(log, "look: render cache left as the game wrote it (%s)\n", info.cache_skipped);
@@ -1721,6 +1974,7 @@ int g6_looks_apply(gjsav_t *j, const g6_look_choice_t *c, gj_buf *log, char *err
             }
         }
         info_free(&info);
+        recs_free(&want);
         cuts_free(&cuts);
         look_free(&p);
         look_free(&own);
@@ -1805,7 +2059,7 @@ int g6_looks_inspect(const gjsav_t *j, gj_buf *out, char *err, size_t err_sz) {
         if (!have || records(t, n, who, &recs, e, sizeof e) < 0) {
             gj_buf_puts(out, "\"problem\":\"");
             gj_buf_esc(out, have ? e : "looks_layout: section");
-            gj_buf_puts(out, "\",\"now\":null}");
+            gj_buf_puts(out, "\",\"shape\":{},\"now\":null}");
             continue;
         }
         int odd = 0;
@@ -1814,12 +2068,12 @@ int g6_looks_inspect(const gjsav_t *j, gj_buf *out, char *err, size_t err_sz) {
         for (size_t i = 0; i < recs.n; i++) gj_buf_printf(out, "%s\"%08x\"", i ? "," : "", recs.v[i].slot);
         gj_buf_puts(out, "],");
         if (odd) {
-            gj_buf_puts(out, "\"problem\":\"looks_layout\",\"now\":null}");
+            gj_buf_puts(out, "\"problem\":\"looks_layout\",\"shape\":{},\"now\":null}");
             recs_free(&recs);
             continue;
         }
         if (!recs.n) {
-            gj_buf_puts(out, "\"problem\":\"no_look\",\"now\":null}");
+            gj_buf_puts(out, "\"problem\":\"no_look\",\"shape\":{},\"now\":null}");
             recs_free(&recs);
             continue;
         }
@@ -1838,7 +2092,33 @@ int g6_looks_inspect(const gjsav_t *j, gj_buf *out, char *err, size_t err_sz) {
         own = !strcmp(now, "own");
         gj_buf_puts(out, "\"problem\":null,\"now\":\"");
         gj_buf_esc(out, now);
-        gj_buf_puts(out, "\",\"lookTattoos\":[");
+        /* shape_now(): {layer: kit} of the slider kits the first look record that holds any kits has; shapeAny: any body-slider
+         * control kit in any record (the opt kits and the body-shape kits a slider layer holds that the sliders don't offer),
+         * so an app can offer Reset */
+        gj_buf_puts(out, "\",\"shape\":{");
+        {
+            uint32_t lay[G6_SL_N], kit[G6_SL_N];
+            int nl = 0, any_ctl = 0;
+            for (size_t i = 0; i < recs.n; i++)
+                for (size_t q = 0; q < recs.v[i].kits.n; q++)
+                    if (slider_index(shape_layer_of(recs.v[i].kits.v[q].k)) >= 0) any_ctl = 1;
+            for (size_t i = 0; i < recs.n; i++) {
+                if (!recs.v[i].kits.n) continue;
+                for (size_t q = 0; q < recs.v[i].kits.n; q++) {
+                    uint32_t k = recs.v[i].kits.v[q].k;
+                    int si = slider_of_kit(k);
+                    if (si < 0) continue;
+                    int at = -1;
+                    for (int z = 0; z < nl; z++) if (lay[z] == G6_SL_IDS[si]) at = z;
+                    if (at < 0) { at = nl++; lay[at] = G6_SL_IDS[si]; }
+                    kit[at] = k;
+                }
+                break;
+            }
+            for (int z = 0; z < nl; z++) gj_buf_printf(out, "%s\"%08x\":\"%08x\"", z ? "," : "", lay[z], kit[z]);
+            gj_buf_printf(out, "},\"shapeAny\":%s", any_ctl ? "true" : "false");
+        }
+        gj_buf_puts(out, ",\"lookTattoos\":[");
         int first = 1;
         uint32_t tat[64];
         size_t nt = 0;
@@ -1907,6 +2187,8 @@ int g6_looks_inspect(const gjsav_t *j, gj_buf *out, char *err, size_t err_sz) {
         gj_buf_puts(out, "}");
         recs_free(&recs);
     }
-    gj_buf_puts(out, "],\"risk\":\"experimental\"}");
+    gj_buf_puts(out, "],\"sliders\":");
+    gj_buf_puts(out, G6_SL_JSON);
+    gj_buf_puts(out, ",\"risk\":\"experimental\"}");
     return 0;
 }

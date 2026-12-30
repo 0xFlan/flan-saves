@@ -1,4 +1,4 @@
-/* Generated from SaveGarage 1.63.1 joaat names and tables. GPL-3.0; see NOTICE. */
+/* Generated from SaveGarage 1.63.1 joaat names and tables; ammo caps and consumable limits as of 1.70.0. GPL-3.0; see NOTICE. */
 #ifndef GARLIC_GTA6_KEYS_H
 #define GARLIC_GTA6_KEYS_H
 #include <stdint.h>
@@ -76,18 +76,18 @@ static const g6_ammo_type_t G6_AMMO_TYPES[] = {
     {0x6aa1343fu, "mg", 200},
     {0x9fc5c882u, "minigun", 300},
     {0x0fbfda6fu, "sporting", 200},
-    {0x2144350eu, "thrown_grenade", 0},
-    {0xf84b15c2u, "thrown_bomb", 0},
-    {0x96a68870u, "launched_rpg", 0},
-    {0x57bd498fu, "launched_grenade", 0},
-    {0x171f0cf9u, "special_flare", 0},
-    {0x7ee6caa1u, "special_stun", 0},
-    {0x5633f9d5u, "molotov", 0},
-    {0x9aaa64acu, "thrown_flashbang", 0},
+    {0x2144350eu, "thrown_grenade", 5},
+    {0xf84b15c2u, "thrown_bomb", 5},
+    {0x96a68870u, "launched_rpg", 5},
+    {0x57bd498fu, "launched_grenade", 12},
+    {0x171f0cf9u, "special_flare", 6},
+    {0x7ee6caa1u, "special_stun", 12},
+    {0x5633f9d5u, "molotov", 5},
+    {0x9aaa64acu, "thrown_flashbang", 5},
     {0xc2a7045au, "pistol_rubber", 100},
     {0x30240037u, "rifle_rubber", 300},
     {0x8328416bu, "sniper_non_lethal", 80},
-    {0x785b097bu, "speargun", 0},
+    {0x785b097bu, "speargun", 10},
 };
 #define G6_AMMO_TYPE_COUNT 22
 typedef struct { uint32_t hash; const char *key; int most; } g6_consumable_t;
@@ -96,11 +96,11 @@ static const g6_consumable_t G6_CONSUMABLES[] = {
     {0x2d06662eu, "zombix", 5},
     {0x3c9c3511u, "cigarettes", 40},
     {0x2c9435b6u, "cigar", 3},
-    {0xdbeca8c0u, "vape", 2},
-    {0xa1de5a95u, "joint", 1},
-    {0x06210773u, "manifestick", 5},
-    {0x38586be1u, "manifestick_pure", 5},
-    {0x86c4f67du, "coke", 1},
+    {0xdbeca8c0u, "vape", 3},
+    {0xa1de5a95u, "joint", 3},
+    {0x06210773u, "manifestick", 10},
+    {0x38586be1u, "manifestick_pure", 10},
+    {0x86c4f67du, "coke", 5},
 };
 #define G6_CONSUMABLE_COUNT 9
 #endif

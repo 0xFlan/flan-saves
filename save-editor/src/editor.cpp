@@ -2,8 +2,10 @@
 // ps5ui; this file owns navigation, the editor model and the screens.
 
 #include "editor.hpp"
+#include "car3d.hpp"
 #include "looks_ui.hpp"
 #include "picker_ui.hpp"
+#include "titles.hpp"
 #include "../../ui/ps5ui_keyboard.hpp"
 #include "util.hpp"
 
@@ -46,6 +48,7 @@ enum class RowKind
     Toggle,  // on/off
     Number,  // opens the digit editor
     Choice,  // opens a dropdown
+    Slider,  // Left / Right step through the amounts
     Backup,  // restore a snapshot
     Header   // section title (not focusable)
 };
@@ -67,12 +70,15 @@ enum class RowId
     Cheat,      // index = cheat
     Backup,     // index = snapshot
     NamedStat,  // index = stat * 4 + value slot
+    Days,
     MapReveal,
     MapLeave,
     AmmoRow,    // index = GtaState::ammo row
     MissingAmmo,// index = GtaState::missing row
     Look,       // index = character: opens the looks browser
     LookOwn,    // index = character: put the own look back
+    Shape,      // index = character * kSliders + slider: a body slider
+    ShapeReset, // index = character: every body slider taken out
     MoneyStacks,// index = money item
     MoneyRepair,// index = money item
     GenField,   // index = GenericState field (other games)
@@ -91,6 +97,7 @@ enum class RowId
     WdSalon,    // Lucia's nail polish: keep one or none
     WdShop,     // index = character: the shop cosmetics to take out
     GarVehicles, // the cars the save has: switch off to take one out
+    GarMods,     // a parked car's mods and paint finish (garage.py MODS, PAINT FINISH)
     GarAdd,      // the model catalogue
     GarProps,    // properties to give
     CmpPart,     // index = Completion part (model.hpp cmp_part_info)
@@ -111,6 +118,7 @@ enum class Category
     Body,       // skills, the special ability meter, strength / cardio / focus and capacities
     Items,
     Looks,
+    BodyShape,  // the body sliders (charlooks.py BODY SLIDERS)
     Wardrobe,
     Garage,
     Completion,
@@ -420,6 +428,13 @@ void toast(const char *text)
 {
     copy_text(g.toast, sizeof g.toast, text);
     g.toast_t = 2.6f;
+}
+
+void fmt_days(char *out, int capacity, int days)
+{
+    if (days <= 0) { copy_text(out, capacity, "Same Day"); return; }
+    char *at = append_uint(out, out + capacity, static_cast<unsigned long long>(days));
+    append_text(at, out + capacity, days == 1 ? " Day Later" : " Days Later");
 }
 
 void fmt_time(char *out, int capacity, int hour, int minute)
@@ -885,6 +900,7 @@ bool submit(JobKind kind, const char *busy_text)
     job.list_index = open_list_index();
     Game *game = open_game();
     job.game = game ? game->kind : GameKind::Unknown;
+    gar_cat_live(g.gta.gar_cat); // the worker reads the next mod catalogue into the other copy
     const bool ok = g.platform.submit && g.platform.submit(job);
     if (!ok)
     {
@@ -1367,6 +1383,16 @@ const char *where_name(const char *w)
     return same_text(w, "garage") ? "In a garage" : same_text(w, "storage") ? "In storage" : same_text(w, "exclusive") ? "Edition garage"
          : same_text(w, "impound") ? "Impounded" : same_text(w, "street") ? "On the street" : w;
 }
+// a car's photo (cars.pak, shipped with the app; nothing when it isn't there), w wide: returns its height
+float car_photo_art(unsigned model, Surface &s, float x, float y, float w, float a)
+{
+    int pw = 0, ph = 0;
+    const unsigned char *rgb = model ? car_photo(model, &pw, &ph) : nullptr;
+    if (!rgb) return 0.0f;
+    const float h = w * static_cast<float>(ph) / static_cast<float>(pw);
+    car_photo_draw(s, rgb, pw, ph, x, y, w, h, a);
+    return h;
+}
 const char *gr_title(void *) { return g_gar == 0 ? "Your Vehicles" : g_gar == 1 ? "Add Vehicles" : "Properties"; }
 int gr_tabs(void *) { return g_gar == 0 ? 1 : g_gar == 1 ? 3 : 2; }
 const char *gr_tab(void *, int t)
@@ -1376,6 +1402,12 @@ const char *gr_tab(void *, int t)
 }
 int gr_count(void *, int t) { return g_gar == 0 ? g.gta.gar_vehicle_count : g_gar_count[t]; }
 int gri(int t, int i) { return g_gar_list[t][i]; }
+float gr_art(void *, int t, int i, Surface &s, float x, float y, float w, float a)
+{
+    if (g_gar == 0) return g.gta.gar_vehicle[i].model >= 0 ? car_photo_art(gar_model(g.gta.gar_vehicle[i].model).model, s, x, y, w, a) : 0.0f;
+    if (g_gar == 1) return car_photo_art(t == 2 ? gar_edition(gri(t, i)).model : gar_model(gri(t, i)).model, s, x, y, w, a);
+    return 0.0f;
+}
 const char *gr_label(void *, int t, int i)
 {
     if (g_gar == 0) return g.gta.gar_vehicle[i].label;
@@ -1549,7 +1581,379 @@ void open_garage_picker(int which)
     pv.enabled = gr_enabled;
     pv.toggle = gr_toggle;
     pv.details = gr_details;
+    pv.art = gr_art;
     pv.footer = gr_footer;
+    picker_open(pv, nullptr, g.platform.play);
+}
+
+// ---- Mod a Car: the parked cars (pick one), then that car's mods: Paint Finish and one tab per slot of its model ----
+int g_mod_open = -1;            // the car the list picked, opened when the list closes
+int g_mod_car = -1;             // the car the mods browser shows
+int g_mc_list[kGarMaxVehicles];
+int g_mc_count = 0;
+
+const char *mod_why_text(const char *why)
+{
+    return same_text(why, "not_parked") ? "Park this car in a garage to change it."
+         : same_text(why, "no_record") ? "The save keeps no record of this car's parts."
+         : why && why[0] ? "Its record isn't laid out the way the game writes it, so it is left alone." : "";
+}
+const char *mc_title(void *) { return "Mod a Car"; }
+int mc_count(void *, int) { return g_mc_count; }
+const char *mc_label(void *, int, int i) { return g.gta.gar_vehicle[g_mc_list[i]].label; }
+bool mc_enabled(void *, int, int i)
+{
+    const GtaState::GarVehicle &gv = g.gta.gar_vehicle[g_mc_list[i]];
+    return gv.mod_edit || gv.fin_edit;
+}
+const char *mc_value(void *, int, int i)
+{
+    static char v[32];
+    const int n = gar_mod_changes(g.gta, g.edits, g_mc_list[i]);
+    if (n)
+    {
+        append_text(append_uint(v, v + sizeof v, static_cast<unsigned long long>(n)), v + sizeof v, n == 1 ? " change" : " changes");
+        return v;
+    }
+    return where_name(g.gta.gar_vehicle[g_mc_list[i]].where);
+}
+bool mc_pick(void *, int, int i)
+{
+    if (!mc_enabled(nullptr, 0, i)) return false;
+    g_mod_open = g_mc_list[i];
+    return true;
+}
+void mc_details(void *, int, int i, char *title, int cap, char lines[6][96], int *nl, char *note, int ncap)
+{
+    const GtaState::GarVehicle &gv = g.gta.gar_vehicle[g_mc_list[i]];
+    copy_text(title, cap, gv.label);
+    *nl = 0;
+    char *at = append_text(lines[*nl], lines[*nl] + 96, "Where|");
+    append_text(at, lines[*nl] + 96, where_name(gv.where));
+    ++*nl;
+    copy_text(note, ncap, gv.mod_edit || gv.fin_edit ? "Open to change its parts and paint finish." : mod_why_text(gv.mod_why));
+}
+float mc_art(void *, int, int i, Surface &s, float x, float y, float w, float a)
+{
+    const GtaState::GarVehicle &gv = g.gta.gar_vehicle[g_mc_list[i]];
+    return gv.model >= 0 ? car_photo_art(gar_model(gv.model).model, s, x, y, w, a) : 0.0f;
+}
+void mc_footer(void *, char *out, int cap)
+{
+    int n = 0;
+    for (int i = 0; i < g.gta.gar_vehicle_count; ++i) n += gar_mod_changes(g.gta, g.edits, i);
+    append_text(append_uint(out, out + cap, static_cast<unsigned long long>(n)), out + cap, n == 1 ? " change" : " changes");
+}
+
+void open_car_list()
+{
+    const GarModCat *cat = gar_cat(g.gta);
+    g_mc_count = 0;
+    for (int i = 0; i < g.gta.gar_vehicle_count && cat; ++i)
+        if (g.gta.gar_vehicle[i].key && g.gta.gar_vehicle[i].cat_model >= 0 && !g.edits.gar_remove[i]) g_mc_list[g_mc_count++] = i;
+    PickerProvider pv{};
+    pv.title = mc_title;
+    pv.count = mc_count;
+    pv.label = mc_label;
+    pv.value = mc_value;
+    pv.enabled = mc_enabled;
+    pv.pick = mc_pick;
+    pv.details = mc_details;
+    pv.art = mc_art;
+    pv.footer = mc_footer;
+    picker_open(pv, nullptr, g.platform.play);
+}
+
+// the mods browser: tab 0 the paint finishes, tab t the model's slot t - 1 (its options, "None" first when it can be empty)
+const GarModCat::ModelSlot &mp_slot(int t)
+{
+    const GarModCat &c = *gar_cat(g.gta);
+    return c.ms[c.model_first[g.gta.gar_vehicle[g_mod_car].cat_model] + t - 1];
+}
+int mp_none(int t) { return t > 0 && mp_slot(t).nullable ? 1 : 0; }
+// the part a row stands for: 0 with *none for the "None" row
+unsigned mp_word(int t, int i, bool *none)
+{
+    *none = false;
+    if (t == 0) return gar_cat(g.gta)->fin[i].item;
+    if (i < mp_none(t)) { *none = true; return 0; }
+    return gar_cat(g.gta)->word[mp_slot(t).first + i - mp_none(t)];
+}
+const char *mp_title(void *)
+{
+    static char t[72];
+    char *at = append_text(t, t + sizeof t, g.gta.gar_vehicle[g_mod_car].label);
+    append_text(at, t + sizeof t, " Mods");
+    return t;
+}
+int mp_tabs(void *)
+{
+    const GarModCat &c = *gar_cat(g.gta);
+    return 1 + c.model_slots[g.gta.gar_vehicle[g_mod_car].cat_model];
+}
+const char *mp_tab(void *, int t) { return t == 0 ? "Paint Finish" : gar_cat(g.gta)->slot_label[mp_slot(t).slot]; }
+int mp_count(void *, int t) { return t == 0 ? gar_cat(g.gta)->fin_count : mp_none(t) + mp_slot(t).count; }
+const char *mp_label(void *, int t, int i)
+{
+    static char ring[8][96];
+    static int r = 0;
+    char *out = ring[r++ & 7];
+    bool none;
+    const unsigned w = mp_word(t, i, &none);
+    const GarModCat &c = *gar_cat(g.gta);
+    if (none) { copy_text(out, 96, "None"); return out; }
+    const char *nm = t == 0 ? c.fin[i].name : gar_part_name(c, w, false);
+    if (nm && nm[0]) { copy_text(out, 96, nm); return out; }
+    char *at = append_text(out, out + 96, t == 0 ? (c.fin[i].shift ? "Colour Shift " : "Finish ") : "Part ");
+    append_hex8(at, out + 96, w);
+    return out;
+}
+// what the car has (shown, save): -1 none fitted, 1 a part (word), 0 not read
+int mp_state(int t, bool picked, unsigned *word)
+{
+    const GtaState::GarVehicle &gv = g.gta.gar_vehicle[g_mod_car];
+    if (t == 0)
+    {
+        *word = picked && g.edits.fin_pick[g_mod_car] ? g.edits.fin_pick[g_mod_car] : gv.fin_item;
+        return *word ? 1 : 0;
+    }
+    const int k = t - 1;
+    if (picked && g.edits.mod_set[g_mod_car][k])
+    {
+        *word = g.edits.mod_pick[g_mod_car][k];
+        return g.edits.mod_set[g_mod_car][k] == 1 ? -1 : 1;
+    }
+    *word = gv.mod_part[k];
+    return gv.mod_has[k] == 2 ? 1 : gv.mod_has[k] == 1 ? -1 : 0;
+}
+bool mp_is(int t, int i, bool picked)
+{
+    bool none;
+    const unsigned w = mp_word(t, i, &none);
+    unsigned have;
+    const int st = mp_state(t, picked, &have);
+    return none ? st == -1 : st == 1 && have == w;
+}
+bool mp_on(void *, int t, int i) { return mp_is(t, i, true); }
+bool mp_enabled(void *, int t, int)
+{
+    const GtaState::GarVehicle &gv = g.gta.gar_vehicle[g_mod_car];
+    if (t == 0) return gv.fin_edit;
+    return gv.mod_edit && gv.mod_has[t - 1] && !gv.mod_locked[t - 1];
+}
+void mp_toggle(void *, int t, int i)
+{
+    bool none;
+    const unsigned w = mp_word(t, i, &none);
+    const bool fitted = mp_is(t, i, false);
+    if (t == 0)
+    {
+        g.edits.fin_pick[g_mod_car] = fitted ? 0 : w;
+        return;
+    }
+    unsigned char &set = g.edits.mod_set[g_mod_car][t - 1];
+    if (fitted || (mp_is(t, i, true) && set)) { set = 0; return; }   // back to what the car has
+    set = none ? 1 : 2;
+    g.edits.mod_pick[g_mod_car][t - 1] = w;
+}
+const char *mp_value(void *, int t, int i)
+{
+    if (mp_is(t, i, false)) return "Fitted";
+    if (mp_is(t, i, true)) return "New";
+    if (t > 0)
+    {
+        bool none;
+        const unsigned w = mp_word(t, i, &none);
+        const GarModCat &c = *gar_cat(g.gta);
+        const GarModCat::ModelSlot &ms = mp_slot(t);
+        for (int z = 0; z < ms.stock_count && !none; ++z) if (c.word[ms.stock_first + z] == w) return "Stock";
+    }
+    return "";
+}
+void mp_details(void *, int t, int i, char *title, int cap, char lines[6][96], int *nl, char *note, int ncap)
+{
+    const GarModCat &c = *gar_cat(g.gta);
+    const GtaState::GarVehicle &gv = g.gta.gar_vehicle[g_mod_car];
+    copy_text(title, cap, mp_label(nullptr, t, i));
+    *nl = 0;
+    auto line = [&](const char *k, const char *v) {
+        if (!v || !v[0] || *nl >= 6) return;
+        char *at = append_text(lines[*nl], lines[*nl] + 96, k);
+        at = append_text(at, lines[*nl] + 96, "|");
+        append_text(at, lines[*nl] + 96, v);
+        ++*nl;
+    };
+    bool none;
+    const unsigned w = mp_word(t, i, &none);
+    line("Slot", mp_tab(nullptr, t));
+    if (t == 0) line("Kind", c.fin[i].shift ? "Colour shift" : "Paint finish");
+    else if (!none)
+    {
+        const char *grp = gar_part_name(c, w, true);
+        char cap_g[40];
+        copy_text(cap_g, sizeof cap_g, grp ? grp : "");
+        if (cap_g[0] >= 'a' && cap_g[0] <= 'z') cap_g[0] = static_cast<char>(cap_g[0] - 32);
+        line("Group", cap_g);
+    }
+    if (!mp_enabled(nullptr, t, i))
+    {
+        copy_text(note, ncap, t == 0 ? (gv.fin_why[0] ? mod_why_text(gv.fin_why) : "This car's paint can't be changed here.")
+                         : gv.mod_locked[t - 1] ? "The game keeps this part fixed on this car." : mod_why_text(gv.mod_why));
+        return;
+    }
+    char *at = append_text(note, note + ncap, t == 0 ? "Written the way the game writes a paint shop purchase. "
+                                                     : "Written the way the game writes a mod shop purchase. ");
+    if (t > 0 && c.slot_new[mp_slot(t).slot]) at = append_text(at, note + ncap, "This slot is new in this version. ");
+    append_text(at, note + ncap, "Experimental: not tested on a PS5. Keep a backup of your save.");
+}
+// the mods screen's car: our own drawing of its kind of car in its photo's colour, carrying what it has (with the
+// picks), the focused row tried on and its part lit up; the photo for a kind the drawing hasn't got (bikes, boats)
+bool name_has(const char *name, const char *word) { return name && find_text(name, name + text_length(name), word); }
+bool starts_with_text(const char *text, const char *prefix)
+{
+    while (*prefix && *text == *prefix) ++text, ++prefix;
+    return !*prefix;
+}
+int first_number(const char *name)
+{
+    const char *p = name ? name : "";
+    while (*p && (*p < '0' || *p > '9')) ++p;
+    int v = 0;
+    for (; *p >= '0' && *p <= '9'; ++p) v = v * 10 + (*p - '0');
+    return v;
+}
+void mp_finish_look(const GarModCat &c, unsigned item, CarLook &look)
+{
+    for (int f = 0; f < c.fin_count; ++f)
+    {
+        if (c.fin[f].item != item) continue;
+        const GarModCat::Finish &fin = c.fin[f];
+        const char *n = fin.name;
+        look.finish = name_has(n, "Chrome") ? 4 : name_has(n, "Brushed") ? 5 : name_has(n, "Matte") ? 2 : name_has(n, "Satin") ? 3
+                    : name_has(n, "Metallic") || name_has(n, "Pearl") || fin.flakes ? 1 : 0;
+        look.flakes = !fin.flakes ? 0.0f : name_has(n, "Fine") ? 0.3f : name_has(n, "Medium") ? 0.6f : name_has(n, "Large") ? 1.0f : 0.4f;
+        look.shift = fin.shift ? (fin.film > 0.2f ? (fin.film < 2.0f ? fin.film * 0.5f : 1.0f) : 0.25f) : 0.0f;
+        return;
+    }
+}
+void mp_part_look(const GarModCat &c, const char *slot, int part, unsigned word, int index, CarLook &look)
+{
+    const char *n = gar_part_name(c, word, false);
+    Color col;
+    const bool coloured = car_colour_of_name(n, &col);
+    if (same_text(slot, "rims"))
+    {
+        look.rim_style = 1 + index % 250;
+        if (coloured) look.rim = col;
+    }
+    else if (same_text(slot, "wheel_rim_size"))
+    {
+        const int size = first_number(n);
+        if (size) look.rim_size = static_cast<float>(size - 14) / 13.0f;
+    }
+    else if (same_text(slot, "tyres_sidewall_sticker")) look.tyre_letters = true;
+    else if (same_text(slot, "respray_wheel_brake_caliper")) { if (coloured) look.caliper = col; }
+    else if (same_text(slot, "light_tint_front") || same_text(slot, "light_tint_rear"))
+    {
+        Color &light = slot[11] == 'f' ? look.light_front : look.light_rear;
+        const int pct = first_number(n);
+        if (name_has(n, "No Tint")) return;
+        if (name_has(n, "Black")) light = mix(light, rgb(10, 10, 12), static_cast<float>(pct ? pct : 50) / 110.0f);
+        else if (coloured) light = mix(light, col, 0.7f);
+    }
+    else if (part >= 0 && (starts_with_text(slot, "respray_") || starts_with_text(slot, "plate_")))
+    {
+        if (!coloured || name_has(n, "Painted") || name_has(n, "Body Color")) return;
+        look.tint_set[part] = true;
+        look.tint[part] = col;
+        if (!look.part[part] && part != kCarPlate) look.part[part] = 1;
+    }
+    else if (part >= 0)
+    {
+        look.part[part] = static_cast<unsigned char>(1 + index % 250);
+        if (part == kCarLivery)
+            look.livery = coloured ? col : (look.paint.r + look.paint.g + look.paint.b > 384 ? rgb(24, 24, 28) : rgb(240, 240, 240));
+    }
+}
+float mp_art(void *, int t, int i, Surface &s, float x, float y, float w, float a)
+{
+    const GtaState::GarVehicle &gv = g.gta.gar_vehicle[g_mod_car];
+    if (gv.model < 0) return 0.0f;
+    const unsigned model = gar_model(gv.model).model;
+    const int shape = car_shape_of_class(gar_class_name(gar_model(gv.model).cls));
+    if (shape < 0) return car_photo_art(model, s, x, y, w, a);
+    const GarModCat &c = *gar_cat(g.gta);
+    CarLook look;
+    look.shape = shape;
+    int pw = 0, ph = 0;
+    const unsigned char *photo = car_photo(model, &pw, &ph);
+    if (photo) look.paint = car_photo_colour(photo, pw, ph);
+    unsigned fin = 0;
+    mp_state(0, true, &fin);
+    if (t == 0) fin = c.fin[i].item;   // try the focused finish on
+    mp_finish_look(c, fin, look);
+    // resprays after the parts they colour
+    const int slots = c.model_slots[gv.cat_model];
+    for (int pass = 0; pass < 2; ++pass)
+        for (int k = 0; k < slots; ++k)
+        {
+            const int tt = k + 1;
+            const GarModCat::ModelSlot &ms = mp_slot(tt);
+            const char *slot = c.slot_name[ms.slot];
+            if (starts_with_text(slot, "respray_") != (pass == 1)) continue;
+            int part = -1, hl = kViewNone;
+            bool rear = false;
+            const bool shows = car_slot_view(slot, &part, &hl, &rear);
+            unsigned word = 0;
+            int st;
+            if (tt == t)
+            {
+                bool none;
+                word = mp_word(t, i, &none);
+                st = none ? -1 : 1;
+                look.highlight = shows ? hl : kViewNone;
+                look.yaw = rear ? 3.14159265f - 0.6f : 0.6f;
+            }
+            else st = mp_state(tt, true, &word);
+            if (!shows || st != 1) continue;
+            int index = 0;
+            for (int z = 0; z < ms.count; ++z)
+                if (c.word[ms.first + z] == word) { index = z; break; }
+            mp_part_look(c, slot, part, word, index, look);
+        }
+    const float h = w * 0.54f;
+    car_draw(s, static_cast<int>(x), static_cast<int>(y), static_cast<int>(w), static_cast<int>(h), look, a);
+    return h;
+}
+void mp_footer(void *, char *out, int cap)
+{
+    const int n = gar_mod_changes(g.gta, g.edits, g_mod_car);
+    append_text(append_uint(out, out + cap, static_cast<unsigned long long>(n)), out + cap, n == 1 ? " change to this car" : " changes to this car");
+}
+int mp_initial(void *, int *tab)
+{
+    *tab = 0;
+    return -1;
+}
+
+void open_car_mods(int v)
+{
+    if (!gar_cat(g.gta) || v < 0 || v >= g.gta.gar_vehicle_count || g.gta.gar_vehicle[v].cat_model < 0) return;
+    g_mod_car = v;
+    PickerProvider pv{};
+    pv.title = mp_title;
+    pv.tab_count = mp_tabs;
+    pv.tab_name = mp_tab;
+    pv.count = mp_count;
+    pv.label = mp_label;
+    pv.value = mp_value;
+    pv.on = mp_on;
+    pv.enabled = mp_enabled;
+    pv.toggle = mp_toggle;
+    pv.details = mp_details;
+    pv.art = mp_art;
+    pv.footer = mp_footer;
+    pv.initial = mp_initial;
     picker_open(pv, nullptr, g.platform.play);
 }
 
@@ -1835,6 +2239,7 @@ bool submit_raw(const char *section, const char *path, int offset)
     copy_text(job.raw_section, sizeof job.raw_section, section);
     copy_text(job.raw_path, sizeof job.raw_path, path);
     job.raw_offset = offset;
+    gar_cat_live(g.gta.gar_cat); // the worker reads the next mod catalogue into the other copy
     const bool ok = g.platform.submit && g.platform.submit(job);
     if (!ok) return false;
     g.running = JobKind::RawNode;
@@ -2136,6 +2541,139 @@ void open_raw_picker()
     pv.details = rb_details;
     pv.pick = rb_pick;
     picker_open(pv, nullptr, g.platform.play);
+}
+
+// ---- body sliders (charlooks.py BODY SLIDERS): Left / Right step through the amounts, with "Off" (no kit on that
+// control) where 0 falls; what each slider does, from Save Garage's own help ----
+constexpr float kSliderTrackW = 220.0f;
+
+const char *slider_help(const char *name)
+{
+    static const char *const kHelp[][2] = {
+        {"Belly: roundness", "Rounds the belly, from a light change (0.2) to the strongest (1.0)."},
+        {"Breasts: plastic", "Makes the breasts larger, rounder and higher, from the base look (0) to the strongest (1.0)."},
+        {"Breasts: spacing", "Sets how far apart the breasts sit, from -1.0 at one end to +1.0 at the other."},
+        {"Butt: shape", "Changes the shape of the butt, from a light change (0.1) to the strongest (1.0)."},
+        {"Chest: height", "Sets the chest lower (-1.0) or higher (+1.0) on the body."},
+        {"Chest: lift", "Makes the chest sag more (-1.0) or sit more lifted (+1.0)."},
+        {"Chest: volume", "Makes the chest smaller (-1.0) or bigger (+1.0)."},
+        {"Hip: height", "Sets the hips lower (-1.0) or higher (+1.0) on the body."},
+        {"Muscle: belly", "0 is the base look, 1.0 the most muscle on the stomach (abs)."},
+        {"Muscle: biceps", "0 is the base look, 1.0 the most muscle on the front of the upper arms."},
+        {"Muscle: obliques", "0 is the base look, 1.0 the most muscle on the sides of the waist."},
+        {"Muscle: triceps", "0 is the base look, 1.0 the most muscle on the back of the upper arms."},
+        {"Thigh: upper width", "Widens the tops of the thighs, from the base look (0) to the widest (1.0)."},
+        {"Weight: belly", "Makes the stomach slimmer (-1.0) or rounder (+1.0)."},
+        {"Weight: hip", "Makes the hips narrower (-1.0) or fuller (+1.0)."},
+        {"Weight: obliques", "Makes the sides of the waist slimmer (-1.0) or fuller (+1.0)."},
+    };
+    for (const auto &h : kHelp)
+        if (same_text(name, h[0])) return h[1];
+    static char buf[160];
+    // the rest follow the same pattern: "Muscle: <part>" 0 to 1.0, "Weight: <part>" thinner to fuller
+    const char *colon = find_text(name, name + text_length(name), ": ");
+    const char *part = colon ? colon + 2 : name;
+    char *at = buf;
+    char *const lim = buf + sizeof buf;
+    if (find_text(name, name + 8, "Muscle: ") == name)
+    {
+        at = append_text(at, lim, "0 is the base look, 1.0 the most muscle on the ");
+        at = append_text(at, lim, part);
+        append_text(at, lim, ".");
+    }
+    else if (find_text(name, name + 8, "Weight: ") == name)
+    {
+        at = append_text(at, lim, "Makes the ");
+        at = append_text(at, lim, part);
+        append_text(at, lim, " thinner (-1.0) or fuller (+1.0).");
+    }
+    else
+    {
+        copy_text(buf, sizeof buf, "A body control the game doesn't name. Try small steps and check in the game.");
+    }
+    return buf;
+}
+
+void fmt_amount(char *out, int cap, int tenths, bool off)
+{
+    if (off)
+    {
+        copy_text(out, cap, "Off");
+        return;
+    }
+    char *at = append_text(out, out + cap, tenths > 0 ? "+" : tenths < 0 ? "-" : "");
+    const int a = tenths < 0 ? -tenths : tenths;
+    at = append_uint(at, out + cap, static_cast<unsigned long long>(a / 10));
+    at = append_text(at, out + cap, ".");
+    append_uint(at, out + cap, static_cast<unsigned long long>(a % 10));
+}
+
+// the slider's stops: its amounts in order, "Off" before the first amount at 0 or above. A stop is an amount index or -1.
+int slider_off_stop(const GtaState::BodySlider &b)
+{
+    int z = 0;
+    while (z < b.count && b.amount[z] < 0) ++z;
+    return z;
+}
+int slider_stop_of(const GtaState::BodySlider &b, int amount_index)
+{
+    const int z = slider_off_stop(b);
+    return amount_index < 0 ? z : amount_index < z ? amount_index : amount_index + 1;
+}
+int slider_amount_of(const GtaState::BodySlider &b, int stop)
+{
+    const int z = slider_off_stop(b);
+    return stop == z ? -1 : stop < z ? stop : stop - 1;
+}
+
+int slider_shown(const GtaState &s, const GtaEdits &e, int who, int k)
+{
+    const int pick = e.shape_pick[who][k];
+    return pick ? pick - 2 : s.shape_now[who][k];
+}
+
+void step_slider(const Row &r, int dir)
+{
+    if (r.id != RowId::Shape || !r.enabled)
+    {
+        play(Cue::CannotMove);
+        return;
+    }
+    const int who = r.index / kSliders, k = r.index % kSliders;
+    const GtaState::BodySlider &b = g.gta.sliders[k];
+    const int stop = slider_stop_of(b, slider_shown(g.gta, g.edits, who, k)) + dir;
+    if (stop < 0 || stop > b.count)
+    {
+        play(Cue::CannotMove);
+        return;
+    }
+    const int a = slider_amount_of(b, stop);
+    g.edits.shape_pick[who][k] = a == g.gta.shape_now[who][k] ? 0 : static_cast<signed char>(a + 2);
+    play(Cue::Move);
+}
+
+void slider_track(Surface &s, const Row &r, float right, float cy, bool focused)
+{
+    const int who = r.index / kSliders, k = r.index % kSliders;
+    const GtaState::BodySlider &b = g.gta.sliders[k];
+    const float x0 = right - kSliderTrackW, w = kSliderTrackW;
+    const float t = b.count ? static_cast<float>(slider_stop_of(b, slider_shown(g.gta, g.edits, who, k))) / b.count : 0.0f;
+    const float t0 = b.count ? static_cast<float>(slider_off_stop(b)) / b.count : 0.0f;
+    const float alpha = r.enabled ? 1.0f : 0.4f;
+    fill_round_rect(s, x0, cy - 2.0f, w, 4.0f, 2.0f, A(with_alpha(rgb(255, 255, 255), 0.22f * alpha)));
+    const float a = x0 + w * (t < t0 ? t : t0), z = x0 + w * (t < t0 ? t0 : t);
+    if (z - a > 0.5f)
+    {
+        fill_round_rect(s, a, cy - 2.0f, z - a, 4.0f, 2.0f, A(with_alpha(rgb(255, 255, 255), 0.85f * alpha)));
+    }
+    fill_rect(s, x0 + w * t0 - 1.0f, cy - 7.0f, 2.0f, 14.0f, A(with_alpha(rgb(255, 255, 255), 0.35f * alpha)));
+    fill_circle(s, x0 + w * t, cy, focused ? 11.0f : 9.0f, A(with_alpha(rgb(255, 255, 255), alpha)));
+    const Color vc = !r.enabled ? theme::kDisabled : r.edited ? theme::kText : theme::kValue;
+    const float vw = draw_text_right(s, theme::kValueWeight, theme::kValueSize, x0 - 28.0f, cy + 9.0f, r.value, A(vc));
+    if (r.edited)
+    {
+        fill_circle(s, x0 - 28.0f - vw - 16.0f, cy, 4.0f, A(rgb(120, 180, 255)));
+    }
 }
 
 void build_editor_rows()
@@ -2688,6 +3226,15 @@ void build_editor_rows()
         count_value(v, rem, " to take out");
         at = append_uint(v.desc, v.desc + sizeof v.desc, static_cast<unsigned long long>(s.gar_vehicle_count));
         append_text(at, v.desc + sizeof v.desc, " vehicles in this save. Switch one off to take it out. Experimental.");
+        if (gar_cat(s))
+        {
+            int mods = 0;
+            for (int i = 0; i < s.gar_vehicle_count; ++i) mods += gar_mod_changes(s, e, i);
+            Row &m = add_row(RowKind::Open, RowId::GarMods, 0, "Mod a Car");
+            m.edited = mods > 0;
+            count_value(m, mods, mods == 1 ? " change" : " changes");
+            copy_text(m.desc, sizeof m.desc, "Change a parked car's parts and paint finish, the way the mod shop does. Experimental.");
+        }
         add_row(RowKind::Header, RowId::None, 0, "Experimental").enabled = false;
         Row &n = add_row(RowKind::Info, RowId::None, 0, "Load the edited save from Load Game");
         copy_text(n.desc, sizeof n.desc, "Cars and properties follow the game's own records, but not every car has been tried on a PS5.");
@@ -2866,6 +3413,60 @@ void build_editor_rows()
         n.enabled = false;
         return;
     }
+    case Category::BodyShape:
+    {
+        if (!s.looks_ok || !s.slider_count)
+        {
+            Row &r = add_row(RowKind::Info, RowId::None, 0, "Body shape needs the latest Flan Saves payload");
+            copy_text(r.desc, sizeof r.desc, "Load the latest Flan Saves payload to change Lucia's and Jason's bodies.");
+            r.enabled = false;
+            return;
+        }
+        const char *names[2] = {"Lucia", "Jason"};
+        for (int who = 0; who < 2; ++who)
+        {
+            const GtaState::LookNow &l = s.looks[who];
+            add_row(RowKind::Header, RowId::None, 0, names[who]).enabled = false;
+            if (!l.known || l.problem[0])
+            {
+                Row &r = add_row(RowKind::Info, RowId::None, who, "The body can't be changed in this save");
+                copy_text(r.desc, sizeof r.desc,
+                          same_text(l.problem, "no_look") ? "No look record holds a face for this character yet."
+                                                         : "Its look records aren't laid out the way the game writes them, so they are left alone.");
+                r.enabled = false;
+                continue;
+            }
+            if (e.look_restore[who])
+            {
+                Row &r = add_row(RowKind::Info, RowId::None, who, "The own look goes back first");
+                copy_text(r.desc, sizeof r.desc, "Save the look put back under Character Looks, then change the body here.");
+                r.enabled = false;
+                continue;
+            }
+            const bool reset = e.shape_reset[who] && !e.look_set[who];
+            if ((s.shape_any[who] || e.shape_reset[who]) && !e.look_set[who])
+            {
+                Row &o = add_row(RowKind::Toggle, RowId::ShapeReset, who, "Take Out Every Slider");
+                o.on = o.edited = reset;
+                copy_text(o.desc, sizeof o.desc, "The body goes back to the build the game gives the character. Everything else stays.");
+            }
+            for (int k = 0; k < s.slider_count; ++k)
+            {
+                const GtaState::BodySlider &b = s.sliders[k];
+                Row &r = add_row(RowKind::Slider, RowId::Shape, who * kSliders + k, b.name);
+                const int at = reset ? -1 : slider_shown(s, e, who, k);
+                fmt_amount(r.value, sizeof r.value, at < 0 ? 0 : b.amount[at], at < 0);
+                r.edited = !reset && shape_changes(s, e, who, k);
+                r.enabled = !reset;
+                copy_text(r.desc, sizeof r.desc, slider_help(b.name));
+            }
+        }
+        Row &n = add_row(RowKind::Info, RowId::None, 0, "Experimental");
+        copy_text(n.desc, sizeof n.desc,
+                  "Tested on PS5 by players. Each amount adds to the character's own build. Keep a backup of your save.");
+        n.enabled = false;
+        return;
+    }
     case Category::Stats:
     {
         Row &m = add_row(RowKind::Toggle, RowId::MaxStats, 0, "Max All Stats");
@@ -3010,7 +3611,11 @@ void build_editor_rows()
         const int minute = e.time_set ? e.minute : s.minute;
         t.edited = e.time_set && (e.hour != s.hour || e.minute != s.minute);
         fmt_time(t.value, sizeof t.value, hour, minute);
-        copy_text(t.desc, sizeof t.desc, "Change the in-game clock. The date stays the same.");
+        copy_text(t.desc, sizeof t.desc, "Change the in-game clock.");
+        Row &dl = add_row(RowKind::Choice, RowId::Days, 0, "Days Later");
+        dl.edited = e.days > 0;
+        fmt_days(dl.value, sizeof dl.value, e.days);
+        copy_text(dl.desc, sizeof dl.desc, "Move the date forward, as when a character sleeps. Cooldowns and store restocks run out.");
         if (s.map_ok)
         {
             add_row(RowKind::Header, RowId::None, 0, "Map").enabled = false;
@@ -3194,6 +3799,7 @@ const char *category_name(Category c)
     case Category::Body: return "Skills and Body";
     case Category::Items: return "Weapons and Items";
     case Category::Looks: return "Character Looks";
+    case Category::BodyShape: return "Body Shape";
     case Category::Wardrobe: return "Wardrobe";
     case Category::Garage: return "Garage";
     case Category::Completion: return "Completion";
@@ -3237,8 +3843,8 @@ void open_editor(bool editable)
     g.category_count = 0;
     if (editable && game && game->kind == GameKind::Gta6)
     {
-        const Category cats[] = {Category::Money, Category::Health, Category::Body, Category::Items, Category::Looks, Category::Wardrobe, Category::Garage, Category::Completion,
-                                 Category::Stats, Category::Cheats, Category::Time, Category::SaveData, Category::Backups};
+        const Category cats[] = {Category::Money, Category::Health, Category::Body, Category::Items, Category::Looks, Category::BodyShape, Category::Wardrobe, Category::Garage,
+                                 Category::Completion, Category::Stats, Category::Cheats, Category::Time, Category::SaveData, Category::Backups};
         for (Category c : cats)
         {
             g.categories[g.category_count++] = c;
@@ -3354,6 +3960,7 @@ void start_save()
                     "OK", nullptr, DialogAction::Dismiss);
         return;
     }
+    gar_cat_live(g.gta.gar_cat); // the worker reads the next mod catalogue into the other copy
     const bool ok = g.platform.submit && g.platform.submit(job);
     if (ok)
     {
@@ -3376,6 +3983,7 @@ void start_restore(int index)
     job.list_index = open_list_index();
     job.game = GameKind::Gta6;
     copy_text(job.snapshot_id, sizeof job.snapshot_id, g.snapshots.items[index].id);
+    gar_cat_live(g.gta.gar_cat); // the worker reads the next mod catalogue into the other copy
     const bool ok = g.platform.submit && g.platform.submit(job);
     if (ok)
     {
@@ -3587,9 +4195,32 @@ void commit_number()
 }
 
 extern bool g_choice_leave;
+int g_choice_days = 0; // 1: the dropdown is Days Later's
+const int kDayChoices[] = {0, 1, 2, 3, 5, 7, 14, 30};
+
+void open_days_choice(float anchor_y)
+{
+    g_choice_leave = false;
+    g_choice_days = 1;
+    g.choice_count = 0;
+    g.choice_current = 0;
+    for (int i = 0; i < static_cast<int>(sizeof kDayChoices / sizeof kDayChoices[0]); ++i)
+    {
+        fmt_days(g.choice_labels[g.choice_count], sizeof g.choice_labels[g.choice_count], kDayChoices[i]);
+        if (kDayChoices[i] == g.edits.days) g.choice_current = g.choice_count;
+        ++g.choice_count;
+    }
+    g.choice_focus = g.choice_current;
+    g.choice_anchor_y = anchor_y;
+    g.modal = Modal::Choice;
+    g.modal_t = 0.0f;
+    play(Cue::OpenMenu);
+}
+
 void open_time_choice(float anchor_y)
 {
     g_choice_leave = false;
+    g_choice_days = 0;
     const int hour = g.edits.time_set ? g.edits.hour : g.gta.hour;
     const int minute = g.edits.time_set ? g.edits.minute : g.gta.minute;
     g.choice_count = 0;
@@ -3673,7 +4304,15 @@ void commit_choice()
     if (g_choice_leave)
     {
         g_choice_leave = false;
+        g_choice_days = 0;
         g.edits.map_leave1 = g.choice_focus;
+        return;
+    }
+    if (g_choice_days)
+    {
+        g_choice_days = 0;
+        if (g.choice_focus >= 0 && g.choice_focus < static_cast<int>(sizeof kDayChoices / sizeof kDayChoices[0]))
+            g.edits.days = kDayChoices[g.choice_focus];
         return;
     }
     if (g.choice_focus == 0)
@@ -3913,6 +4552,9 @@ void activate_row(int index)
     case RowId::Time:
         open_time_choice(row_center_y(index));
         return;
+    case RowId::Days:
+        open_days_choice(row_center_y(index));
+        return;
     case RowId::MapReveal:
         g.edits.map_reveal = !g.edits.map_reveal;
         if (g.edits.map_reveal && g.edits.map_leave1 == 0 && g.gta.leave_default >= 0)
@@ -3994,6 +4636,10 @@ void activate_row(int index)
     case RowId::CmpPart:
         g.edits.cmp_part[r.index] = !g.edits.cmp_part[r.index];
         break;
+    case RowId::GarMods:
+        play(Cue::OpenMenu);
+        open_car_list();
+        return;
     case RowId::GarVehicles:
     case RowId::GarAdd:
     case RowId::GarProps:
@@ -4050,6 +4696,7 @@ void activate_row(int index)
         if (f.type == GenType::Enum)
         {
             g_choice_leave = false;
+            g_choice_days = 0;
             g_choice_field = r.index;
             g.choice_count = f.option_count < 8 ? f.option_count : 8;
             const char *cur = g.gen_edits.set[r.index] ? g.gen_edits.text[r.index] : f.text;
@@ -4099,6 +4746,18 @@ void activate_row(int index)
         }
         break;
     }
+    case RowId::ShapeReset:
+        g.edits.shape_reset[r.index] = !g.edits.shape_reset[r.index];
+        break;
+    case RowId::Shape:
+        if (!g.edits.shape_pick[r.index / kSliders][r.index % kSliders])
+        {
+            play(Cue::CannotMove);
+            return;
+        }
+        g.edits.shape_pick[r.index / kSliders][r.index % kSliders] = 0;
+        play(Cue::Back);
+        return;
     case RowId::MaxStats:
         g.edits.max_stats = !g.edits.max_stats;
         break;
@@ -4227,6 +4886,7 @@ void input_choice(unsigned p)
     if (p & kBtnCircle)
     {
         g_choice_leave = false;
+        g_choice_days = 0;
     }
     if ((p & kBtnUp) && g.choice_focus > 0)
     {
@@ -4293,6 +4953,7 @@ void options_menu(ChoiceMode mode)
     g_choice_mode = mode;
     g_choice_field = -1;
     g_choice_leave = false;
+    g_choice_days = 0;
     g.choice_current = -1;
     g.choice_focus = 0;
     g.choice_anchor_y = g.home_pane >= 0 ? row_center_y(g.home_pane) : 400.0f;
@@ -4339,22 +5000,63 @@ void open_account_menu()
     options_menu(ChoiceMode::Account);
 }
 
+// the store region of a Title ID from titles.pak, 0 when the list hasn't got it
+char region_of(const char *tid)
+{
+    TitleInfo t;
+    return title_info(tid, &t) ? t.region : 0;
+}
+
+// Change Region: every other region's copy of the game (titles.pak), by region; the Title ID only where two copies
+// share a region or the list doesn't know it
 void open_region_menu(const SaveEntry &e)
 {
     static const char *const kGta[] = {"PPSA01547", "PPSA29660", "PPSA38500"};
+    char reg[16] = {0};
     int n = 0;
     auto add = [&](const char *tid) {
-        if (n >= 10 || same_text(tid, e.title_id)) return;
+        if (n >= 15 || same_text(tid, e.title_id)) return;
         for (int k = 0; k < n; ++k) if (same_text(g_region_tids[k], tid)) return;
-        copy_text(g_region_tids[n++], 16, tid);
+        copy_text(g_region_tids[n], 16, tid);
+        reg[n++] = region_of(tid);
     };
+    TitleInfo copies[15];
+    const int nc = title_copies(e.title_id, copies, 15);
+    for (int i = 0; i < nc; ++i) add(copies[i].tid);
     if (game_kind(e.title_id) == GameKind::Gta6)
         for (const char *t : kGta) add(t);
     // other Title IDs on the console with the same game name
     for (int i = 0; i < g.saves.count; ++i)
         if (e.title_name[0] && same_text(g.saves.items[i].title_name, e.title_name)) add(g.saves.items[i].title_id);
+    // by region, the Americas first
+    static const char kOrder[] = "WUEAJHK";
+    for (int i = 1; i < n; ++i)
+        for (int j = i; j > 0; --j)
+        {
+            auto rank = [&](char r) { for (int q = 0; kOrder[q]; ++q) if (kOrder[q] == r) return q; return 9; };
+            if (rank(reg[j]) >= rank(reg[j - 1])) break;
+            char t[16];
+            copy_text(t, 16, g_region_tids[j]);
+            copy_text(g_region_tids[j], 16, g_region_tids[j - 1]);
+            copy_text(g_region_tids[j - 1], 16, t);
+            const char r = reg[j];
+            reg[j] = reg[j - 1];
+            reg[j - 1] = r;
+        }
     g.choice_count = 0;
-    for (int k = 0; k < n; ++k) copy_text(g.choice_labels[g.choice_count++], 48, g_region_tids[k]);
+    for (int k = 0; k < n; ++k)
+    {
+        char *label = g.choice_labels[g.choice_count++];
+        if (!reg[k])
+        {
+            copy_text(label, 48, g_region_tids[k]);
+            continue;
+        }
+        bool shared = reg[k] == region_of(e.title_id);     // the save's own copy is from there too
+        for (int q = 0; q < n; ++q) shared = shared || (q != k && reg[q] == reg[k]);
+        char *at = append_text(label, label + 48, region_label(reg[k]));
+        if (shared) append_text(append_text(at, label + 48, "  \xC2\xB7  "), label + 48, g_region_tids[k]);
+    }
     copy_text(g.choice_labels[g.choice_count++], 48, "Enter a Title ID\xE2\x80\xA6");
     options_menu(ChoiceMode::Region);
 }
@@ -4366,24 +5068,31 @@ void confirm_transfer(const SaveEntry &e)
     char *end = text + sizeof text;
     if (g_pending.tid[0])
     {
-        at = append_text(at, end, "A copy of this save is installed under Title ID ");
+        const char r = region_of(g_pending.tid);
+        at = append_text(at, end, "A copy of this save is installed for the ");
+        if (r) at = append_text(append_text(at, end, region_label(r)), end, " copy of the game (");
+        else at = append_text(at, end, "copy of the game with Title ID ");
         at = append_text(at, end, g_pending.tid);
-        at = append_text(at, end, ", for the same user. Play that copy of the game to load it.");
+        at = append_text(at, end, r ? "), for the same user. Play that copy of the game to load it."
+                                    : ", for the same user. Play that copy of the game to load it.");
     }
     else
     {
-        at = append_text(at, end, "A copy of this save is signed for ");
         if (g_pending.aid[0])
         {
-            at = append_text(append_text(at, end, "Account ID 0x"), end, g_pending.aid);
+            // not a user on this console: the copy goes to the USB drive (PS5/FLAN-SAVES)
+            at = append_text(append_text(at, end, "A copy of this save signed for Account ID 0x"), end, g_pending.aid);
+            at = append_text(at, end, " is written to the USB drive, in PS5/FLAN-SAVES. Install it on that account's console. "
+                                      "This save stays as it is.");
+            open_dialog("Copy to Account?", text, "Copy", "Cancel", DialogAction::Transfer);
+            g_modal_reopened = true;
+            return;
         }
-        else
-        {
-            const char *name = g_pending.uid;
-            for (int i = 0; i < g_users.count; ++i)
-                if (same_text(g_users.items[i].id, g_pending.uid)) name = g_users.items[i].name;
-            at = append_text(at, end, name);
-        }
+        at = append_text(at, end, "A copy of this save is signed for ");
+        const char *name = g_pending.uid;
+        for (int i = 0; i < g_users.count; ++i)
+            if (same_text(g_users.items[i].id, g_pending.uid)) name = g_users.items[i].name;
+        at = append_text(at, end, name);
         at = append_text(at, end, " and installed for that user.");
     }
     append_text(at, end, " A save already there with the same name is kept as a backup first.");
@@ -4696,6 +5405,12 @@ void input_main(unsigned p)
         if (p & kBtnCross)
         {
             activate_row(pane_index());
+        }
+        if ((p & (kBtnLeft | kBtnRight)) && pane_index() >= 0 && pane_index() < g.row_count &&
+            g.rows[pane_index()].kind == RowKind::Slider)
+        {
+            step_slider(g.rows[pane_index()], (p & kBtnRight) ? 1 : -1);
+            p &= ~(kBtnLeft | kBtnRight);
         }
         if ((p & (kBtnLeft | kBtnCircle)) && nav_count() > 0)
         {
@@ -5052,6 +5767,10 @@ void draw_rows(Surface &s)
         {
             label_room -= theme::kToggleW + 20.0f;
         }
+        if (r.kind == RowKind::Slider)
+        {
+            label_room -= kSliderTrackW + 40.0f;
+        }
         if (r.value[0])
         {
             label_room -= text_width(theme::kValueWeight, theme::kValueSize, r.value) + 40.0f;
@@ -5080,6 +5799,10 @@ void draw_rows(Surface &s)
         if (r.kind == RowKind::Toggle)
         {
             toggle(s, X(theme::kPaneRight) - 2.0f, control_y, g.knob[i] < 0 ? (r.on ? 1.0f : 0.0f) : g.knob[i], r.enabled);
+        }
+        else if (r.kind == RowKind::Slider)
+        {
+            slider_track(s, r, X(theme::kPaneRight) - 2.0f, top + theme::kRowBaseline - 9.0f, focused);
         }
         else if (r.value[0])
         {
@@ -5512,7 +6235,12 @@ void editor_input(unsigned pressed)
     case Modal::None:
         if (picker_is_open())
         {
-            picker_input(pressed);
+            if (picker_input(pressed) && g_mod_open >= 0)
+            {
+                const int v = g_mod_open;
+                g_mod_open = -1;
+                open_car_mods(v);
+            }
             return;
         }
         if (looks_is_open())

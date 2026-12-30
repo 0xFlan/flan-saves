@@ -1,0 +1,32 @@
+cars.pak: the vehicle pictures from Save Garage by NotHGM (https://github.com/NotHGM/save-garage), its
+ui/art/vehicles, converted to JPEG by save-editor/tools/make_carpics.py. Included with Save Garage's author's
+permission.
+
+From Save Garage's NOTICE: the weapon and vehicle pictures in ui/art/weapons and ui/art/vehicles are (c) Rockstar
+Games / Take-Two Interactive. They are used in a fan-made tool and are not covered by the GPL. Flan Saves is not made,
+approved or endorsed by Rockstar Games or Take-Two Interactive.
+
+titles.pak: every PS4 and PS5 Title ID with its game's name, store region and concept, from PlayStation-Titles by
+andshrew (https://github.com/andshrew/PlayStation-Titles), converted by save-editor/tools/make_titles.py. Its licence:
+
+MIT License
+
+Copyright (c) 2022 andshrew
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

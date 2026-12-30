@@ -3561,3 +3561,48 @@ int g6_consumables_inspect(const gjsav_t *j, gj_buf *out, char *err, size_t err_
     (void)j; (void)out; return fail(err, err_sz, "not_offered: consumable rows are not ported yet");
 }
 
+
+/* ---- for rangerewards.py (gta6_completion.c): who holds an award, and awards given to the character in play ---- */
+
+/* rangerewards._given: who[k] = 0 Lucia, 1 Jason (the first that holds ids[k] in its AwardIds) or -1. A character
+ * without AwardIds: range_rewards_layout; AwardIds not as the game writes them: guns_layout. */
+int g6_wpn_awards_held(gjsav_t *j, const uint32_t *ids, int n, int *who, char *err, size_t err_sz) {
+    const uint8_t *t;
+    size_t tn, si;
+    if (g6_section(j, SEC_INV, &t, &tn, &si, err, err_sz) < 0) return -1;
+    wsec_t s;
+    if (wsec_read(t, tn, &s, err, err_sz) < 0) { wsec_free(&s); return -1; }
+    for (int k = 0; k < n; k++) who[k] = -1;
+    int rc = 0;
+    for (int w = 0; w < 2 && !rc; w++) {
+        u32vec v = {0};
+        int r = award_ids(&s.inv[w], &v);
+        if (r == 1) rc = fail(err, err_sz, "range_rewards_layout");
+        else if (r < 0) rc = fail(err, err_sz, "guns_layout");
+        for (size_t i = 0; !rc && i < v.n; i++)
+            for (int k = 0; k < n; k++) if (ids[k] == v.v[i] && who[k] < 0) who[k] = w;
+        free(v.v);
+    }
+    wsec_free(&s);
+    return rc;
+}
+
+/* guns._active_character + _write_kits with only awards: each appended with a count of 1 to the AwardIds of the
+ * character the save was made as (*who_out). range_character when the save doesn't say who. */
+int g6_wpn_give_awards(gjsav_t *j, const uint32_t *awards, int n, int *who_out, char *err, size_t err_sz) {
+    wpn_init();
+    int who;
+    if (active_character(j, &who) < 0) return fail(err, err_sz, "range_character");
+    *who_out = who;
+    kitplan_t plans[2];
+    memset(plans, 0, sizeof plans);
+    for (int k = 0; k < n; k++) VPUSH(plans[who].awards, awards[k]);
+    i64vec uneq[2] = {{0}, {0}};
+    int changed = 0;
+    int rc = write_kits(j, plans, 1 << who, uneq, &changed, err, err_sz);
+    kitplan_free(&plans[0]);
+    kitplan_free(&plans[1]);
+    free(uneq[0].v);
+    free(uneq[1].v);
+    return rc;
+}

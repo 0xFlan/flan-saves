@@ -457,10 +457,26 @@ const CmpPart kCmpPart[kCmpParts] = {
      "shopIntros", "{\"experimental\":true,\"mark\":\"all\"}", nullptr, nullptr, nullptr},
     {{"Bring Back Street Encounters", "The Dumpster Lawyer and the VR guy at Key Lento can come up again (their cooldowns reset).", true},
      "encounters", "{\"experimental\":true,\"families\":[\"3a4319f1\",\"8cb946ac\"]}", nullptr, nullptr, nullptr},
+    {{"Style Magazines and Posters", "Every style and tattoo magazine and both playlist posters marked as scanned. Their looks and tattoos are unlocked in the shops for sale.", true},
+     "styleScans", "{\"experimental\":true,\"sets\":[\"hairjason\",\"beards\",\"hairlucia\",\"makeup\",\"tattoo001\",\"tattoo002\",\"tattoo003\",\"tattoo004\",\"tattoo005\",\"tattoo006\",\"tattoo007\",\"tattoo008\",\"tattoo009\",\"tattoo010\",\"tattoo011\",\"tattoo012\",\"tattoo013\",\"tattoo014\",\"tattoo015\",\"tattoo016\",\"tattoo017\",\"playlist_sniper\",\"playlist_vault\"]}", nullptr, nullptr, nullptr},
+    {{"Count Race Gold Medals Again", "The race challenge gold medal counter set back to the golds the challenges really hold, after it was set to 10 of 10 by hand.", true},
+     "raceTrials", "{\"experimental\":true,\"recount\":true}", nullptr, nullptr, nullptr},
+    {{"Win Every Track Race", "Every race of the tracks this save has raced at marked as won, with the counters and the map's results.", true},
+     "trackRaces", nullptr, nullptr, nullptr, nullptr},
+    {{"Restock Robbed Places", "Stores and places robbed in the last 14 days of game time fill up again. What was counted as robbed stays counted.", true},
+     "restock", "{\"experimental\":true,\"all\":true}", nullptr, nullptr, nullptr},
+    {{"Shooting Range Rewards", "The guns, finishes, wraps and tattoos won at the ranges. Courses below gold go to gold first.", true},
+     "rangeRewards", "{\"experimental\":true,\"give\":\"all\"}", nullptr, nullptr, nullptr},
     {{"Rig Every Cell Tower", "Hidden Charges: all three cell towers recorded as rigged for The Cartel Heist's finale.", true},
      "heistPrep", "{\"towers\":3}", nullptr, nullptr, nullptr},
     {{"Add Monty's Intel", "The Missing Link: Monty's intel recorded, as when he gives it up (a Story fix).", true},
      "heistPrep", "{\"intel\":true}", nullptr, nullptr, nullptr},
+    {{"Collectibles", "Magazines, cards, watches and the rest marked collected. Card and watch items themselves aren't given.", false},
+     "collectibles", "{\"categories\":\"all\",\"card_items\":\"skip\",\"watch_items\":\"skip\"}", nullptr, nullptr, nullptr},
+    {{"More Activities", "Races, shooting ranges, drones, pool, mini golf and more brought to their totals. Experimental: some lines aren't tested.", true},
+     "activities2", "{\"lines\":\"all\",\"unverified_ok\":true}", nullptr, nullptr, nullptr},
+    {{"Gang Hideouts Counter", "The gang hideouts line read as complete. Experimental: the hideouts themselves stay as they are.", true},
+     "gangs", "{\"counter_only\":true}", nullptr, nullptr, nullptr},
 };
 
 int count_text(const char *at, const char *end, const char *needle)
@@ -472,6 +488,205 @@ int count_text(const char *at, const char *end, const char *needle)
 } // namespace
 
 const CmpPartInfo &cmp_part_info(int i) { return kCmpPart[i].info; }
+
+// ---- the garage's mod catalogue (inspect garage.mods, garage.paintFinishes) ----
+GarModCat g_cats[2];
+int g_cat_live_index = -1;
+
+void gar_cat_live(int index) { g_cat_live_index = index; }
+const GarModCat *gar_cat(const GtaState &state) { return state.gar_ok && state.gar_cat >= 0 && state.gar_cat < 2 ? &g_cats[state.gar_cat] : nullptr; }
+
+const char *gar_part_name(const GarModCat &c, unsigned word, bool group)
+{
+    for (int i = 0; i < c.name_count; ++i)
+    {
+        if (c.name_word[i] != word) continue;
+        const int at = group ? c.group_at[i] : c.name_at[i];
+        return at >= 0 ? c.pool + at : nullptr;
+    }
+    return nullptr;
+}
+
+namespace
+{
+unsigned long long parse_hex_n(const char *text, int n)
+{
+    unsigned long long v = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        const char c = text[i];
+        const int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+        if (d < 0) break;
+        v = (v << 4) | static_cast<unsigned long long>(d);
+    }
+    return v;
+}
+
+// a JSON string at p (its opening quote) into out, the escapes the engine writes undone; returns past the closing quote
+const char *cat_string(const char *p, const char *end, char *out, int cap)
+{
+    int n = 0;
+    if (p >= end || *p != '"') { if (cap) out[0] = '\0'; return nullptr; }
+    for (++p; p < end && *p != '"'; ++p)
+    {
+        char c = *p;
+        if (c == '\\' && p + 1 < end)
+        {
+            ++p;
+            c = *p == 'n' ? ' ' : *p == 't' ? ' ' : *p;
+            if (*p == 'u' && p + 4 < end)
+            {
+                const unsigned u = static_cast<unsigned>(parse_hex_n(p + 1, 4));
+                p += 4;
+                if (u < 0x80) c = static_cast<char>(u);
+                else if (u < 0x800)
+                {
+                    if (n + 2 < cap) { out[n++] = static_cast<char>(0xC0 | (u >> 6)); out[n++] = static_cast<char>(0x80 | (u & 0x3F)); }
+                    continue;
+                }
+                else
+                {
+                    if (n + 3 < cap)
+                    {
+                        out[n++] = static_cast<char>(0xE0 | (u >> 12));
+                        out[n++] = static_cast<char>(0x80 | ((u >> 6) & 0x3F));
+                        out[n++] = static_cast<char>(0x80 | (u & 0x3F));
+                    }
+                    continue;
+                }
+            }
+        }
+        if (n + 1 < cap) out[n++] = c;
+    }
+    if (cap) out[n] = '\0';
+    return p < end ? p + 1 : nullptr;
+}
+
+// the "xxxxxxxx" words of the array at p (its '['), appended to word[]; returns the count (-1 when the pool is full)
+int cat_words(GarModCat &c, const char *p, const char *end)
+{
+    int n = 0;
+    for (++p; p < end && *p != ']'; ++p)
+    {
+        if (*p != '"') continue;
+        if (c.word_count >= kCatWords) return -1;
+        c.word[c.word_count++] = static_cast<unsigned>(parse_hex(p + 1));
+        ++n;
+        p += 9;
+    }
+    return n;
+}
+
+int cat_pool(GarModCat &c, const char *p, const char *end)
+{
+    if (c.pool_used >= static_cast<int>(sizeof c.pool) - 64) return -1;
+    const int at = c.pool_used;
+    char tmp[256];
+    if (!cat_string(p, end, tmp, sizeof tmp)) return -1;
+    const int len = static_cast<int>(text_length(tmp));
+    for (int i = 0; i <= len; ++i) c.pool[at + i] = tmp[i];
+    c.pool_used += len + 1;
+    return at;
+}
+
+void parse_mod_catalogue(const char *gar, const char *gend, GarModCat &c)
+{
+    c.slot_count = c.model_count = c.ms_count = c.word_count = c.name_count = c.pool_used = c.fin_count = 0;
+    const char *mc = find_text(gar, gend, "\"mods\":{\"experimental\"");
+    if (!mc) return;
+    const char *mo = find_text(mc, gend, "],\"models\":{");
+    const char *na = mo ? find_text(mo, gend, "},\"names\":{") : nullptr;
+    const char *gr = na ? find_text(na, gend, "},\"groups\":{") : nullptr;
+    const char *pf = gr ? find_text(gr, gend, "\"paintFinishes\":{") : nullptr;
+    if (!pf) return;
+    for (const char *p = find_text(mc, mo, "{\"slot\":\""); p && c.slot_count < kCatSlots; p = find_text(p + 1, mo, "{\"slot\":\""))
+    {
+        cat_string(p + 8, mo, c.slot_name[c.slot_count], sizeof c.slot_name[0]);
+        const char *close = find_text(p, mo + 1, "}");
+        if (!close) break;
+        read_string(p, close, "\"label\":", c.slot_label[c.slot_count], sizeof c.slot_label[0]);
+        c.slot_new[c.slot_count] = find_text(p, close, "\"new\":true") != nullptr;
+        ++c.slot_count;
+    }
+    // models: {"<model>":[{"slot","hash","label","stock":[..],"options":[..],"nullable","new","model3d"},..],..}
+    for (const char *p = mo + 12; p && p < na && c.model_count < kCatModels;)
+    {
+        p = find_text(p, na, "\"");
+        if (!p || p + 11 > na || p[9] != '"' || p[10] != ':') break;
+        const char *list_end = find_text(p, na + 1, "}]");
+        if (!list_end) break;
+        const int m = c.model_count;
+        c.model[m] = static_cast<unsigned>(parse_hex(p + 1));
+        c.model_first[m] = c.ms_count;
+        c.model_slots[m] = 0;
+        for (const char *o = find_text(p, list_end + 1, "{\"slot\":\""); o && o < list_end && c.ms_count < kCatModelSlots;
+             o = find_text(o + 1, list_end + 1, "{\"slot\":\""))
+        {
+            const char *close = find_text(o, list_end + 2, "\"model3d\":");
+            close = close ? find_text(close, list_end + 2, "}") : nullptr;
+            if (!close) break;
+            char name[32];
+            cat_string(o + 8, close, name, sizeof name);
+            int si = -1;
+            for (int k = 0; k < c.slot_count && si < 0; ++k) if (same_text(c.slot_name[k], name)) si = k;
+            const char *st = find_text(o, close, "\"stock\":[");
+            const char *op = find_text(o, close, "\"options\":[");
+            if (si < 0 || !st || !op || c.model_slots[m] >= kCarSlots) { o = close; continue; }
+            GarModCat::ModelSlot &ms = c.ms[c.ms_count];
+            ms.slot = static_cast<short>(si);
+            ms.nullable = find_text(o, close, "\"nullable\":true") != nullptr;
+            ms.stock_first = c.word_count;
+            ms.stock_count = cat_words(c, st + 8, close);
+            ms.first = c.word_count;
+            ms.count = cat_words(c, op + 10, close);
+            if (ms.stock_count < 0 || ms.count < 0) return;
+            ++c.ms_count;
+            ++c.model_slots[m];
+            o = close;
+        }
+        ++c.model_count;
+        p = list_end + 2;
+    }
+    // names and groups: {"<word>":"text",..}
+    for (const char *p = find_text(na + 11, gr, "\""); p && p < gr && c.name_count < kCatNames; p = find_text(p, gr, "\""))
+    {
+        if (p + 11 > gr || p[9] != '"' || p[10] != ':') break;
+        c.name_word[c.name_count] = static_cast<unsigned>(parse_hex(p + 1));
+        c.group_at[c.name_count] = -1;
+        c.name_at[c.name_count] = cat_pool(c, p + 11, gr);
+        if (c.name_at[c.name_count] < 0) break;
+        ++c.name_count;
+        p = find_text(p + 12, gr, "\",\"");
+        if (!p) break;
+        ++p;
+    }
+    for (const char *p = find_text(gr + 12, pf, "\""); p && p < pf; p = find_text(p, pf, "\""))
+    {
+        if (p + 11 > pf || p[9] != '"' || p[10] != ':') break;
+        const unsigned w = static_cast<unsigned>(parse_hex(p + 1));
+        for (int i = 0; i < c.name_count; ++i)
+            if (c.name_word[i] == w) { c.group_at[i] = cat_pool(c, p + 11, pf); break; }
+        p = find_text(p + 12, pf, "\",\"");
+        if (!p) break;
+        ++p;
+    }
+    const char *pe = find_text(pf, gend, "]}]}");      // the last finish's parts, then the items list
+    for (const char *p = find_text(pf, pe, "{\"item\":\""); p && pe && c.fin_count < 64; p = find_text(p + 1, pe, "{\"item\":\""))
+    {
+        GarModCat::Finish &f = c.fin[c.fin_count];
+        f.item = static_cast<unsigned>(parse_hex(p + 9));
+        f.name[0] = '\0';
+        const char *nm = find_text(p, p + 40, "\"name\":\"");
+        if (nm) cat_string(nm + 7, pe, f.name, sizeof f.name);
+        const char *close = find_text(p, pe, "\"parts\":");
+        f.shift = close && find_text(p, close, "\"shift\":true") != nullptr;
+        f.flakes = close && find_text(p, close, "\"flakes\":true") != nullptr;
+        const char *film = close ? find_text(p, close, "\"film\":") : nullptr;
+        f.film = film ? parse_float(film + 7) : 0.0f;
+        ++c.fin_count;
+    }
+}
+} // namespace
 
 bool gta_parse_inspect(const char *body, int length, GtaState &g)
 {
@@ -506,7 +721,21 @@ bool gta_parse_inspect(const char *body, int length, GtaState &g)
             {
                 break;
             }
-            const char *close = find_text(at + 1, limit, "}");
+            // the item's own closing brace: a bank item holds a "tiers" list of objects, so skip nested ones
+            const char *close = nullptr;
+            int depth = 0;
+            for (const char *c = at; c < limit; ++c)
+            {
+                if (*c == '{')
+                {
+                    ++depth;
+                }
+                else if (*c == '}' && --depth == 0)
+                {
+                    close = c;
+                    break;
+                }
+            }
             if (!close)
             {
                 break;
@@ -625,6 +854,7 @@ bool gta_parse_inspect(const char *body, int length, GtaState &g)
             read_number_text(world, wl, "\"armourMax\":", armour_max, sizeof armour_max))
         {
             g.world_ok = true;
+            g.second = second;
             g.health = parse_float(health);
             g.health_max = parse_float(health_max);
             g.armour = parse_float(armour);
@@ -910,9 +1140,34 @@ bool gta_parse_inspect(const char *body, int length, GtaState &g)
     }
     // looks: {"characters":[{"key":"lucia","records":[..],"problem":null|"..","now":"own"|id|"mixed",...},..]}
     const char *looks = find_text(body, limit, "\"looks\":{\"characters\"");
+    g.slider_count = 0;
     if (looks)
     {
         g.looks_ok = true;
+        // sliders: [{"id":"<layer>","name":"..","opts":[[amount,"<kit>"],..]},..]
+        const char *sl = find_text(looks, limit, "\"sliders\":[{");
+        for (const char *p = sl ? find_text(sl, limit, "{\"id\":\"") : nullptr; p && g.slider_count < kSliders;
+             p = find_text(p + 1, limit, "{\"id\":\""))
+        {
+            const char *close = find_text(p, limit, "]]}");
+            if (!close) break;
+            GtaState::BodySlider &b = g.sliders[g.slider_count];
+            b = GtaState::BodySlider{};
+            b.id = static_cast<unsigned>(parse_hex(p + 7));
+            read_string(p, close, "\"name\":", b.name, sizeof b.name);
+            const char *o = find_text(p, close, "\"opts\":[");
+            for (const char *q = o ? find_text(o + 8, close + 2, "[") : nullptr; q && b.count < kSliderOpts; q = find_text(q + 1, close + 2, "["))
+            {
+                const char *k = find_text(q, close + 2, ",\"");
+                if (!k) break;
+                const float a = parse_float(q + 1);
+                b.amount[b.count] = static_cast<signed char>(a < 0 ? a * 10.0f - 0.5f : a * 10.0f + 0.5f);
+                b.kit[b.count] = static_cast<unsigned>(parse_hex(k + 2));
+                ++b.count;
+            }
+            if (b.id && b.count) ++g.slider_count;
+            p = close;
+        }
         const char *who_keys[2] = {"\"key\":\"lucia\"", "\"key\":\"jason\""};
         for (int who = 0; who < 2; ++who)
         {
@@ -936,6 +1191,21 @@ bool gta_parse_inspect(const char *body, int length, GtaState &g)
             }
             read_string(at, end, "\"now\":", l.now, sizeof l.now);
             l.cache_missing = find_text(at, end, "\"cacheMissing\":true") != nullptr;
+            // shape: {"<layer>":"<kit>",..} the save holds now, shapeAny
+            for (int k = 0; k < kSliders; ++k) g.shape_now[who][k] = -1;
+            g.shape_any[who] = find_text(at, end, "\"shapeAny\":true") != nullptr;
+            const char *sh = find_text(at, end, "\"shape\":{");
+            const char *she = sh ? find_text(sh, end, "}") : nullptr;
+            for (const char *q = sh ? find_text(sh + 8, she, "\"") : nullptr; q && she && q + 21 <= she; q = find_text(q + 21, she, "\""))
+            {
+                const unsigned layer = static_cast<unsigned>(parse_hex(q + 1)), kit = static_cast<unsigned>(parse_hex(q + 12));
+                for (int k = 0; k < g.slider_count; ++k)
+                {
+                    if (g.sliders[k].id != layer) continue;
+                    for (int a = 0; a < g.sliders[k].count; ++a)
+                        if (g.sliders[k].kit[a] == kit) g.shape_now[who][k] = static_cast<signed char>(a);
+                }
+            }
             g.own_copy_len[who] = 0;
             const char *own = find_text(at, end, "\"own\":{");
             if (own)
@@ -1131,6 +1401,70 @@ bool gta_parse_inspect(const char *body, int length, GtaState &g)
         {
             const CmpPart &cp = kCmpPart[i];
             g.cmp_done[i] = g.cmp_total[i] = -1;
+            if (same_text(cp.key, "trackRaces"))
+            {
+                // the tracks trackRaces reads as available and not done; hidden when there are none
+                g.cmp_tracks[0] = '\0';
+                const char *tr = find_text(cmp, cend, "\"trackRaces\":{");
+                const char *te = tr ? find_text(tr, cend, "]}]}") : nullptr;
+                char *at = g.cmp_tracks;
+                char *const lim = g.cmp_tracks + sizeof g.cmp_tracks;
+                for (const char *p = tr ? find_text(tr, te, "{\"id\":\"") : nullptr; p && te; p = find_text(p + 1, te, "{\"id\":\""))
+                {
+                    const char *id = p + sizeof("{\"id\":\"") - 1;
+                    const char *q = find_text(id, te, "\"");
+                    const char *av = find_text(id, te, "\"available\":true,\"done\":false");
+                    const char *nx = find_text(id, te, "{\"id\":\"");
+                    if (!q || !av || (nx && av > nx) || q - id > 40) continue;
+                    if (at + (q - id) + 4 >= lim) break;
+                    at = append_text(at, lim, at == g.cmp_tracks ? "\"" : ",\"");
+                    for (const char *c = id; c < q; ++c) *at++ = *c;
+                    *at = '\0';
+                    at = append_text(at, lim, "\"");
+                }
+                if (!g.cmp_tracks[0]) g.cmp_done[i] = -2;
+                continue;
+            }
+            if (same_text(cp.key, "raceTrials"))
+            {
+                // offered while the counter reads more golds than the challenges hold: raceTrials' counted > golds
+                const char *rt = find_text(cmp, cend, "\"raceTrials\":{");
+                int counted = -1, golds = -1;
+                if (!rt || !read_int_value(rt, cend, "\"counted\":", &counted) || !read_int_value(rt, cend, "\"golds\":", &golds) ||
+                    counted <= golds)
+                    g.cmp_done[i] = -2;
+                continue;
+            }
+            if (same_text(cp.key, "styleScans"))
+            {
+                // offered when every set can be written and one is still left: styleScans' "sets"
+                const char *ss = find_text(cmp, cend, "\"styleScans\":{\"sets\":[");
+                const char *se = ss ? find_text(ss, cend, "]}") : nullptr;
+                const char *na = ss ? find_text(ss, cend, "\"available\":false") : nullptr;
+                const char *nd = ss ? find_text(ss, cend, "\"done\":false") : nullptr;
+                if (!se || (na && na < se) || !nd || nd > se) g.cmp_done[i] = -2;
+                continue;
+            }
+            if (same_text(cp.key, "restock"))
+            {
+                // offered while a place robbed recently is still empty: restock's "recent" count
+                const char *rs = find_text(cmp, cend, "\"restock\":{");
+                const char *rn = rs ? find_text(rs, cend, "\"recent\":") : nullptr;
+                if (!rn || rn > find_text(rs, cend, "}") || rn[sizeof("\"recent\":") - 1] == '0') g.cmp_done[i] = -2;
+                continue;
+            }
+            if (same_text(cp.key, "rangeRewards"))
+            {
+                // offered while a reward is missing and the save can take them: rangeRewards' "missing" and "problem"
+                const char *rr = find_text(cmp, cend, "\"rangeRewards\":{");
+                const char *re = rr ? find_text(rr, cend, "\"problem\":") : nullptr;
+                int missing = 0, gold = 0;
+                if (!re || !read_int_value(rr, re, "\"missing\":", &missing) || !read_int_value(rr, re, "\"gold\":", &gold) ||
+                    missing <= 0 || !starts_with(re + sizeof("\"problem\":") - 1, "null"))
+                    g.cmp_done[i] = -2;
+                g.cmp_rr_gold = gold >= 42;
+                continue;
+            }
             if (same_text(cp.key, "heistPrep"))
             {
                 const bool towers = same_text(cp.choice, "{\"towers\":3}");
@@ -1178,6 +1512,7 @@ bool gta_parse_inspect(const char *body, int length, GtaState &g)
     //          "spots":[..],"properties":[{id,kind,label,owned,..}],"editionCars":[{model,owned}]}
     g.gar_ok = false;
     g.gar_vehicle_count = 0;
+    g.gar_cat = -1;
     g.gar_problem[0] = '\0';
     for (int i = 0; i < kGarMaxProps; ++i) g.gar_prop_owned[i] = g.gar_prop_known[i] = false;
     for (int i = 0; i < kGarMaxEditions; ++i) g.gar_edition_owned[i] = false;
@@ -1187,6 +1522,13 @@ bool gta_parse_inspect(const char *body, int length, GtaState &g)
         const char *gend = find_text(gar, limit, "\"wardrobe\":");
         if (!gend) gend = limit;
         g.gar_ok = true;
+        {
+            // the screen's copy stays as it is; this read fills the other one
+            const int target = g_cat_live_index == 0 ? 1 : 0;
+            parse_mod_catalogue(gar, gend, g_cats[target]);
+            if (g_cats[target].model_count) g.gar_cat = target;
+        }
+        const GarModCat *cat = gar_cat(g);
         const char *pr = find_text(gar, gend, "\"problem\":\"");
         const char *vh = find_text(gar, gend, "\"vehicles\":");
         if (pr && (!vh || pr < vh)) read_string(pr, gend, "\"problem\":", g.gar_problem, sizeof g.gar_problem);
@@ -1223,6 +1565,43 @@ bool gta_parse_inspect(const char *body, int length, GtaState &g)
             read_string(v, q + 1, "\"guid\":", guid, sizeof guid);
             gv.tracked = find_text(v, q + 1, "\"tracked\":true") != nullptr;
             gv.model = model[0] ? gar_find_model(static_cast<unsigned>(parse_hex(model))) : -1;
+            gv.key = key[0] ? static_cast<unsigned>(parse_hex(key)) : 0;
+            gv.cat_model = -1;
+            gv.mod_edit = find_text(v, q + 1, "\"modEdit\":true") != nullptr;
+            read_string(v, q + 1, "\"modWhy\":", gv.mod_why, sizeof gv.mod_why);
+            const char *pf = find_text(v, q + 1, "\"paintFinish\":{");
+            if (pf)
+            {
+                const char *pe = find_text(pf, q + 1, "}");
+                const char *it = find_text(pf, pe, "\"item\":\"");
+                gv.fin_item = it ? static_cast<unsigned>(parse_hex(it + 8)) : 0;
+                gv.fin_edit = find_text(pf, pe, "\"edit\":true") != nullptr;
+                read_string(pf, pe, "\"why\":", gv.fin_why, sizeof gv.fin_why);
+            }
+            if (cat && model[0])
+            {
+                const unsigned mh = static_cast<unsigned>(parse_hex(model));
+                for (int m = 0; m < cat->model_count && gv.cat_model < 0; ++m) if (cat->model[m] == mh) gv.cat_model = m;
+            }
+            const char *sl = find_text(v, q + 1, "\"slots\":{");
+            if (gv.cat_model >= 0 && sl && gv.mod_edit)
+            {
+                for (int k = 0; k < cat->model_slots[gv.cat_model]; ++k)
+                {
+                    const GarModCat::ModelSlot &ms = cat->ms[cat->model_first[gv.cat_model] + k];
+                    char needle[48];
+                    char *at = append_text(needle, needle + sizeof needle, "\"");
+                    at = append_text(at, needle + sizeof needle, cat->slot_name[ms.slot]);
+                    append_text(at, needle + sizeof needle, "\":{\"part\":");
+                    const char *ps = find_text(sl, q + 1, needle);
+                    if (!ps) continue;
+                    const char *pv = ps + text_length(needle);
+                    const char *pe = find_text(pv, q + 1, "}");
+                    gv.mod_has[k] = *pv == '"' ? 2 : 1;
+                    gv.mod_part[k] = *pv == '"' ? static_cast<unsigned>(parse_hex(pv + 1)) : 0;
+                    gv.mod_locked[k] = pe && find_text(pv, pe, "\"locked\":true") != nullptr;
+                }
+            }
             if (key[0]) copy_text(gv.ident, sizeof gv.ident, key);
             else if (guid[0])
             {
@@ -1402,6 +1781,10 @@ int gar_spots(const GtaState &state, const GtaEdits &e)
 
 bool gar_experimental(const GtaState &state, const GtaEdits &e)
 {
+    for (int v = 0; v < state.gar_vehicle_count; ++v)
+    {
+        if (gar_mod_changes(state, e, v)) return true;   // mods and paint finishes are experimental only
+    }
     for (int i = 0; i < gar_model_count(); ++i)
     {
         if (e.gar_add[i] && (gar_model(i).flags & kGarExperimental)) return true;
@@ -1587,6 +1970,63 @@ static bool named_changed(const GtaState &state, const GtaEdits &e, int i, int k
     return d > (state.named[i].v[k].is_float ? 0.0005 : 0.5);
 }
 
+// a body-slider pick that changes what the save holds (pick 1: the control's kit out, k + 2: amount k)
+bool shape_changes(const GtaState &state, const GtaEdits &e, int who, int k)
+{
+    const int p = e.shape_pick[who][k];
+    return p != 0 && p - 2 != state.shape_now[who][k];
+}
+
+int shape_edit_count(const GtaState &state, const GtaEdits &e, int who)
+{
+    if (e.look_restore[who]) return 0;
+    if (e.shape_reset[who]) return e.look_set[who] ? 0 : 1;
+    int n = 0;
+    for (int k = 0; k < state.slider_count; ++k) n += shape_changes(state, e, who, k);
+    return n;
+}
+
+char *append_shape(char *at, char *limit, const GtaState &state, const GtaEdits &e, int who)
+{
+    at = append_text(at, limit, "\"shape\":{");
+    bool first = true;
+    for (int k = 0; k < state.slider_count; ++k)
+    {
+        if (!shape_changes(state, e, who, k)) continue;
+        at = append_text(at, limit, first ? "\"" : ",\"");
+        first = false;
+        at = append_hex8(at, limit, state.sliders[k].id);
+        at = append_text(at, limit, "\":\"");
+        const int p = e.shape_pick[who][k];
+        if (p >= 2) at = append_hex8(at, limit, state.sliders[k].kit[p - 2]);
+        at = append_text(at, limit, "\"");
+    }
+    return append_text(at, limit, "}");
+}
+
+// a car's slot pick that changes what it has fitted
+bool mod_slot_changes(const GtaState &state, const GtaEdits &e, int v, int k)
+{
+    const GtaState::GarVehicle &gv = state.gar_vehicle[v];
+    const int set = e.mod_set[v][k];
+    if (!set || !gv.mod_edit || gv.cat_model < 0 || !gv.mod_has[k] || gv.mod_locked[k]) return false;
+    return set == 1 ? gv.mod_has[k] != 1 : !(gv.mod_has[k] == 2 && gv.mod_part[k] == e.mod_pick[v][k]);
+}
+
+bool fin_changes(const GtaState &state, const GtaEdits &e, int v)
+{
+    const GtaState::GarVehicle &gv = state.gar_vehicle[v];
+    return e.fin_pick[v] && gv.fin_edit && gv.key && e.fin_pick[v] != gv.fin_item;
+}
+
+int gar_mod_changes(const GtaState &state, const GtaEdits &e, int v)
+{
+    if (!state.gar_vehicle[v].key || e.gar_remove[v]) return 0;
+    int n = fin_changes(state, e, v);
+    for (int k = 0; k < kCarSlots; ++k) n += mod_slot_changes(state, e, v, k);
+    return n;
+}
+
 int gta_count_edits(const GtaState &state, const GtaEdits &e)
 {
     int n = 0;
@@ -1596,7 +2036,7 @@ int gta_count_edits(const GtaState &state, const GtaEdits &e)
     }
     n += e.health_set && state.world_ok && e.health != static_cast<int>(state.health + 0.5f);
     n += e.armour_full;
-    n += e.time_set && state.world_ok && (e.hour != state.hour || e.minute != state.minute);
+    n += state.world_ok && ((e.time_set && (e.hour != state.hour || e.minute != state.minute)) || e.days > 0);
     n += e.ammo_refill;
     for (int i = 0; i < state.ammo_count && !e.ammo_refill; ++i)
     {
@@ -1604,6 +2044,8 @@ int gta_count_edits(const GtaState &state, const GtaEdits &e)
     }
     n += e.consumables_all;
     n += (e.look_set[0] || e.look_restore[0]) + (e.look_set[1] || e.look_restore[1]);
+    n += shape_edit_count(state, e, 0) + shape_edit_count(state, e, 1);
+    for (int v = 0; v < state.gar_vehicle_count; ++v) n += gar_mod_changes(state, e, v);
     n += e.guns_finishes + e.guns_complete;
     for (int i = 0; i < kCmpParts && state.cmp_ok; ++i) n += e.cmp_part[i] && state.cmp_done[i] != -2;
     n += e.raw_count;
@@ -1936,10 +2378,31 @@ bool gta_build_apply(const GtaState &state, const GtaEdits &e, char *out, int ca
                     at = append_text(at, limit, tw ? (in ? "\"towers\":3,\"intel\":true}" : "\"towers\":3}") : "\"intel\":true}");
                     continue;
                 }
+                if (same_text(kCmpPart[i].key, "rangeRewards") && !state.cmp_rr_gold)
+                {
+                    // the rewards need every course at gold: the shooting ranges line first, unless More Activities runs
+                    bool more = false;
+                    for (int q = 0; q < kCmpParts; ++q)
+                        more |= e.cmp_part[q] && state.cmp_done[q] != -2 && same_text(kCmpPart[q].key, "activities2");
+                    if (!more)
+                    {
+                        at = append_text(at, limit, f ? "" : ",");
+                        at = append_text(at, limit, "\"activities2\":{\"lines\":[\"shootingranges\"],\"unverified_ok\":true}");
+                        f = false;
+                    }
+                }
                 at = append_text(at, limit, f ? "\"" : ",\"");
                 f = false;
                 at = append_text(at, limit, kCmpPart[i].key);
                 at = append_text(at, limit, "\":");
+                if (!kCmpPart[i].choice)
+                {
+                    // trackRaces: the tracks the save can take, read from the inspect
+                    at = append_text(at, limit, "{\"experimental\":true,\"tracks\":[");
+                    at = append_text(at, limit, state.cmp_tracks);
+                    at = append_text(at, limit, "]}");
+                    continue;
+                }
                 at = append_text(at, limit, kCmpPart[i].choice);
             }
             at = append_text(at, limit, "}");
@@ -1954,7 +2417,16 @@ bool gta_build_apply(const GtaState &state, const GtaEdits &e, char *out, int ca
         for (int i = 0; i < gar_edition_count(); ++i) eds += e.gar_edition_add[i] && !state.gar_edition_owned[i];
         for (int i = 0; i < state.gar_vehicle_count; ++i) rems += e.gar_remove[i] && state.gar_vehicle[i].ident[0];
         const int adds = gar_adds(state, e);
-        if (gives || eds || rems || adds)
+        int modded = 0, finished = 0;
+        for (int v = 0; v < state.gar_vehicle_count; ++v)
+        {
+            if (!state.gar_vehicle[v].key || e.gar_remove[v]) continue;
+            finished += fin_changes(state, e, v);
+            bool any = false;
+            for (int k = 0; k < kCarSlots; ++k) any |= mod_slot_changes(state, e, v, k);
+            modded += any;
+        }
+        if (gives || eds || rems || adds || modded || finished)
         {
             key("garage");
             at = append_text(at, limit, "{");
@@ -2015,6 +2487,62 @@ bool gta_build_apply(const GtaState &state, const GtaEdits &e, char *out, int ca
                     f = false;
                     at = append_text(at, limit, state.gar_vehicle[i].ident);
                     at = append_text(at, limit, "\"");
+                }
+                at = append_text(at, limit, "]");
+            }
+            const GarModCat *cat = gar_cat(state);
+            if (modded && cat)
+            {
+                // mods: [{"key":"<SaveKey>","set":{"<slot>":"<part>" or null}}]
+                open_key("mods");
+                at = append_text(at, limit, "[");
+                bool f = true;
+                for (int v = 0; v < state.gar_vehicle_count; ++v)
+                {
+                    const GtaState::GarVehicle &gv = state.gar_vehicle[v];
+                    if (!gv.key || e.gar_remove[v] || gv.cat_model < 0) continue;
+                    bool fs = true;
+                    for (int k = 0; k < cat->model_slots[gv.cat_model]; ++k)
+                    {
+                        if (!mod_slot_changes(state, e, v, k)) continue;
+                        if (fs)
+                        {
+                            at = append_text(at, limit, f ? "{\"key\":\"" : ",{\"key\":\"");
+                            at = append_hex8(at, limit, gv.key);
+                            at = append_text(at, limit, "\",\"set\":{");
+                            f = false;
+                        }
+                        at = append_text(at, limit, fs ? "\"" : ",\"");
+                        fs = false;
+                        at = append_text(at, limit, cat->slot_name[cat->ms[cat->model_first[gv.cat_model] + k].slot]);
+                        at = append_text(at, limit, "\":");
+                        if (e.mod_set[v][k] == 1) at = append_text(at, limit, "null");
+                        else
+                        {
+                            at = append_text(at, limit, "\"");
+                            at = append_hex8(at, limit, e.mod_pick[v][k]);
+                            at = append_text(at, limit, "\"");
+                        }
+                    }
+                    if (!fs) at = append_text(at, limit, "}}");
+                }
+                at = append_text(at, limit, "]");
+            }
+            if (finished)
+            {
+                // finishes: [{"key":"<SaveKey>","finish":"<item>"}]
+                open_key("finishes");
+                at = append_text(at, limit, "[");
+                bool f = true;
+                for (int v = 0; v < state.gar_vehicle_count; ++v)
+                {
+                    if (e.gar_remove[v] || !fin_changes(state, e, v)) continue;
+                    at = append_text(at, limit, f ? "{\"key\":\"" : ",{\"key\":\"");
+                    f = false;
+                    at = append_hex8(at, limit, state.gar_vehicle[v].key);
+                    at = append_text(at, limit, "\",\"finish\":\"");
+                    at = append_hex8(at, limit, e.fin_pick[v]);
+                    at = append_text(at, limit, "\"}");
                 }
                 at = append_text(at, limit, "]");
             }
@@ -2138,7 +2666,10 @@ bool gta_build_apply(const GtaState &state, const GtaEdits &e, char *out, int ca
         }
     }
     // looks (charlooks.py): {"experimental":true,"lucia":{"preset":"<id>","parts":[..],"ownSkin":bool},..}
-    if (e.look_set[0] || e.look_set[1] || e.look_restore[0] || e.look_restore[1])
+    // body sliders (charlooks.py BODY SLIDERS): "shape":{"<layer>":"<kit>" or ""} with the look or alone, or
+    // {"resetShape":true} alone
+    if (e.look_set[0] || e.look_set[1] || e.look_restore[0] || e.look_restore[1] || shape_edit_count(state, e, 0) ||
+        shape_edit_count(state, e, 1))
     {
         key("looks");
         at = append_text(at, limit, "{\"experimental\":true");
@@ -2154,8 +2685,15 @@ bool gta_build_apply(const GtaState &state, const GtaEdits &e, char *out, int ca
                 at = append_text(at, limit, "}");
                 continue;
             }
+            const int shapes = shape_edit_count(state, e, who);
             if (!e.look_set[who])
             {
+                if (!shapes) continue;
+                at = append_text(at, limit, ",\"");
+                at = append_text(at, limit, names[who]);
+                at = append_text(at, limit, "\":{");
+                at = e.shape_reset[who] ? append_text(at, limit, "\"resetShape\":true") : append_shape(at, limit, state, e, who);
+                at = append_text(at, limit, "}");
                 continue;
             }
             at = append_text(at, limit, ",\"");
@@ -2179,6 +2717,11 @@ bool gta_build_apply(const GtaState &state, const GtaEdits &e, char *out, int ca
             if (e.look_own_skin[who])
             {
                 at = append_text(at, limit, ",\"ownSkin\":true");
+            }
+            if (shapes && !e.shape_reset[who])
+            {
+                at = append_text(at, limit, ",");
+                at = append_shape(at, limit, state, e, who);
             }
             at = append_text(at, limit, "}");
         }
@@ -2386,7 +2929,7 @@ bool gta_build_apply(const GtaState &state, const GtaEdits &e, char *out, int ca
     }
     // world
     const bool health = e.health_set && state.world_ok && e.health != static_cast<int>(state.health + 0.5f);
-    const bool time = e.time_set && state.world_ok && (e.hour != state.hour || e.minute != state.minute);
+    const bool time = state.world_ok && ((e.time_set && (e.hour != state.hour || e.minute != state.minute)) || e.days > 0);
     // the World edit's character parts: {"lucia":{"meter":"full","skills":N},"levels":{who:{a:N}},"growth":{who:{c:N}}}
     const char *wnames[2] = {"lucia", "jason"};
     const char *lnames[3] = {"muscle", "cardio", "focus"};
@@ -2468,10 +3011,21 @@ bool gta_build_apply(const GtaState &state, const GtaEdits &e, char *out, int ca
         if (time)
         {
             comma();
+            // days alone keeps the save's time of day (and its seconds)
             at = append_text(at, limit, "\"time\":{\"hour\":");
-            at = append_uint(at, limit, static_cast<unsigned long long>(e.hour));
+            at = append_uint(at, limit, static_cast<unsigned long long>(e.time_set ? e.hour : state.hour));
             at = append_text(at, limit, ",\"minute\":");
-            at = append_uint(at, limit, static_cast<unsigned long long>(e.minute));
+            at = append_uint(at, limit, static_cast<unsigned long long>(e.time_set ? e.minute : state.minute));
+            if (!e.time_set)
+            {
+                at = append_text(at, limit, ",\"second\":");
+                at = append_uint(at, limit, static_cast<unsigned long long>(state.second));
+            }
+            if (e.days > 0)
+            {
+                at = append_text(at, limit, ",\"days\":");
+                at = append_uint(at, limit, static_cast<unsigned long long>(e.days));
+            }
             at = append_text(at, limit, "}");
         }
         if (health)
@@ -2561,6 +3115,18 @@ void gta_commit(GtaState &state, GtaEdits &e)
 {
     for (int w = 0; w < 2; ++w)
     {
+        // body sliders: the picks are what the save holds now (a reset: nothing)
+        if (e.look_restore[w] || (e.shape_reset[w] && !e.look_set[w]))
+        {
+            for (int k = 0; k < kSliders; ++k) state.shape_now[w][k] = -1;
+            state.shape_any[w] = e.look_restore[w] ? state.shape_any[w] : false;
+            continue;
+        }
+        for (int k = 0; k < state.slider_count; ++k)
+            if (e.shape_pick[w][k]) state.shape_now[w][k] = static_cast<signed char>(e.shape_pick[w][k] - 2);
+    }
+    for (int w = 0; w < 2; ++w)
+    {
         const unsigned char bit = static_cast<unsigned char>(w ? 2 : 1);
         for (int i = 0; i < wd_garment_count(); ++i)
         {
@@ -2608,6 +3174,21 @@ void gta_commit(GtaState &state, GtaEdits &e)
     {
         state.hour = e.hour;
         state.minute = e.minute;
+    }
+    if (e.days > 0)
+    {
+        // the date the backend wrote: day + days, through the months (the save's month counts from 1 here)
+        static const int kMonthDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        for (int d = 0; d < e.days; ++d)
+        {
+            const bool leap = (state.year % 4 == 0 && state.year % 100 != 0) || state.year % 400 == 0;
+            const int last = state.month == 2 && leap ? 29 : kMonthDays[(state.month + 11) % 12];
+            if (++state.day > last)
+            {
+                state.day = 1;
+                if (++state.month > 12) { state.month = 1; ++state.year; }
+            }
+        }
     }
     for (int c = 0; c < kGtaCheatCount; ++c)
     {

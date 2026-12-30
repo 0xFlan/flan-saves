@@ -62,6 +62,12 @@ int uv_detail_group(const rd_file *files, size_t n, const char *name, const char
                     const char *const *skip, size_t nskip, const uv_keylist *lists, size_t nlists, gj_buf *out, int *n_fields,
                     char *err, size_t err_sz);
 /* an asset path or enum value as a name ("/Game/.../CV_White_1.CV_White_1" -> "White 1") */
+/* The value finder's view of a file: 1 and the unpacked bytes when it's kept compressed or encoded, 0 when its
+ * bytes are searched as they are, -1 out of memory. */
+int uv_unwrap_file(const rd_file *f, uint8_t **plain, size_t *plen);
+/* f packed again around new unpacked bytes, then read back to check. 0 ok */
+int uv_rewrap_file(const rd_file *f, const uint8_t *plain, size_t plen, uint8_t **out, size_t *out_len);
+
 void uv_clean_name(const char *v, char *out, size_t cap);
 
 /* The files' engine for a title ("Unreal Engine 4.27", ...) or NULL: for the save list and the editor's header. */

@@ -877,7 +877,7 @@ static newrow_t *push_row(built_t *b) {
     return &b->rows[b->n_rows++];
 }
 
-typedef struct { long long guid; uint32_t rows_item[3], rows_slot[3]; int n; } upgrade_rows_t;
+typedef struct { long long guid; const uint32_t *rows_item, *rows_slot; int n; } upgrade_rows_t;
 
 static int build_all(const gg_view_t *v, const ctx_t *c, const uint32_t *gives, size_t ng, const plan_add_t *adds,
                      size_t na, const upgrade_rows_t *ups, size_t nu, built_t *out, char *err, size_t err_sz) {
@@ -1224,6 +1224,7 @@ typedef struct {
     uint8_t old[8];
     const char *state;
     int tested, reverts;
+    long mm_index;                /* a character's personal car: its record, for the car editor only (expcodes' fork) */
 } car_t;
 
 static void cars_of(const gg_view_t *v, const gg_recs_t *rs, car_t *cars) {
@@ -1232,6 +1233,7 @@ static void cars_of(const gg_view_t *v, const gg_recs_t *rs, car_t *cars) {
         car_t *car = &cars[i];
         memset(car, 0, sizeof *car);
         car->index = -1;
+        car->mm_index = -1;
         car->state = "none";
         car->tested = 1;
         uint32_t key = (uint32_t)r->cols[VC_KEY];
@@ -1250,6 +1252,7 @@ static void cars_of(const gg_view_t *v, const gg_recs_t *rs, car_t *cars) {
             if (refs == 1 && nh == 1) {
                 const gg_rec_t *rec = &rs->r[hits[0]];
                 size_t off;
+                if (par && par->item == VEHICLE_STORAGE_PERSONAL && !r->cols[VC_IMPOUND]) car->mm_index = (long)hits[0];
                 if (rec->raw && gg_record_plate(rec->raw, rec->raw_n, &off) >= 0) {
                     car->have_plate = gg_plate_text(rec->raw + off, car->plate);
                     const char *st = gg_plate_state(rec->raw + off);
@@ -1487,7 +1490,8 @@ static int apply_main(gjsav_t *j, const g6_garage_choice_t *req, const g6_garage
         for (size_t i = 0; i < nup; i++) {
             ur[i].guid = up[i].guid;
             ur[i].n = up[i].n_rows;
-            for (int q = 0; q < up[i].n_rows; q++) { ur[i].rows_item[q] = up[i].rows_item[q]; ur[i].rows_slot[q] = up[i].rows_slot[q]; }
+            ur[i].rows_item = up[i].rows_item;
+            ur[i].rows_slot = up[i].rows_slot;
         }
         int br = build_all(&v, &c, gives, ng, pa, na, ur, nup, &bt, err, err_sz);
         free(ur);
@@ -1959,6 +1963,130 @@ static int clean_tracking(const uint8_t *t, size_t n, const set32_t *drop, uint8
     return rc;
 }
 
+/* The inventory with the rows `removed` (row indices) spliced out of its lists, their Items entries and the freed
+ * ParentGuids gone and the parent indices and Items renumbered (garage._remove_layout, _remove_inventory), read back
+ * (_expected_after_remove). */
+static int splice_rows(gjsav_t *j, size_t inv_idx, const gg_view_t *v_, const size_t *removed, size_t nrem, char *err, size_t err_sz) {
+    const gg_view_t v = *v_;
+    {
+        uint8_t *t2 = NULL;
+        unsigned char *drop_row = calloc(v.n_rows + 1, 1);
+        for (size_t q = 0; q < nrem; q++) drop_row[removed[q]] = 1;
+        /* kept guids (parents of kept rows) */
+        size_t *list_base = calloc(6, sizeof *list_base);
+        for (int l = 1; l < 6; l++) list_base[l] = list_base[l - 1] + (l - 1 < 5 ? v.lists[l - 1].n : 0);
+        long long *kept_par = malloc(sizeof(long long) * (v.n_parents + 1));
+        long *new_idx = malloc(sizeof(long) * (v.n_parents + 1));
+        unsigned char *pkeep = calloc(v.n_parents + 1, 1);
+        for (size_t i = 0; i < v.n_rows; i++) if (!drop_row[i]) pkeep[v.rows[i].parent] = 1;
+        size_t nkp = 0;
+        for (size_t i = 0; i < v.n_parents; i++) {
+            new_idx[i] = pkeep[i] ? (long)nkp : -1;
+            if (pkeep[i]) kept_par[nkp++] = v.parents[i];
+        }
+        gj_edits ed;
+        gj_edits_init(&ed);
+        for (int l = 0; l < 5; l++) {
+            const gg_list_t *L = &v.lists[l];
+            int dropped = 0, pchanged = 0;
+            for (size_t i = 0; i < L->n; i++) {
+                size_t ri = list_base[l] + i;
+                if (drop_row[ri]) dropped = 1;
+                else if (new_idx[v.rows[ri].parent] != v.rows[ri].parent) pchanged = 1;
+            }
+            if (!dropped && !pchanged) continue;
+            for (int ccol = 0; ccol < L->ncols; ccol++) {
+                int is_p = !strcmp(L->keys[ccol], "$0xc5730137");
+                if (!is_p && !dropped) continue;
+                gj_span data = L->data[ccol];
+                if (!data.s && !data.e) { gj_edits_free(&ed); free(drop_row); free(list_base); free(kept_par); free(new_idx); free(pkeep); return gg_fail(err, err_sz, "verify_failed"); }
+                gj_buf nb;
+                gj_buf_init(&nb);
+                size_t pos = data.s, k = 0;
+                gj_span tok;
+                int first = 1;
+                while (gj_next_token(v.t, v.n, &pos, data.e, &tok) == 1) {
+                    size_t ri = list_base[l] + k;
+                    if (!drop_row[ri]) {
+                        if (!first) gj_buf_putc(&nb, ',');
+                        if (is_p) gj_buf_printf(&nb, "%ld", new_idx[v.rows[ri].parent]);
+                        else gj_buf_put(&nb, v.t + tok.s, tok.e - tok.s);
+                        first = 0;
+                    }
+                    k++;
+                }
+                gj_edits_add(&ed, data.s, data.e, nb.data ? nb.data : "", nb.len);
+                gj_buf_free(&nb);
+            }
+        }
+        /* Items: renumbered, the dropped rows' entries gone */
+        {
+            gj_buf nb;
+            gj_buf_init(&nb);
+            int first = 1;
+            for (size_t i = 0; i < v.n_items; i++) {
+                long long it = v.items[i];
+                int l = (int)(it & 0xf);
+                long long p = it >> 4;
+                if (l < 1 || l > 5) continue;
+                size_t ri = list_base[l - 1] + (size_t)p;
+                if (drop_row[ri]) continue;
+                long long np = p;
+                for (size_t q = 0; q < (size_t)p; q++) if (drop_row[list_base[l - 1] + q]) np--;
+                if (!first) gj_buf_putc(&nb, ',');
+                gj_buf_printf(&nb, "%lld", (np << 4) | l);
+                first = 0;
+            }
+            gj_edits_add(&ed, v.items_data.s, v.items_data.e, nb.data ? nb.data : "", nb.len);
+            gj_buf_free(&nb);
+        }
+        {
+            gj_buf nb;
+            gj_buf_init(&nb);
+            size_t pos = v.parents_data.s, k = 0;
+            gj_span tok;
+            int first = 1;
+            while (gj_next_token(v.t, v.n, &pos, v.parents_data.e, &tok) == 1) {
+                if (pkeep[k]) {
+                    if (!first) gj_buf_putc(&nb, ',');
+                    gj_buf_put(&nb, v.t + tok.s, tok.e - tok.s);
+                    first = 0;
+                }
+                k++;
+            }
+            gj_edits_add(&ed, v.parents_data.s, v.parents_data.e, nb.data ? nb.data : "", nb.len);
+            gj_buf_free(&nb);
+        }
+        size_t n2;
+        int ra = gj_edits_apply(&ed, v.t, v.n, &t2, &n2);
+        gj_edits_free(&ed);
+        /* verify: the view of the result is the old one less exactly those rows */
+        int bad = ra < 0;
+        if (!bad) {
+            gg_view_t w;
+            if (gg_view(t2, n2, &w, err, err_sz) < 0) bad = 1;
+            else {
+                bad = w.n_rows != v.n_rows - nrem;
+                size_t wi = 0;
+                for (size_t i = 0; !bad && i < v.n_rows; i++) {
+                    if (drop_row[i]) continue;
+                    const gg_row_t *a = &v.rows[i], *b = &w.rows[wi++];
+                    bad = a->guid != b->guid || a->parent_guid != b->parent_guid || a->item != b->item || a->slot != b->slot ||
+                          a->qty != b->qty || a->eq != b->eq || memcmp(a->cols, b->cols, sizeof a->cols) || a->list != b->list;
+                }
+                if (!bad) bad = w.n_parents != nkp;
+                gg_view_free(&w);
+            }
+        }
+        free(drop_row); free(list_base); free(kept_par); free(new_idx); free(pkeep);
+        if (bad) { free(t2); return gg_fail(err, err_sz, "verify_failed"); }
+        int rr = gjsav_replace(j, inv_idx, t2, n2, err, err_sz);
+        free(t2);
+        if (rr < 0) return -1;
+    }
+    return 0;
+}
+
 static int write_removes(gjsav_t *j, const g6_garage_choice_t *req, freed_t *freed, gj_buf *log, int *changed,
                          char *err, size_t err_sz) {
     *changed = 0;
@@ -2079,120 +2207,7 @@ static int write_removes(gjsav_t *j, const g6_garage_choice_t *req, freed_t *fre
               (unsigned long long)r->guid, key, el, cnt_sub);
     }
     free(in_removed);
-    /* the layout after removal */
-    {
-        unsigned char *drop_row = calloc(v.n_rows + 1, 1);
-        for (size_t q = 0; q < nrem; q++) drop_row[removed[q]] = 1;
-        /* kept guids (parents of kept rows) */
-        size_t *list_base = calloc(6, sizeof *list_base);
-        for (int l = 1; l < 6; l++) list_base[l] = list_base[l - 1] + (l - 1 < 5 ? v.lists[l - 1].n : 0);
-        long long *kept_par = malloc(sizeof(long long) * (v.n_parents + 1));
-        long *new_idx = malloc(sizeof(long) * (v.n_parents + 1));
-        unsigned char *pkeep = calloc(v.n_parents + 1, 1);
-        for (size_t i = 0; i < v.n_rows; i++) if (!drop_row[i]) pkeep[v.rows[i].parent] = 1;
-        size_t nkp = 0;
-        for (size_t i = 0; i < v.n_parents; i++) {
-            new_idx[i] = pkeep[i] ? (long)nkp : -1;
-            if (pkeep[i]) kept_par[nkp++] = v.parents[i];
-        }
-        gj_edits ed;
-        gj_edits_init(&ed);
-        for (int l = 0; l < 5; l++) {
-            const gg_list_t *L = &v.lists[l];
-            int dropped = 0, pchanged = 0;
-            for (size_t i = 0; i < L->n; i++) {
-                size_t ri = list_base[l] + i;
-                if (drop_row[ri]) dropped = 1;
-                else if (new_idx[v.rows[ri].parent] != v.rows[ri].parent) pchanged = 1;
-            }
-            if (!dropped && !pchanged) continue;
-            for (int ccol = 0; ccol < L->ncols; ccol++) {
-                int is_p = !strcmp(L->keys[ccol], "$0xc5730137");
-                if (!is_p && !dropped) continue;
-                gj_span data = L->data[ccol];
-                if (!data.s && !data.e) { gj_edits_free(&ed); free(drop_row); free(list_base); free(kept_par); free(new_idx); free(pkeep); gg_fail(err, err_sz, "verify_failed"); goto out; }
-                gj_buf nb;
-                gj_buf_init(&nb);
-                size_t pos = data.s, k = 0;
-                gj_span tok;
-                int first = 1;
-                while (gj_next_token(v.t, v.n, &pos, data.e, &tok) == 1) {
-                    size_t ri = list_base[l] + k;
-                    if (!drop_row[ri]) {
-                        if (!first) gj_buf_putc(&nb, ',');
-                        if (is_p) gj_buf_printf(&nb, "%ld", new_idx[v.rows[ri].parent]);
-                        else gj_buf_put(&nb, v.t + tok.s, tok.e - tok.s);
-                        first = 0;
-                    }
-                    k++;
-                }
-                gj_edits_add(&ed, data.s, data.e, nb.data ? nb.data : "", nb.len);
-                gj_buf_free(&nb);
-            }
-        }
-        /* Items: renumbered, the dropped rows' entries gone */
-        {
-            gj_buf nb;
-            gj_buf_init(&nb);
-            int first = 1;
-            for (size_t i = 0; i < v.n_items; i++) {
-                long long it = v.items[i];
-                int l = (int)(it & 0xf);
-                long long p = it >> 4;
-                if (l < 1 || l > 5) continue;
-                size_t ri = list_base[l - 1] + (size_t)p;
-                if (drop_row[ri]) continue;
-                long long np = p;
-                for (size_t q = 0; q < (size_t)p; q++) if (drop_row[list_base[l - 1] + q]) np--;
-                if (!first) gj_buf_putc(&nb, ',');
-                gj_buf_printf(&nb, "%lld", (np << 4) | l);
-                first = 0;
-            }
-            gj_edits_add(&ed, v.items_data.s, v.items_data.e, nb.data ? nb.data : "", nb.len);
-            gj_buf_free(&nb);
-        }
-        {
-            gj_buf nb;
-            gj_buf_init(&nb);
-            size_t pos = v.parents_data.s, k = 0;
-            gj_span tok;
-            int first = 1;
-            while (gj_next_token(v.t, v.n, &pos, v.parents_data.e, &tok) == 1) {
-                if (pkeep[k]) {
-                    if (!first) gj_buf_putc(&nb, ',');
-                    gj_buf_put(&nb, v.t + tok.s, tok.e - tok.s);
-                    first = 0;
-                }
-                k++;
-            }
-            gj_edits_add(&ed, v.parents_data.s, v.parents_data.e, nb.data ? nb.data : "", nb.len);
-            gj_buf_free(&nb);
-        }
-        size_t n2;
-        int ra = gj_edits_apply(&ed, v.t, v.n, &t2, &n2);
-        gj_edits_free(&ed);
-        /* verify: the view of the result is the old one less exactly those rows */
-        int bad = ra < 0;
-        if (!bad) {
-            gg_view_t w;
-            if (gg_view(t2, n2, &w, err, err_sz) < 0) bad = 1;
-            else {
-                bad = w.n_rows != v.n_rows - nrem;
-                size_t wi = 0;
-                for (size_t i = 0; !bad && i < v.n_rows; i++) {
-                    if (drop_row[i]) continue;
-                    const gg_row_t *a = &v.rows[i], *b = &w.rows[wi++];
-                    bad = a->guid != b->guid || a->parent_guid != b->parent_guid || a->item != b->item || a->slot != b->slot ||
-                          a->qty != b->qty || a->eq != b->eq || memcmp(a->cols, b->cols, sizeof a->cols) || a->list != b->list;
-                }
-                if (!bad) bad = w.n_parents != nkp;
-                gg_view_free(&w);
-            }
-        }
-        free(drop_row); free(list_base); free(kept_par); free(new_idx); free(pkeep);
-        if (bad) { set32_free(&removed_serials); gg_fail(err, err_sz, "verify_failed"); goto out; }
-        if (gjsav_replace(j, inv_idx, t2, n2, err, err_sz) < 0) { set32_free(&removed_serials); goto out; }
-    }
+    if (splice_rows(j, inv_idx, &v, removed, nrem, err, err_sz) < 0) { set32_free(&removed_serials); goto out; }
     if (ndrop) {
         qsort(drop, ndrop, sizeof *drop, cmp_size);
         if (g6_section(j, GG_SEC_VEH, &vt, &vn, &vidx, err, err_sz) < 0) { set32_free(&removed_serials); goto out; }
@@ -2265,6 +2280,573 @@ out:
     return rc;
 }
 
+/* ---- the car editor: mods and paint finishes of parked cars (garage._car_mods, _mod_changes, _finish_state,
+ * _finish_changes, _plan_mods, _apply_mods; EXPERIMENTAL, not tested on a PS5, as in Save Garage) ---- */
+#define MS_ROWS 8
+typedef struct {
+    int present;
+    int has_word;
+    uint32_t word;
+    size_t n_words;
+    size_t rows[MS_ROWS];         /* row indices under the car at slotid_vmod_<model>_base_<slot> */
+    size_t n_rows;
+    uint32_t slot_id;
+    int locked;
+} mslot_t;
+
+typedef struct {
+    uint32_t key;
+    long index;
+    const char *why;
+    const g6g_model_t *m;
+    uint32_t *words;
+    size_t n_words;
+    const gm_model_t *gmm;
+    mslot_t *slots;               /* one per editor slot */
+} mstate_t;
+
+static void mstate_free(mstate_t *s) { free(s->words); free(s->slots); memset(s, 0, sizeof *s); }
+
+static const g6g_model_t *model_last_by_item(uint32_t item) {   /* by_item = {m['item']: m ...}: the last model wins */
+    const g6g_model_t *hit = NULL;
+    for (int i = 0; i < gg_n_models; i++) if (gg_models[i].item == item) hit = &gg_models[i];
+    return hit;
+}
+
+static int row_has_kids(const gg_view_t *v, long long guid) {
+    size_t f, c;
+    gg_kids(v, guid, &f, &c);
+    return c > 0;
+}
+
+static int mods_state(const gg_view_t *v, const gg_recs_t *rs, const car_t *car, const gg_row_t *r, mstate_t *st) {
+    memset(st, 0, sizeof *st);
+    const char *cw = car->why;
+    const char *why = (!cw || !strcmp(cw, "no_plate") || !strcmp(cw, "street_record")) ? NULL : cw;
+    long idx = car->index;
+    if (cw && !strcmp(cw, "not_parked") && car->mm_index >= 0) { why = NULL; idx = car->mm_index; }
+    st->key = car->key;
+    st->index = idx;
+    st->why = why;
+    st->m = model_last_by_item(r->item);
+    if (why) return 0;
+    const gg_rec_t *rec = idx >= 0 ? &rs->r[idx] : NULL;
+    uint32_t rm = 0;
+    if (!rec || !rec->raw || rec_words(rec, &st->words, &st->n_words) < 0 || !st->m || !st->m->name[0] ||
+        gg_record_model(rec->raw, rec->raw_n, &rm) < 0 || rm != st->m->hash) {
+        st->why = "layout";
+        return 0;
+    }
+    st->gmm = gm_model(st->m->hash);
+    if (!st->gmm) { st->why = "no_slots"; return 0; }
+    int ns = gm_n_slots();
+    st->slots = calloc((size_t)ns + 1, sizeof *st->slots);
+    if (!st->slots) return -1;
+    size_t kf, kc;
+    gg_kids(v, r->guid, &kf, &kc);
+    uint32_t *tmp = malloc(sizeof(uint32_t) * (st->n_words + 1));
+    for (uint32_t q = 0; q < st->gmm->n_slots; q++) {
+        const gm_slot_t *gs = &st->gmm->slots[q];
+        mslot_t *ms = &st->slots[gs->slot];
+        size_t nw = gm_slot_words(st->gmm, gs, st->words, st->n_words, tmp);
+        ms->present = 1;
+        ms->n_words = nw;
+        ms->has_word = nw == 1;
+        ms->word = nw == 1 ? tmp[0] : 0;
+        ms->slot_id = gg_joaatf("slotid_vmod_%s_base_%s", st->m->name, gm_slot_name(gs->slot));
+        size_t nr = 0;
+        int bad_row = 0;
+        for (size_t x = 0; x < kc; x++) {
+            size_t ri = v->kids[kf + x];
+            const gg_row_t *k = &v->rows[ri];
+            if (k->slot != ms->slot_id) continue;
+            if (nr < MS_ROWS) ms->rows[nr] = ri;
+            nr++;
+            if (k->list != 1 || row_has_kids(v, k->guid)) bad_row = 1;
+        }
+        ms->n_rows = nr < MS_ROWS ? nr : MS_ROWS;
+        ms->locked = nw > 1 || nr > 1 || bad_row;
+    }
+    free(tmp);
+    return 0;
+}
+
+static int has_u32(const uint32_t *v, size_t n, uint32_t x) {
+    for (size_t i = 0; i < n; i++) if (v[i] == x) return 1;
+    return 0;
+}
+
+typedef struct { uint32_t item, slot; } madd_t;
+typedef struct { int slot, has_old, has_new; uint32_t old, nw; } mchange_t;
+typedef struct {
+    const gg_row_t *row;
+    size_t row_index;
+    long vi;                      /* index in v.veh */
+    uint32_t *words;
+    size_t n_words;
+    size_t *remove; size_t n_remove;
+    madd_t *add; size_t n_add;
+    mchange_t *changes; size_t n_changes;
+    gm_want_t *want; size_t n_want;
+    uint32_t finish;              /* a finish plan */
+    int is_finish;
+} mplan_t;
+
+static void mplan_free(mplan_t *p) { free(p->words); free(p->remove); free(p->add); free(p->changes); free(p->want); memset(p, 0, sizeof *p); }
+
+/* garage._mod_changes */
+static int mod_changes(const gg_view_t *v, const mstate_t *st, const gm_want_t *want, size_t nw, mplan_t *p, char *err, size_t err_sz) {
+    p->words = malloc(sizeof(uint32_t) * (st->n_words + nw + 1));
+    p->n_words = st->n_words;
+    memcpy(p->words, st->words, sizeof(uint32_t) * st->n_words);
+    p->remove = calloc(nw + 1, sizeof *p->remove);
+    p->add = calloc(nw + 1, sizeof *p->add);
+    p->changes = calloc(nw + 1, sizeof *p->changes);
+    for (size_t i = 0; i < nw; i++) {
+        const mslot_t *ss = &st->slots[want[i].slot];
+        if (!ss->present) return gg_fail(err, err_sz, "mod_wrong_slot");
+        if (ss->locked) return gg_fail(err, err_sz, "mod_slot_locked");
+        int has_old = ss->has_word;
+        uint32_t old = ss->word;
+        uint32_t want_item = want[i].has_word ? want[i].item : 0;
+        const gg_row_t *have = ss->n_rows ? &v->rows[ss->rows[0]] : NULL;
+        int rows_ok = (!have && !want_item) || (have && have->item == want_item);
+        int same = has_old == want[i].has_word && (!has_old || old == want[i].word);
+        if (same && rows_ok) continue;
+        if (!same) {
+            if (!has_old) p->words[p->n_words++] = want[i].word;
+            else if (!want[i].has_word) {
+                size_t k = 0;
+                while (k < p->n_words && p->words[k] != old) k++;
+                if (k < p->n_words) { memmove(p->words + k, p->words + k + 1, sizeof(uint32_t) * (p->n_words - k - 1)); p->n_words--; }
+            } else {
+                size_t k = 0;
+                while (k < p->n_words && p->words[k] != old) k++;
+                if (k < p->n_words) p->words[k] = want[i].word;
+            }
+        }
+        if (!rows_ok) {
+            if (have) p->remove[p->n_remove++] = ss->rows[0];
+            if (want_item) { p->add[p->n_add].item = want_item; p->add[p->n_add].slot = ss->slot_id; p->n_add++; }
+        }
+        mchange_t *ch = &p->changes[p->n_changes++];
+        ch->slot = want[i].slot;
+        ch->has_old = has_old;
+        ch->old = old;
+        ch->has_new = want[i].has_word;
+        ch->nw = want[i].word;
+    }
+    for (size_t i = 0; i < p->n_words; i++)
+        if (gm_is_tracker_word(p->words[i]) && !has_u32(st->words, st->n_words, p->words[i])) return gg_fail(err, err_sz, "verify_failed");
+    for (size_t i = 0; i < p->n_add; i++) if (gm_is_tracker_item(p->add[i].item)) return gg_fail(err, err_sz, "verify_failed");
+    return 0;
+}
+
+/* garage._finish_state */
+typedef struct {
+    const char *why;
+    int has_item;
+    uint32_t item;
+    size_t at[3];
+    int have_at;
+    size_t rows[MS_ROWS];
+    size_t n_rows;
+    uint32_t slot;
+} fstate_t;
+
+static void finish_state(const gg_view_t *v, const mstate_t *st, const gg_row_t *r, fstate_t *out) {
+    memset(out, 0, sizeof *out);
+    out->why = st ? st->why : "layout";
+    if (!st || out->why) return;
+    const g6g_model_t *m = st->m ? gg_model(st->m->hash) : NULL;
+    if (!st->words || !m || !m->name[0]) { out->why = "layout"; return; }
+    const uint32_t *w = st->words;
+    for (int k = 0; k < 3; k++) {
+        int n = 0;
+        size_t at = 0;
+        for (size_t i = 0; i < st->n_words; i++) {
+            const gm_finish_t *f = gm_finish_of_part(w[i]);
+            if (f && f->parts[k] == w[i]) { n++; at = i; }
+        }
+        if (n != 1) { out->why = "paint_layout"; return; }
+        out->at[k] = at;
+    }
+    uint32_t seen[8];
+    int ns = 0;
+    for (size_t i = 0; i < st->n_words; i++)
+        if (gm_finish_of_part(w[i]) && !has_u32(seen, (size_t)ns, w[i]) && ns < 8) seen[ns++] = w[i];
+    if (ns != 3) { out->why = "paint_layout"; return; }
+    size_t kf, kc;
+    gg_kids(v, r->guid, &kf, &kc);
+    out->slot = gg_joaatf("slotid_vmod_%s_base_manufacturer_paint_type", m->name);
+    uint32_t pns = gg_joaatf("slotid_vmod_%s_base_paynspray_paint", m->name);
+    int pns_hit = 0;
+    for (size_t x = 0; x < kc; x++) {
+        size_t ri = v->kids[kf + x];
+        if (v->rows[ri].slot == out->slot && out->n_rows < MS_ROWS) out->rows[out->n_rows++] = ri;
+        if (v->rows[ri].slot == pns) pns_hit = 1;
+    }
+    out->have_at = 1;
+    uint32_t i0 = gm_finish_of_part(w[out->at[0]])->item, i1 = gm_finish_of_part(w[out->at[1]])->item,
+             i2 = gm_finish_of_part(w[out->at[2]])->item;
+    if (i0 == i1 && i1 == i2) { out->has_item = 1; out->item = i0; }
+    if (pns_hit) out->why = "paint_pns";
+}
+
+/* garage._finish_changes: 1 changed (the plan filled), 0 as asked already, -1 refused */
+static int finish_changes(const gg_view_t *v, const fstate_t *fs, const mstate_t *st, uint32_t item, mplan_t *p, char *err, size_t err_sz) {
+    if (fs->why) return gg_fail(err, err_sz, !strcmp(fs->why, "paint_layout") || !strcmp(fs->why, "paint_pns") ? fs->why : "read_only");
+    const gm_finish_t *f = gm_finish(item);
+    if (fs->n_rows > 1) return gg_fail(err, err_sz, "mod_slot_locked");
+    for (size_t i = 0; i < fs->n_rows; i++)
+        if (v->rows[fs->rows[i]].list != 1 || row_has_kids(v, v->rows[fs->rows[i]].guid)) return gg_fail(err, err_sz, "mod_slot_locked");
+    uint32_t want_item = f->shop ? item : 0;
+    uint32_t *words = malloc(sizeof(uint32_t) * (st->n_words + 1));
+    memcpy(words, st->words, sizeof(uint32_t) * st->n_words);
+    for (int k = 0; k < 3; k++) words[fs->at[k]] = f->parts[k];
+    int rows_ok = want_item ? (fs->n_rows == 1 && v->rows[fs->rows[0]].item == want_item) : fs->n_rows == 0;
+    int same = !memcmp(words, st->words, sizeof(uint32_t) * st->n_words);
+    if (same && rows_ok) { free(words); return 0; }
+    p->words = words;
+    p->n_words = st->n_words;
+    p->remove = calloc(2, sizeof *p->remove);
+    p->add = calloc(2, sizeof *p->add);
+    if (!rows_ok) {
+        for (size_t i = 0; i < fs->n_rows; i++) p->remove[p->n_remove++] = fs->rows[i];
+        if (want_item) { p->add[0].item = want_item; p->add[0].slot = fs->slot; p->n_add = 1; }
+    }
+    for (size_t i = 0; i < p->n_words; i++)
+        if (gm_is_tracker_word(words[i]) && !has_u32(st->words, st->n_words, words[i])) return gg_fail(err, err_sz, "verify_failed");
+    p->is_finish = 1;
+    p->finish = item;
+    return 1;
+}
+
+static int cmp_row_triple(const void *a, const void *b) {
+    const long long *x = a, *y = b;
+    for (int i = 0; i < 3; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+
+/* One garage._apply_mods: `ents` are the {key, set} (or {key, finish}) entries. */
+static int apply_mods_pass(gjsav_t *j, const g6_garage_mod_t *ents, size_t nents, int finish, gj_buf *log, char *err, size_t err_sz) {
+    const uint8_t *t;
+    size_t tn, inv_idx;
+    if (g6_section(j, GG_SEC_INV, &t, &tn, &inv_idx, err, err_sz) < 0) return gg_fail(err, err_sz, "garage_layout");
+    gg_view_t v;
+    if (gg_view(t, tn, &v, err, err_sz) < 0) return -1;
+    const uint8_t *vt;
+    size_t vn, vidx;
+    gg_recs_t rs;
+    memset(&rs, 0, sizeof rs);
+    if (g6_section(j, GG_SEC_VEH, &vt, &vn, &vidx, err, err_sz) < 0 || gg_recs(vt, vn, &rs, err, err_sz) < 0) {
+        gg_view_free(&v);
+        return gg_fail(err, err_sz, "garage_layout");
+    }
+    int rc = -1;
+    car_t *cars = calloc(v.n_veh + 1, sizeof *cars);
+    mstate_t *states = calloc(v.n_veh + 1, sizeof *states);
+    mplan_t *plan_ = calloc(nents + 1, sizeof *plan_);
+    size_t np = 0;
+    uint8_t *t2 = NULL, *vt2 = NULL;
+    gg_view_t v2;
+    gg_recs_t rs2;
+    int have_v2 = 0, have_rs2 = 0;
+    ctx_t c;
+    int have_c = 0;
+    built_t bt = {0};
+    cars_of(&v, &rs, cars);
+    for (size_t i = 0; i < v.n_veh; i++) if (mods_state(&v, &rs, &cars[i], &v.rows[v.veh[i]], &states[i]) < 0) { gg_fail(err, err_sz, "out of memory"); goto out; }
+    /* _plan_mods */
+    for (size_t e = 0; e < nents; e++) {
+        long hit = -1;
+        int nh = 0;
+        for (size_t i = 0; i < v.n_veh; i++)
+            if ((uint32_t)v.rows[v.veh[i]].cols[VC_KEY] == ents[e].key) { if (hit < 0) hit = (long)i; nh++; }
+        if (!nh) { gg_fail(err, err_sz, "stale_item"); goto out; }
+        if (nh != 1) { gg_fail(err, err_sz, "record_shared"); goto out; }
+        const gg_row_t *r = &v.rows[v.veh[hit]];
+        mstate_t *st = &states[hit];
+        mplan_t *p = &plan_[np];
+        memset(p, 0, sizeof *p);
+        if (finish) {
+            fstate_t fs;
+            finish_state(&v, st, r, &fs);
+            int fr = finish_changes(&v, &fs, st, ents[e].finish, p, err, err_sz);
+            if (fr < 0) { mplan_free(p); goto out; }
+            if (!fr) continue;
+        } else {
+            if (st->why) { gg_fail(err, err_sz, "read_only"); goto out; }
+            gm_want_t want[G6G_MOD_MAX];
+            const char *code = NULL;
+            if (gm_check(st->m->hash, ents[e].slot, ents[e].word, ents[e].has_word, (size_t)ents[e].n, 0, want, &code) < 0) {
+                gg_fail(err, err_sz, code);
+                goto out;
+            }
+            if (mod_changes(&v, st, want, (size_t)ents[e].n, p, err, err_sz) < 0) { mplan_free(p); goto out; }
+            if (!p->n_changes) { mplan_free(p); continue; }
+            p->want = malloc(sizeof(gm_want_t) * (size_t)ents[e].n);
+            memcpy(p->want, want, sizeof(gm_want_t) * (size_t)ents[e].n);
+            p->n_want = (size_t)ents[e].n;
+        }
+        p->row = r;
+        p->row_index = v.veh[hit];
+        p->vi = hit;
+        np++;
+    }
+    if (!np) { rc = 0; goto out; }
+    /* the rows taken out */
+    {
+        size_t nrem = 0;
+        size_t *removed = calloc(v.n_rows + 1, sizeof *removed);
+        for (size_t i = 0; i < np; i++) for (size_t q = 0; q < plan_[i].n_remove; q++) removed[nrem++] = plan_[i].remove[q];
+        if (nrem) {
+            int sr = splice_rows(j, inv_idx, &v, removed, nrem, err, err_sz);
+            free(removed);
+            if (sr < 0) goto out;
+        } else {
+            free(removed);
+        }
+    }
+    /* the rows put in (fresh GUIDs, as the game writes a new row for a new item) */
+    size_t nnew = 0;
+    for (size_t i = 0; i < np; i++) nnew += plan_[i].n_add;
+    gg_view_t vv;
+    int have_vv = 0;
+    if (nnew) {
+        const uint8_t *t1;
+        size_t tn1, idx1;
+        if (g6_section(j, GG_SEC_INV, &t1, &tn1, &idx1, err, err_sz) < 0) { gg_fail(err, err_sz, "garage_layout"); goto out; }
+        if (gg_view(t1, tn1, &vv, err, err_sz) < 0) goto out;
+        have_vv = 1;
+        size_t cap = (size_t)ITEM_MAX + ITEM_HEADROOM;
+        if (vv.n_items > cap) cap = vv.n_items;
+        if (vv.n_items + nnew > cap) {
+            gg_failf(err, err_sz, "item_limit: lucia: %zu in use, %zu to add, at most %zu; vehicles of both characters are kept in lucia's inventory",
+                     vv.n_items, nnew, cap);
+            goto out;
+        }
+        if (ctx_load(j, &vv, &c, err, err_sz) < 0) goto out;
+        have_c = 1;
+        upgrade_rows_t *ur = calloc(np + 1, sizeof *ur);
+        uint32_t (*ri)[2] = NULL;
+        (void)ri;
+        uint32_t *items = malloc(sizeof(uint32_t) * (nnew + 1)), *slots_ = malloc(sizeof(uint32_t) * (nnew + 1));
+        size_t at = 0;
+        for (size_t i = 0; i < np; i++) {
+            ur[i].guid = plan_[i].row->guid;
+            ur[i].n = (int)plan_[i].n_add;
+            ur[i].rows_item = items + at;
+            ur[i].rows_slot = slots_ + at;
+            for (size_t q = 0; q < plan_[i].n_add; q++) { items[at] = plan_[i].add[q].item; slots_[at] = plan_[i].add[q].slot; at++; }
+        }
+        int br = build_all(&vv, &c, NULL, 0, NULL, 0, ur, np, &bt, err, err_sz);
+        free(ur); free(items); free(slots_);
+        if (br < 0) goto out;
+        size_t n2;
+        if (write_inventory(t1, tn1, &vv, &bt, &t2, &n2, err, err_sz) < 0) goto out;
+        if (verify_inventory(t2, n2, &vv, &bt, err, err_sz) < 0) goto out;
+        if (gjsav_replace(j, idx1, t2, n2, err, err_sz) < 0) goto out;
+    }
+    /* the records' word lists */
+    {
+        const uint8_t *vt1;
+        size_t vn1, vidx1;
+        if (g6_section(j, GG_SEC_VEH, &vt1, &vn1, &vidx1, err, err_sz) < 0) goto out;
+        gg_recs_t r1;
+        if (gg_recs(vt1, vn1, &r1, err, err_sz) < 0) goto out;
+        gj_edits ed;
+        gj_edits_init(&ed);
+        size_t nedit = 0;
+        for (size_t i = 0; i < np; i++) {
+            const mstate_t *st = &states[plan_[i].vi];
+            if (plan_[i].n_words == st->n_words && !memcmp(plan_[i].words, st->words, sizeof(uint32_t) * st->n_words)) continue;
+            const gg_rec_t *r = &r1.r[st->index];
+            uint8_t *raw = NULL;
+            size_t rn = 0;
+            if (!r->raw || gg_record_set_words(r->raw, r->raw_n, plan_[i].words, plan_[i].n_words, &raw, &rn) < 0) {
+                gj_edits_free(&ed); gg_recs_free(&r1); gg_fail(err, err_sz, "verify_failed"); goto out;
+            }
+            uint32_t crc = gg_crc32(raw, rn);
+            gj_buf b;
+            gj_buf_init(&b);
+            for (size_t q = 0; q < rn; q++) gj_buf_printf(&b, q ? ",%u" : "%u", raw[q]);
+            gj_edits_add(&ed, r->bytes_data.s, r->bytes_data.e, b.data, b.len);
+            gj_buf_free(&b);
+            char cb[24];
+            snprintf(cb, sizeof cb, "%lld", r->crc_signed ? (long long)(int32_t)crc : (long long)crc);
+            gj_edits_add(&ed, r->crc_tok.s, r->crc_tok.e, cb, strlen(cb));
+            free(raw);
+            nedit++;
+        }
+        if (nedit) {
+            size_t vn2;
+            int ra = gj_edits_apply(&ed, vt1, vn1, &vt2, &vn2);
+            gj_edits_free(&ed);
+            size_t count = r1.count;
+            if (ra < 0 || gg_recs(vt2, vn2, &rs2, err, err_sz) < 0) { gg_recs_free(&r1); gg_fail(err, err_sz, "verify_failed"); goto out; }
+            have_rs2 = 1;
+            int bad = rs2.count != count;
+            for (size_t q = 0; !bad && q < count; q++) {
+                int edited = 0;
+                for (size_t i = 0; i < np; i++) if (states[plan_[i].vi].index == (long)q &&
+                    !(plan_[i].n_words == states[plan_[i].vi].n_words && !memcmp(plan_[i].words, states[plan_[i].vi].words, sizeof(uint32_t) * plan_[i].n_words))) edited = 1;
+                const gg_rec_t *a = &r1.r[q], *b2 = &rs2.r[q];
+                if (!edited) bad = a->el.e - a->el.s != b2->el.e - b2->el.s || memcmp(vt1 + a->el.s, vt2 + b2->el.s, a->el.e - a->el.s);
+                else bad = !b2->raw;
+            }
+            gg_recs_free(&r1);
+            if (bad || gjsav_replace(j, vidx1, vt2, vn2, err, err_sz) < 0) { gg_fail(err, err_sz, "verify_failed"); goto out; }
+        } else {
+            gj_edits_free(&ed);
+            gg_recs_free(&r1);
+        }
+    }
+    /* read back: each car is still the same vehicle, its rows are the old ones less those taken out and the new ones, and
+     * its words and slots read back as planned */
+    {
+        const uint8_t *tt;
+        size_t ttn;
+        const uint8_t *vv2;
+        size_t vvn;
+        if (g6_section(j, GG_SEC_INV, &tt, &ttn, NULL, err, err_sz) < 0 || gg_view(tt, ttn, &v2, err, err_sz) < 0) { gg_fail(err, err_sz, "verify_failed"); goto out; }
+        have_v2 = 1;
+        gg_recs_t r3;
+        if (g6_section(j, GG_SEC_VEH, &vv2, &vvn, NULL, err, err_sz) < 0 || gg_recs(vv2, vvn, &r3, err, err_sz) < 0) { gg_fail(err, err_sz, "verify_failed"); goto out; }
+        car_t *cars2 = calloc(v2.n_veh + 1, sizeof *cars2);
+        cars_of(&v2, &r3, cars2);
+        int bad = 0;
+        for (size_t i = 0; i < np && !bad; i++) {
+            const gg_row_t *r = plan_[i].row;
+            long ri2 = gg_find_guid(&v2, r->guid);
+            long vi2 = -1;
+            for (size_t q = 0; q < v2.n_veh; q++) if (v2.veh[q] == (size_t)ri2) vi2 = (long)q;
+            if (ri2 < 0 || vi2 < 0) { bad = 1; break; }
+            const gg_row_t *r2 = &v2.rows[ri2];
+            mstate_t st2;
+            mods_state(&v2, &r3, &cars2[vi2], r2, &st2);
+            const mstate_t *st = &states[plan_[i].vi];
+            if (st2.why || st2.n_words != plan_[i].n_words || memcmp(st2.words, plan_[i].words, sizeof(uint32_t) * st2.n_words) ||
+                r2->parent_guid != r->parent_guid || r2->item != r->item || r2->slot != r->slot || r2->qty != r->qty ||
+                r2->eq != r->eq || memcmp(r2->cols, r->cols, sizeof r->cols)) bad = 1;
+            /* the rows under the car */
+            long long (*before)[3] = calloc(v.n_rows + 1, sizeof *before), (*after)[3] = calloc(v2.n_rows + 1, sizeof *after);
+            size_t nb = 0, na = 0, kf, kc;
+            gg_kids(&v, r->guid, &kf, &kc);
+            for (size_t x = 0; x < kc; x++) {
+                size_t k = v.kids[kf + x];
+                int gone = 0;
+                for (size_t z = 0; z < plan_[i].n_remove; z++) gone |= plan_[i].remove[z] == k;
+                if (gone) continue;
+                before[nb][0] = v.rows[k].guid; before[nb][1] = v.rows[k].item; before[nb][2] = v.rows[k].slot; nb++;
+            }
+            gg_kids(&v2, r2->guid, &kf, &kc);
+            for (size_t x = 0; x < kc; x++) {
+                const gg_row_t *k = &v2.rows[v2.kids[kf + x]];
+                after[na][0] = k->guid; after[na][1] = k->item; after[na][2] = k->slot; na++;
+            }
+            /* added = after rows not among the before rows; the rest must be the before rows, in order */
+            size_t nadd = 0, kept = 0;
+            long long (*added)[3] = calloc(na + 1, sizeof *added);
+            for (size_t a = 0; a < na; a++) {
+                int in_before = 0;
+                for (size_t b2 = 0; b2 < nb; b2++) if (!memcmp(before[b2], after[a], sizeof after[a])) in_before = 1;
+                if (in_before) { if (kept >= nb || memcmp(before[kept], after[a], sizeof after[a])) bad = 1; kept++; }
+                else { added[nadd][0] = after[a][1]; added[nadd][1] = after[a][2]; added[nadd][2] = 0; nadd++; }
+            }
+            if (kept != nb || nadd != plan_[i].n_add) bad = 1;
+            if (!bad) {
+                long long (*want_add)[3] = calloc(plan_[i].n_add + 1, sizeof *want_add);
+                for (size_t q = 0; q < plan_[i].n_add; q++) { want_add[q][0] = plan_[i].add[q].item; want_add[q][1] = plan_[i].add[q].slot; }
+                qsort(added, nadd, sizeof *added, cmp_row_triple);
+                qsort(want_add, nadd, sizeof *want_add, cmp_row_triple);
+                if (nadd && memcmp(added, want_add, sizeof *added * nadd)) bad = 1;
+                free(want_add);
+            }
+            for (size_t a = 0; a < nadd; a++) if (gm_is_tracker_item((uint32_t)added[a][0])) bad = 1;
+            free(before); free(after); free(added);
+            for (size_t q = 0; !bad && q < plan_[i].n_want; q++) {
+                const gm_want_t *w = &plan_[i].want[q];
+                const mslot_t *ss = st2.slots ? &st2.slots[w->slot] : NULL;
+                int ok = ss && ss->present && ss->has_word == w->has_word && (!w->has_word || ss->word == w->word);
+                int changed = 0;
+                for (size_t z = 0; z < plan_[i].n_changes; z++) changed |= plan_[i].changes[z].slot == w->slot;
+                if (ok && changed) {
+                    uint32_t want_item = w->has_word ? w->item : 0;
+                    ok = want_item ? (ss->n_rows == 1 && v2.rows[ss->rows[0]].item == want_item) : ss->n_rows == 0;
+                }
+                if (!ok) bad = 1;
+            }
+            for (size_t q = 0; !bad && q < st2.n_words; q++)
+                if (gm_is_tracker_word(st2.words[q]) && !has_u32(st->words, st->n_words, st2.words[q])) bad = 1;
+            if (!bad && plan_[i].is_finish) {
+                fstate_t fs2;
+                finish_state(&v2, &st2, r2, &fs2);
+                if (fs2.why || !fs2.has_item || fs2.item != plan_[i].finish) bad = 1;
+            }
+            mstate_free(&st2);
+        }
+        free(cars2);
+        gg_recs_free(&r3);
+        if (bad) { gg_fail(err, err_sz, "verify_failed"); goto out; }
+    }
+    /* the log */
+    for (size_t i = 0; i < np; i++) {
+        const mstate_t *st = &states[plan_[i].vi];
+        const gg_row_t *r = plan_[i].row;
+        char lab[96], el[200], to[1200] = "", from[1200] = "";
+        model_label_of(st->m->hash, lab, sizeof lab);
+        esc(el, sizeof el, lab);
+        if (plan_[i].is_finish) {
+            const gm_finish_t *f = gm_finish(plan_[i].finish);
+            logf_(log, "{\"what\":\"garage\",\"step\":\"paint\",\"key\":\"%08x\",\"label\":\"Paint finish (experimental): %s\","
+                       "\"to\":\"%s\",\"finish\":\"%08x\",\"shift\":%s,\"rows\":{\"added\":%zu,\"removed\":%zu},\"experimental\":true,\"tested\":false}",
+                  st->key, el, f->has_name ? f->name : "unnamed finish", plan_[i].finish, f->shift ? "true" : "false",
+                  plan_[i].n_add, plan_[i].n_remove);
+            continue;
+        }
+        for (size_t q = 0; q < plan_[i].n_changes; q++) {
+            const mchange_t *ch = &plan_[i].changes[q];
+            char a[80], b[80];
+            if (ch->has_old) snprintf(a, sizeof a, "%s %08x", gm_slot_label(ch->slot), ch->old);
+            else snprintf(a, sizeof a, "%s stock", gm_slot_label(ch->slot));
+            if (ch->has_new) snprintf(b, sizeof b, "%s %08x", gm_slot_label(ch->slot), ch->nw);
+            else snprintf(b, sizeof b, "%s stock", gm_slot_label(ch->slot));
+            if (strlen(from) + strlen(a) + 3 < sizeof from) strcat(strcat(from, q ? ", " : ""), a);
+            if (strlen(to) + strlen(b) + 3 < sizeof to) strcat(strcat(to, q ? ", " : ""), b);
+        }
+        logf_(log, "{\"what\":\"garage\",\"step\":\"mods\",\"model\":\"%08x\",\"key\":\"%08x\",\"label\":\"Mods (experimental): %s\","
+                   "\"from\":\"%s\",\"to\":\"%s\",\"rows\":{\"added\":%zu,\"removed\":%zu},\"experimental\":true,\"tested\":false}",
+              st->m->hash, st->key, el, from, to, plan_[i].n_add, plan_[i].n_remove);
+        (void)r;
+    }
+    rc = 0;
+out:
+    for (size_t i = 0; i < np; i++) mplan_free(&plan_[i]);
+    free(plan_);
+    for (size_t i = 0; i < v.n_veh; i++) mstate_free(&states[i]);
+    free(states);
+    free(cars);
+    free(t2);
+    free(vt2);
+    built_free(&bt);
+    if (have_c) ctx_free(&c);
+    if (have_vv) gg_view_free(&vv);
+    if (have_v2) gg_view_free(&v2);
+    if (have_rs2) gg_recs_free(&rs2);
+    gg_recs_free(&rs);
+    gg_view_free(&v);
+    return rc;
+}
+
+static int apply_mods(gjsav_t *j, const g6_garage_choice_t *req, gj_buf *log, char *err, size_t err_sz) {
+    if (!req->n_mods && !req->n_finishes) return 0;
+    if (gm_load(err, err_sz) < 0) return -1;
+    if (req->n_mods && apply_mods_pass(j, req->mods, req->n_mods, 0, log, err, err_sz) < 0) return -1;
+    if (req->n_finishes && apply_mods_pass(j, req->finishes, req->n_finishes, 1, log, err, err_sz) < 0) return -1;
+    return 0;
+}
+
 int g6_garage_apply(gjsav_t *j, const g6_garage_choice_t *req, gj_buf *log, char *err, size_t err_sz) {
     init();
     if (gg_data_ready(err, err_sz) < 0) return -1;
@@ -2310,6 +2892,7 @@ int g6_garage_apply(gjsav_t *j, const g6_garage_choice_t *req, gj_buf *log, char
         free(freed);
         if (changed) gjsav_begin_feature(j);
     }
+    if (apply_mods(j, req, log, err, err_sz) < 0) goto out;     /* the mods and finishes of parked cars, in place, before the rest */
     if (apply_main(j, req, adds, na, log, err, err_sz) < 0) goto out;
     if (req->autosave == 1 && j->size > AUTOSAVE_MAX) { gg_fail(err, err_sz, "autosave_too_big"); goto out; }
     rc = 0;
@@ -2319,6 +2902,129 @@ out:
 }
 
 /* ---- inspect: the save-dependent half of garage.read() ---- */
+/* ---- inspect: a car's mods and paint finish (garage._mods_view, _finish_view) ---- */
+static void emit_car_mods(gj_buf *o, const gg_view_t *v, const mstate_t *st, const gg_row_t *r) {
+    gj_buf_printf(o, ",\"modEdit\":%s", st->why ? "false" : "true");
+    if (st->why) gj_buf_printf(o, ",\"modWhy\":\"%s\",\"mods\":null", st->why);
+    else {
+        gj_buf_puts(o, ",\"modWhy\":null,\"mods\":{\"words\":[");
+        int first = 1;
+        for (size_t i = 0; i < st->n_words; i++) {
+            if (gm_is_tracker_word(st->words[i])) continue;
+            gj_buf_printf(o, "%s\"%08x\"", first ? "" : ",", st->words[i]);
+            first = 0;
+        }
+        gj_buf_puts(o, "],\"slots\":{");
+        first = 1;
+        for (uint32_t q = 0; q < st->gmm->n_slots; q++) {
+            const gm_slot_t *gs = &st->gmm->slots[q];
+            const mslot_t *ss = &st->slots[gs->slot];
+            gj_buf_printf(o, "%s\"%s\":{\"part\":", first ? "" : ",", gm_slot_name(gs->slot));
+            first = 0;
+            if (ss->has_word) gj_buf_printf(o, "\"%08x\"", ss->word); else gj_buf_puts(o, "null");
+            if (ss->n_rows == 1) gj_buf_printf(o, ",\"item\":\"%08x\"", v->rows[ss->rows[0]].item); else gj_buf_puts(o, ",\"item\":null");
+            gj_buf_printf(o, ",\"locked\":%s", ss->locked ? "true" : "false");
+            if (ss->has_word && !gm_has_option(gs, ss->word) && gm_swap_slot(ss->word) >= 0) {
+                uint32_t d = gm_swap_donor(ss->word);
+                gj_buf_printf(o, ",\"other\":\"%08x\"", d ? d : st->m->hash);
+            }
+            gj_buf_putc(o, '}');
+        }
+        gj_buf_puts(o, "}}");
+    }
+    fstate_t fs;
+    finish_state(v, st, r, &fs);
+    const gm_finish_t *f = fs.has_item ? gm_finish(fs.item) : NULL;
+    gj_buf_puts(o, ",\"paintFinish\":{\"item\":");
+    if (f) gj_buf_printf(o, "\"%08x\"", f->item); else gj_buf_puts(o, "null");
+    if (f && f->has_name) { char el[200]; esc(el, sizeof el, f->name); gj_buf_printf(o, ",\"name\":\"%s\"", el); } else gj_buf_puts(o, ",\"name\":null");
+    gj_buf_printf(o, ",\"shift\":%s,\"edit\":%s,\"why\":", f && f->shift ? "true" : "false", fs.why ? "false" : "true");
+    if (fs.why) gj_buf_printf(o, "\"%s\"}", fs.why); else gj_buf_puts(o, "null}");
+}
+
+/* garage.mod_catalogue + paint_finishes: the editor's slots, the options of the save's own models, the finishes */
+static void emit_mod_catalogue(gj_buf *o, const uint32_t *models, size_t nm) {
+    gj_buf_puts(o, ",\"mods\":{\"experimental\":true,\"tested\":false,\"note\":\"Experimental, not tested on a PS5: changes the visible parts "
+                   "of a parked car (or of a car you add) the way the game writes a mod-shop purchase (the part in the car's record, the shop's "
+                   "item under the car). Back up your save first.\",\"newNote\":\"These slots are new in this version: experimental and not "
+                   "tested on a PS5. They are written the way the game writes a shop purchase.\",\"slots\":[");
+    for (int i = 0; i < gm_n_slots(); i++)
+        gj_buf_printf(o, "%s{\"slot\":\"%s\",\"hash\":\"%08x\",\"label\":\"%s\",\"new\":%s}", i ? "," : "", gm_slot_name(i),
+                      g6_joaat(gm_slot_name(i)), gm_slot_label(i), gm_slot_flags(i) & 1 ? "true" : "false");
+    gj_buf_puts(o, "],\"models\":{");
+    set32_t names = {0}, pnames = {0};          /* the parts whose names and wheel types go with the options; plate designs */
+    int firstm = 1;
+    for (size_t m = 0; m < nm; m++) {
+        const gm_model_t *gm = gm_model(models[m]);
+        if (!gm) continue;
+        gj_buf_printf(o, "%s\"%08x\":[", firstm ? "" : ",", gm->hash);
+        firstm = 0;
+        for (uint32_t q = 0; q < gm->n_slots; q++) {
+            const gm_slot_t *gs = &gm->slots[q];
+            size_t no;
+            uint32_t *opts = gm_options(gs, &no);
+            size_t nl = 0;
+            const uint32_t *lw = NULL;
+            if (!strcmp(gm_slot_name(gs->slot), "livery")) lw = gm_liveries(gm->hash, &nl, NULL);
+            gj_buf_printf(o, "%s{\"slot\":\"%s\",\"hash\":\"%08x\",\"label\":\"%s\",\"stock\":[", q ? "," : "", gm_slot_name(gs->slot),
+                          g6_joaat(gm_slot_name(gs->slot)), gm_slot_label(gs->slot));
+            for (uint32_t z = 0; z < gs->n_stock; z++) gj_buf_printf(o, "%s\"%08x\"", z ? "," : "", gs->stock[z]);
+            gj_buf_puts(o, "],\"options\":[");
+            for (size_t z = 0; z < no; z++) {
+                gj_buf_printf(o, "%s\"%08x\"", z ? "," : "", opts[z]);
+                set32_add(&names, opts[z]);
+                if (!strcmp(gm_slot_name(gs->slot), "plate_front_rear") && gm_plate_name(opts[z])) set32_add(&pnames, opts[z]);
+            }
+            for (size_t z = 0; z < nl; z++) { gj_buf_printf(o, "%s\"%08x\"", no + z ? "," : "", lw[z]); set32_add(&names, lw[z]); }
+            gj_buf_printf(o, "],\"nullable\":%s,\"new\":%s,\"model3d\":%s}", gs->nullable ? "true" : "false",
+                          gm_slot_flags(gs->slot) & 1 ? "true" : "false", gm_slot_flags(gs->slot) & 2 ? "false" : "true");
+            free(opts);
+        }
+        gj_buf_putc(o, ']');
+    }
+    gj_buf_puts(o, "},\"names\":{");
+    int first = 1;
+    for (size_t i = 0; i < names.n; i++) {
+        const char *nm_ = gm_name(names.v[i]);
+        if (!nm_ && set32_has(&pnames, names.v[i])) nm_ = gm_plate_name(names.v[i]);
+        {
+            const char *ln = NULL;
+            int hit = 0;
+            for (size_t m = 0; m < nm && !hit; m++) hit = gm_livery(models[m], names.v[i], &ln);   /* a livery's own name wins */
+            if (hit) nm_ = ln;
+        }
+        if (!nm_) continue;
+        char el[300];
+        esc(el, sizeof el, nm_);
+        gj_buf_printf(o, "%s\"%08x\":\"%s\"", first ? "" : ",", names.v[i], el);
+        first = 0;
+    }
+    gj_buf_puts(o, "},\"groups\":{");
+    first = 1;
+    for (size_t i = 0; i < names.n; i++) {
+        const char *g = gm_group(names.v[i]);
+        if (!g) continue;
+        char el[200];
+        esc(el, sizeof el, g);
+        gj_buf_printf(o, "%s\"%08x\":\"%s\"", first ? "" : ",", names.v[i], el);
+        first = 0;
+    }
+    gj_buf_puts(o, "}},\"paintFinishes\":{\"experimental\":true,\"tested\":false,\"items\":[");
+    for (int i = 0; i < gm_n_offer(); i++) {
+        const gm_finish_t *f = gm_finish(gm_offer_at(i));
+        char el[200];
+        gj_buf_printf(o, "%s{\"item\":\"%08x\",\"name\":", i ? "," : "", f->item);
+        if (f->has_name) { esc(el, sizeof el, f->name); gj_buf_printf(o, "\"%s\"", el); } else gj_buf_puts(o, "null");
+        gj_buf_printf(o, ",\"shift\":%s,\"shop\":%s,\"film\":%s,\"flakes\":%s,\"seenOn\":[", f->shift ? "true" : "false",
+                      f->shop ? "true" : "false", f->film, f->flakes ? "true" : "false");
+        for (uint32_t z = 0; z < f->n_seen; z++) { esc(el, sizeof el, gm_str(f->seen[z])); gj_buf_printf(o, "%s\"%s\"", z ? "," : "", el); }
+        gj_buf_printf(o, "],\"parts\":[\"%08x\",\"%08x\",\"%08x\"]}", f->parts[0], f->parts[1], f->parts[2]);
+    }
+    gj_buf_puts(o, "]}");
+    set32_free(&names);
+    set32_free(&pnames);
+}
+
 static void put_hex_or_null(gj_buf *o, const char *key, int have, uint32_t v) {
     if (have) gj_buf_printf(o, ",\"%s\":\"%08x\"", key, v);
     else gj_buf_printf(o, ",\"%s\":null", key);
@@ -2358,6 +3064,7 @@ int g6_garage_inspect(const gjsav_t *j0, gj_buf *o, char *err, size_t err_sz) {
         size_t ngs = garages(&v, NULL, 0, gs, 128);
         spots_t taken = {0};
         taken_spots(&v, &taken);
+        set32_t modm = {0};
         car_t *cars = calloc(v.n_veh + 1, sizeof *cars);
         cars_of(&v, &c.recs, cars);
         gj_buf_puts(o, ",\"vehicles\":[");
@@ -2487,6 +3194,14 @@ int g6_garage_inspect(const gjsav_t *j0, gj_buf *o, char *err, size_t err_sz) {
                 gj_buf_putc(o, '}');
             }
             free(w);
+            {
+                mstate_t ms;
+                if (gm_load(perr, sizeof perr) == 0 && mods_state(&v, &c.recs, car, r, &ms) == 0) {
+                    emit_car_mods(o, &v, &ms, r);
+                    mstate_free(&ms);
+                }
+                if (have_mh) set32_add(&modm, mh);
+            }
             gj_buf_printf(o, ",\"nameWords\":[\"%08x\",\"%08x\"]", (uint32_t)r->cols[VC_B3], (uint32_t)r->cols[VC_A5]);
             /* trunk */
             {
@@ -2509,6 +3224,8 @@ int g6_garage_inspect(const gjsav_t *j0, gj_buf *o, char *err, size_t err_sz) {
         }
         gj_buf_puts(o, "]");
         free(cars);
+        emit_mod_catalogue(o, modm.v, modm.n);
+        set32_free(&modm);
         /* spots */
         gj_buf_puts(o, ",\"spots\":[");
         int first = 1, nfree = 0;

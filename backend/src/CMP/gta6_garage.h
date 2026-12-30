@@ -68,6 +68,17 @@ typedef struct { uint32_t key; char from[24]; uint8_t to_bytes[8]; char to[12]; 
 typedef struct { uint32_t key; int add[3]; int n_add; } g6_garage_upgrade_t;   /* 0 turbo, 1 transmission, 2 nitrous */
 typedef struct { int is_guid; uint32_t key; uint64_t guid; uint32_t owner; } g6_garage_owner_t;
 
+/* the car editor (garage.py MODS / PAINT FINISH; experimental): {"key", "set": {slot: part | null}} and {"key", "finish"} */
+#define G6G_MOD_MAX 80
+typedef struct {
+    uint32_t key;
+    int n;
+    int slot[G6G_MOD_MAX];        /* index into the editor's slots (gm_slot_name) */
+    uint32_t word[G6G_MOD_MAX];
+    int has_word[G6G_MOD_MAX];    /* 0: the stock (null) */
+    uint32_t finish;              /* a finish: its item */
+} g6_garage_mod_t;
+
 typedef struct {
     g6_garage_add_t *add; size_t n_add;
     uint32_t *give; size_t n_give;
@@ -86,6 +97,8 @@ typedef struct {
     g6_garage_owner_t *owners; size_t n_owners;
     int renumber_all;
     uint32_t *renumber; size_t n_renumber;
+    g6_garage_mod_t *mods; size_t n_mods;
+    g6_garage_mod_t *finishes; size_t n_finishes;
 } g6_garage_choice_t;
 
 int g6_garage_parse(const uint8_t *t, size_t n, gj_span obj, g6_garage_choice_t *out, char *err, size_t err_sz);

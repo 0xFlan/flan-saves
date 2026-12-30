@@ -9,3 +9,6 @@ __pycache__/
 /save-editor/dist-ps5ui/
 backend/tools/out/
 release/out/
+# picture packs: only the shipped ones in save-editor/packs (car photos, with Save Garage's permission)
+*.pak
+!save-editor/packs/*.pak

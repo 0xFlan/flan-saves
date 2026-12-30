@@ -250,6 +250,16 @@ int cmp_heistprep_apply(gjsav_t *j, jv c, gj_buf *log, char *err, size_t err_sz)
 int cmp_shopintros_apply(gjsav_t *j, jv c, gj_buf *log, char *err, size_t err_sz);
 int cmp_storyblock_apply(gjsav_t *j, jv c, gj_buf *log, char *err, size_t err_sz);
 int cmp_encounters_apply(gjsav_t *j, jv c, gj_buf *log, char *err, size_t err_sz);
+int cmp_restock_apply(gjsav_t *j, jv c, gj_buf *log, char *err, size_t err_sz);
+/* gta6_weapons.c, for rangeRewards */
+int g6_wpn_awards_held(gjsav_t *j, const uint32_t *ids, int n, int *who, char *err, size_t err_sz);
+int g6_wpn_give_awards(gjsav_t *j, const uint32_t *awards, int n, int *who_out, char *err, size_t err_sz);
+int cmp_stylescans_apply(gjsav_t *j, jv c, gj_buf *log, char *err, size_t err_sz);
+int cmp_read_stylescans(gjsav_t *j, gj_buf *o, char *err, size_t err_sz);
+int cmp_racetrials_apply(gjsav_t *j, jv c, gj_buf *log, char *err, size_t err_sz);
+int cmp_read_racetrials(gjsav_t *j, gj_buf *o, char *err, size_t err_sz);
+int cmp_trackraces_apply(gjsav_t *j, jv c, gj_buf *log, char *err, size_t err_sz);
+int cmp_read_trackraces(gjsav_t *j, gj_buf *o, char *err, size_t err_sz);
 int cmp_stunts_edits(gjsav_t *j, jv c, gj_buf *log, char *err, size_t err_sz);
 int cmp_stuntdiscovery_apply(gjsav_t *j, jv groups, gj_buf *log, char *err, size_t err_sz);
 

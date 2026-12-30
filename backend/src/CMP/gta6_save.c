@@ -577,11 +577,21 @@ static int parse_world_obj(const uint8_t *t, size_t n, gj_span obj, g6_edits_t *
             if (jget_i64(t, n, val, "second", &ss, 0, err, err_sz) < 0) return -1;
             if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59)
                 return fail(err, err_sz, "bad_time: time must be hour 0-23, minute 0-59, second 0-59");
+            /* days: 0 to 30 days later (world.py DAYS_MAX), a plain integer; missing is 0 */
+            long long dd = 0;
+            {
+                gj_span dv;
+                int dp = 0;
+                if (jget_span(t, n, val, "days", &dv, &dp) < 0) return fail(err, err_sz, "bad_request: malformed JSON");
+                if (dp && (gj_i64(t, dv, &dd) < 0 || dd < 0 || dd > 30))
+                    return fail(err, err_sz, "bad_time: days must be a whole number from 0 to 30");
+            }
             e->world_has_time = 1;
             e->has_world = 1;
             e->world_hour = (int)hh;
             e->world_minute = (int)mm;
             e->world_second = (int)ss;
+            e->world_days = (int)dd;
         } else if (!strcmp(name, "health")) {
             double hv = 0;
             int is_int = 0;

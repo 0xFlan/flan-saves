@@ -304,6 +304,64 @@ int main(int argc, char **argv)
             go(kBtnDown, "st4-dpad");
             return 0;
         }
+        if (argc > 8 && std::strcmp(argv[8], "toggles") == 0)
+        {
+            // open group argv[7], switch every row on (Cross, Down), then save
+            for (int g = 0; g < std::atoi(argv[7]); ++g) go(kBtnDown, nullptr);
+            go(kBtnRight, nullptr);
+            for (int i = 0; i < 40; ++i) { go(kBtnCross, nullptr); go(kBtnDown, nullptr); }
+            go(0, "t0-all");
+            go(kBtnTriangle, "t1-saved");
+            return 0;
+        }
+        if (argc > 9 && std::strcmp(argv[8], "mods") == 0)
+        {
+            // Garage (group argv[7]): Mod a Car, the car argv[9] down the list, a finish, then the next tab's second row
+            for (int g = 0; g < std::atoi(argv[7]); ++g) go(kBtnDown, nullptr);
+            go(kBtnRight, nullptr);
+            go(kBtnDown, nullptr); go(kBtnDown, nullptr); go(kBtnDown, nullptr);
+            go(kBtnCross, "m0-cars");
+            for (int i = 0; i < std::atoi(argv[9]); ++i) go(kBtnDown, nullptr);
+            go(kBtnCross, "m1-paint");
+            go(kBtnDown, nullptr); go(kBtnCross, "m2-finish");
+            go(kBtnR1, nullptr); go(kBtnDown, nullptr); go(kBtnDown, nullptr); go(kBtnCross, "m3-bumper");
+            go(kBtnCircle, "m4-garage");
+            go(kBtnTriangle, "m5-saved");
+            return 0;
+        }
+        if (argc > 10 && std::strcmp(argv[8], "slide") == 0)
+        {
+            // open group argv[7], step argv[9] rows down, move the slider there argv[10] stops (minus: left), save
+            for (int g = 0; g < std::atoi(argv[7]); ++g) go(kBtnDown, nullptr);
+            go(kBtnRight, nullptr);
+            for (int i = 0; i < std::atoi(argv[9]); ++i) go(kBtnDown, nullptr);
+            const int n = std::atoi(argv[10]);
+            for (int i = 0; i < (n < 0 ? -n : n); ++i) go(n < 0 ? kBtnLeft : kBtnRight, nullptr);
+            go(kBtnDown, nullptr);
+            go(kBtnRight, nullptr);
+            go(kBtnUp, "s0-slid");
+            go(kBtnTriangle, "s1-saved");
+            return 0;
+        }
+        if (argc > 9 && std::strcmp(argv[8], "toggle") == 0)
+        {
+            // open group argv[7], switch on only the row argv[9] steps down, then save
+            for (int g = 0; g < std::atoi(argv[7]); ++g) go(kBtnDown, nullptr);
+            go(kBtnRight, nullptr);
+            for (int i = 0; i < std::atoi(argv[9]); ++i) go(kBtnDown, nullptr);
+            go(kBtnCross, "t0-one");
+            go(kBtnTriangle, "t1-saved");
+            return 0;
+        }
+        if (argc > 8 && std::strcmp(argv[8], "days") == 0)
+        {
+            // open group argv[7] (World), Days Later's dropdown, pick 3 days
+            for (int g = 0; g < std::atoi(argv[7]); ++g) go(kBtnDown, nullptr);
+            go(kBtnRight, nullptr); go(kBtnDown, nullptr); go(kBtnCross, "d0-choice");
+            go(kBtnDown, nullptr); go(kBtnDown, nullptr); go(kBtnDown, nullptr); go(kBtnCross, "d1-picked");
+            go(kBtnTriangle, "d2-review");
+            return 0;
+        }
         const int groups = argc > 7 ? std::atoi(argv[7]) : 6;
         char name[16];
         for (int g = 0; g < groups; ++g)
