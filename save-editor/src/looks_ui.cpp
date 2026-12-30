@@ -398,6 +398,25 @@ void set_tab_target()
     b.tab_w_target = text_width(Weight::Light, 27.0f, kTabNames[b.tab]);
 }
 
+// Right stick: move the grid by px; the focus keeps its column and moves only when its row leaves the view.
+void scroll_grid(float px)
+{
+    const int rows = (b.count + kCols - 1) / kCols;
+    const float view = kGridBottom - kGridTop;
+    const float max = rows * kCellH - view;
+    if (b.count <= 0 || max <= 0.0f) return;
+    float t = b.scroll_target + px;
+    t = t < 0.0f ? 0.0f : (t > max ? max : t);
+    b.scroll_target = t;
+    const int row = b.focus / kCols, col = b.focus % kCols;
+    const float y = row * kCellH;
+    if (y >= t - 0.5f && y + kCellH <= t + view + 0.5f) return;
+    int r = px > 0.0f ? static_cast<int>((t + kCellH - 0.5f) / kCellH) : static_cast<int>((t + view + 0.5f) / kCellH) - 1;
+    r = r < 0 ? 0 : (r >= rows ? rows - 1 : r);
+    int f = r * kCols + col;
+    b.focus = f >= b.count ? b.count - 1 : f;
+}
+
 void focus_visible()
 {
     const int row = b.focus / kCols;
@@ -549,6 +568,10 @@ void looks_open(int who, const char *now_id, void (*play_fn)(Cue))
 }
 
 bool looks_is_open() { return b.open; }
+void looks_scroll(float px)
+{
+    if (b.open && !b.kb.open && !b.sheet) scroll_grid(px);
+}
 
 bool looks_input(unsigned p, LookPick &pick, bool &has_pick)
 {

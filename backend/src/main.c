@@ -5217,6 +5217,77 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      if (garlic_transfer_header(req,(size_t)n,&early_job_id) != 0) goto mounted_file_request;
 
      /* Read-only file download — no lock needed */
+     /* Read-only access to screenshots and recordings: GET /api/captures lists them, /api/capture?path= downloads one */
+     if (strcmp(method, "GET") == 0 && (strcmp(url, "/api/captures") == 0 || strncmp(url, "/api/capture?", 13) == 0)) {
+         pid_t cpid = getpid();
+         kernel_set_ucred_uid(cpid, 0);
+         kernel_set_ucred_authid(cpid, 0x4800000000000010ULL);
+         if (url[12] == 's') {
+             size_t cap = 1 << 20, len = 0;
+             char *out = malloc(cap);
+             if (!out) { http_json(sock, "{\"error\":\"no memory\"}"); close(sock); return NULL; }
+             len += snprintf(out + len, cap - len, "{\"ok\":true,\"files\":[");
+             const char *roots[] = {"/user/av_contents", "/system_data/priv/av_contents", "/user/data/av_contents"};
+             char stack[64][MAX_PATH_LEN];
+             int depth[64], top = 0, first = 1;
+             for (int r = 0; r < 3; ++r) { snprintf(stack[top], MAX_PATH_LEN, "%s", roots[r]); depth[top++] = 0; }
+             while (top > 0 && len + 1024 < cap) {
+                 char dir[MAX_PATH_LEN]; int d = depth[--top];
+                 snprintf(dir, sizeof dir, "%s", stack[top]);
+                 DIR *dp = opendir(dir);
+                 if (!dp) continue;
+                 struct dirent *de;
+                 while ((de = readdir(dp)) && len + 1024 < cap) {
+                     if (de->d_name[0] == '.' || strpbrk(de->d_name, "\"\\")) continue;
+                     char full[MAX_PATH_LEN];
+                     snprintf(full, sizeof full, "%s/%s", dir, de->d_name);
+                     struct stat st;
+                     if (stat(full, &st) < 0) continue;
+                     if (S_ISDIR(st.st_mode)) { if (d < 6 && top < 64) { snprintf(stack[top], MAX_PATH_LEN, "%s", full); depth[top++] = d + 1; } continue; }
+                     if (!S_ISREG(st.st_mode)) continue;
+                     len += snprintf(out + len, cap - len, "%s{\"path\":\"%s\",\"size\":%lld,\"mtime\":%lld}", first ? "" : ",", full, (long long)st.st_size, (long long)st.st_mtime);
+                     first = 0;
+                 }
+                 closedir(dp);
+             }
+             len += snprintf(out + len, cap - len, "]}");
+             http_json(sock, out);
+             free(out);
+             close(sock);
+             return NULL;
+         }
+         char cpath[MAX_PATH_LEN] = {0};
+         char *np = strstr(url, "path=");
+         if (np) {
+             char *r = np + 5, *w = cpath;
+             while (*r && *r != '&' && w < cpath + sizeof cpath - 1) {
+                 if (*r == '%' && r[1] && r[2]) { char hex[3] = {r[1], r[2], 0}; *w++ = (char)strtol(hex, NULL, 16); r += 3; }
+                 else *w++ = *r++;
+             }
+         }
+         if ((strncmp(cpath, "/user/av_contents/", 18) && strncmp(cpath, "/system_data/priv/av_contents/", 30) && strncmp(cpath, "/user/data/av_contents/", 23)) || strstr(cpath, "..")) {
+             http_json(sock, "{\"error\":\"not a capture\"}"); close(sock); return NULL;
+         }
+         struct stat cst;
+         int cfd = stat(cpath, &cst) == 0 && S_ISREG(cst.st_mode) ? open(cpath, O_RDONLY) : -1;
+         if (cfd < 0) { http_json(sock, "{\"error\":\"File not found\"}"); close(sock); return NULL; }
+         char chdr[512];
+         int chl = snprintf(chdr, sizeof chdr, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n", (long long)cst.st_size);
+         send(sock, chdr, chl, 0);
+         char *cbuf = malloc(BUF_SIZE);
+         if (cbuf) {
+             ssize_t nr;
+             while ((nr = read(cfd, cbuf, BUF_SIZE)) > 0) {
+                 ssize_t off = 0;
+                 while (off < nr) { ssize_t k = send(sock, cbuf + off, nr - off, 0); if (k <= 0) goto cap_done; off += k; }
+             }
+             cap_done:
+             free(cbuf);
+         }
+         close(cfd);
+         close(sock);
+         return NULL;
+     }
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/download_file", 18) == 0) {
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); close(sock); return NULL; }
          char fname[512] = {0};

@@ -39,6 +39,7 @@ void picker_open(const PickerProvider &provider, void *ctx, void (*play)(ps5ui::
 bool picker_is_open();
 // Returns true when the browser closed this press.
 bool picker_input(unsigned pressed);
+void picker_scroll(float px); // right stick
 void picker_update(float dt);
 void picker_draw(ps5ui::Surface &s);
 } // namespace se

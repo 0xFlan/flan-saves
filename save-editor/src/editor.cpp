@@ -5146,6 +5146,44 @@ void editor_init(const Platform &platform)
     request_load();
 }
 
+// Right stick: move the pane by px. The selection stays unless it would leave the view; then it takes the first
+// row in view (scrolling down) or the last (scrolling up).
+void editor_scroll(float px)
+{
+    if (px == 0.0f || g.modal != Modal::None) return;
+    if (picker_is_open()) { picker_scroll(px); return; }
+    if (looks_is_open()) { looks_scroll(px); return; }
+    if (g.row_count <= 0) return;
+    const float visible = pane_bottom() - theme::kPaneTop;
+    const float max_scroll = content_height() + theme::kRowDescExtra - visible;
+    if (max_scroll <= 0.0f) return;
+    float t = g.scroll_target + px;
+    t = t < 0.0f ? 0.0f : (t > max_scroll ? max_scroll : t);
+    g.scroll_target = t;
+    // in view = the keep-in-view rule in editor_update would leave the scroll where it is
+    auto in_view = [&](int i) {
+        const float top = row_top(i) - theme::kPaneTop;
+        const float bottom = top + theme::kRowPitch + theme::kRowDescExtra;
+        float n = t;
+        if (top - n < theme::kRowPitch * 0.5f) n = top - theme::kRowPitch * 0.5f;
+        if (bottom - n > visible - theme::kRowPitch * 0.5f) n = bottom - visible + theme::kRowPitch * 0.5f;
+        n = n < 0.0f ? 0.0f : (n > max_scroll ? max_scroll : n);
+        return n - t < 0.5f && t - n < 0.5f;
+    };
+    int &sel = pane_index();
+    if (sel < g.row_count && in_view(sel)) return;
+    if (px > 0.0f)
+    {
+        for (int i = 0; i < g.row_count; ++i)
+            if (row_focusable(g.rows[i]) && in_view(i)) { sel = i; return; }
+    }
+    else
+    {
+        for (int i = g.row_count - 1; i >= 0; --i)
+            if (row_focusable(g.rows[i]) && in_view(i)) { sel = i; return; }
+    }
+}
+
 void editor_input(unsigned pressed)
 {
     if (!pressed)

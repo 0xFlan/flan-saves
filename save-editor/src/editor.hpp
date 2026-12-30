@@ -31,6 +31,7 @@ struct Platform
 
 void editor_init(const Platform &platform);
 void editor_input(unsigned pressed);
+void editor_scroll(float px); // right stick: move the list view, the selection follows only when it leaves it
 void editor_update(float dt);
 void editor_draw(ps5ui::Surface &surface, const ps5ui::Surface &background);
 

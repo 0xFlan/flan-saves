@@ -63,6 +63,7 @@ void looks_open(int who, const char *now_id, void (*play)(ps5ui::Cue));
 bool looks_is_open();
 // Handles one press. Returns true when the browser closed; has_pick is set when a look was chosen.
 bool looks_input(unsigned pressed, LookPick &pick, bool &has_pick);
+void looks_scroll(float px); // right stick
 void looks_update(float dt);
 void looks_draw(ps5ui::Surface &s, float dx, float alpha);
 } // namespace se

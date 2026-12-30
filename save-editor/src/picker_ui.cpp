@@ -119,6 +119,22 @@ void follow_tab()
     if (k.tab == 0) k.tab_off_target = 0.0f;
 }
 
+// Right stick: move the view by px; the focus stays unless it leaves the view, then takes the nearest visible row.
+void scroll_by(float px)
+{
+    const int n = count();
+    const float view = kListBottom - kListTop;
+    const float max = n * kPitch - view;
+    if (n <= 0 || max <= 0.0f) return;
+    float t = k.scroll_target + px;
+    t = t < 0.0f ? 0.0f : (t > max ? max : t);
+    k.scroll_target = t;
+    const float y = k.focus * kPitch;
+    if (y >= t - 0.5f && y + kPitch <= t + view + 0.5f) return;
+    int f = px > 0.0f ? static_cast<int>((t + kPitch - 0.5f) / kPitch) : static_cast<int>((t + view + 0.5f) / kPitch) - 1;
+    k.focus = f < 0 ? 0 : (f >= n ? n - 1 : f);
+}
+
 void follow()
 {
     const float view = kListBottom - kListTop;
@@ -190,6 +206,11 @@ void picker_open(const PickerProvider &provider, void *ctx, void (*play_fn)(Cue)
 }
 
 bool picker_is_open() { return k.open; }
+
+void picker_scroll(float px)
+{
+    if (k.open && !k.kb.open) scroll_by(px);
+}
 
 bool picker_input(unsigned p)
 {

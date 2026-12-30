@@ -277,6 +277,20 @@ int main(int argc, char **argv)
         for (int i = 0; i < std::atoi(argv[5]); ++i) go(kBtnDown, nullptr);
         go(0, "home");
         go(kBtnCross, "nav");
+        if (argc > 8 && std::strcmp(argv[8], "stick") == 0)
+        {
+            // open group argv[7], select its 3rd row, scroll the stick down, then back up
+            for (int g = 0; g < std::atoi(argv[7]); ++g) go(kBtnDown, nullptr);
+            go(kBtnRight, nullptr); go(kBtnDown, nullptr); go(kBtnDown, "st0-start");
+            for (int i = 0; i < 30; ++i) { editor_scroll(20.0f); editor_update(1.0f / 60.0f); }
+            go(0, "st1-down");
+            for (int i = 0; i < 400; ++i) { editor_scroll(36.0f); editor_update(1.0f / 60.0f); }
+            go(0, "st2-bottom");
+            for (int i = 0; i < 20; ++i) { editor_scroll(-20.0f); editor_update(1.0f / 60.0f); }
+            go(0, "st3-up");
+            go(kBtnDown, "st4-dpad");
+            return 0;
+        }
         const int groups = argc > 7 ? std::atoi(argv[7]) : 6;
         char name[16];
         for (int g = 0; g < groups; ++g)

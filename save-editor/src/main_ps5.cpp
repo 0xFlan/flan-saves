@@ -789,6 +789,7 @@ unsigned g_pad_buttons = 0;
 unsigned g_last_buttons = 0;
 unsigned g_repeat_dir = 0;
 unsigned g_repeat_ticks = 0;
+float g_rs_px = 0.0f; // right stick scroll this frame, pixels
 unsigned g_open_attempts = 0;
 unsigned g_read_failures = 0;
 unsigned g_frames = 0;
@@ -852,6 +853,7 @@ unsigned pad_pressed()
         g_pad_connected = false;
         g_last_buttons = 0;
         g_repeat_dir = 0;
+        g_rs_px = 0.0f;
         return 0;
     }
     g_pad_connected = true;
@@ -878,6 +880,11 @@ unsigned pad_pressed()
         g_repeat_ticks = 0;
     }
     g_last_buttons = buttons;
+    // Right stick scrolls the list view (editor_scroll), further = faster.
+    const int ry = static_cast<int>(data.ry) - 128;
+    const int dead = 40;
+    const int depth = (ry < 0 ? -ry : ry) - dead;
+    g_rs_px = depth > 0 ? (ry < 0 ? -1.0f : 1.0f) * (3.0f + depth * 33.0f / 88.0f) : 0.0f; // 3..36 px a frame
     return pressed;
 }
 
@@ -1183,6 +1190,8 @@ int main()
         }
         status_poll();
         editor_input(pad_pressed());
+        editor_scroll(g_rs_px);
+        g_rs_px = 0.0f;
         editor_update(dt);
         index ^= 1;
         editor_draw(frame, background);

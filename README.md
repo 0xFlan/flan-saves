@@ -85,6 +85,8 @@ file before it changes.
 | Triangle | Add a note to the save | Save the changes |
 | Square | Refresh the save list | |
 | L1 / R1 | | Previous / next group |
+| Left stick | Move, like the D-pad | Move, like the D-pad |
+| Right stick | Scroll up and down | Scroll up and down; push further to scroll faster |
 
 In a number pad, Triangle sets the highest value and Square sets the lowest. In a picker, L1 and R1 switch tabs.
 
@@ -142,6 +144,8 @@ The script builds the app, builds the payload with the app inside it, and writes
 - `backend/tests/` holds the host tests: golden tests against Save Garage, and fuzzing under ASan and UBSan.
 
 ## 10. Credits
+
+Based on Save Garage by NotHGM (https://github.com/NotHGM/save-garage), modified.
 
 - [Save Garage](https://github.com/NotHGM/save-garage) by NotHGM (GPL-3.0 with its additional terms, in its notice
   and credits files in `backend/`)
