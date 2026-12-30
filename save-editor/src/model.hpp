@@ -34,6 +34,7 @@ struct SaveEntry
     char title_name[96];
     char save_name[96];
     bool backup;
+    bool usb;       // on a USB drive (PS5/FLAN-SAVES or PS5/SAVEDATA/GARLIC), not installed
     int list_index; // SaveMgr idx for /api/mount
     // From the system's savedata.db (via /api/save_meta), when available.
     char subtitle[96];
@@ -453,7 +454,8 @@ bool parse_snapshots(const char *body, int length, SnapshotList &out);
 // "2026-12-25T18:27:28.00Z" -> Unix seconds (0 on failure).
 long long parse_iso_utc(const char *text);
 // Fills a SaveList's subtitle/detail/mtime from a /api/save_meta body.
-void merge_save_meta(SaveList &list, const char *body, int length);
+// uid: the console user the metadata belongs to (only that user's saves take it)
+void merge_save_meta(SaveList &list, const char *body, int length, const char *uid);
 void format_when(char *out, int capacity, unsigned long long epoch);
 
 // The mod shop's catalogue for the save's own car models (inspect garage.mods + paintFinishes). Too big for GtaState

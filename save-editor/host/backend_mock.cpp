@@ -85,6 +85,7 @@ bool api_list_saves(SaveList &out)
             copy_text(e.title_name, sizeof e.title_name, t[1]);
             copy_text(e.save_name, sizeof e.save_name, t[2]);
             e.backup = t[3][0] == '1';
+            copy_text(e.user_id, sizeof e.user_id, "1000000a");
             e.list_index = i++;
         }
         if (f) std::fclose(f);
@@ -100,7 +101,24 @@ bool api_list_saves(SaveList &out)
         copy_text(e.title_name, sizeof e.title_name, m.title_name);
         copy_text(e.save_name, sizeof e.save_name, m.save_name);
         e.backup = m.backup;
+        copy_text(e.user_id, sizeof e.user_id, "1000000a");
         e.list_index = i++;
+    }
+    // FLAN_SHARE=1: a shared console (a second user's save) and a save on a USB drive
+    int sarc = 0;
+    while (sarc < out.count && std::strcmp(out.items[sarc].save_name, "sdimg_SAVEDATASARC0000") != 0) ++sarc;
+    if (std::getenv("FLAN_SHARE") && !demo() && sarc < out.count)
+    {
+        SaveEntry &b = out.items[out.count++];
+        b = out.items[sarc];
+        copy_text(b.user_id, sizeof b.user_id, "1000000b");
+        b.list_index = i++;
+        SaveEntry &u = out.items[out.count++];
+        u = out.items[sarc];
+        copy_text(u.save_name, sizeof u.save_name, "sdimg_SAVEDATASARC0004");
+        u.user_id[0] = 0;
+        u.usb = true;
+        u.list_index = i++;
     }
     return true;
 }
@@ -114,9 +132,9 @@ bool api_users(UserList &out)
     return true;
 }
 bool api_export_usb(int, char *path, int cap, char *, int) { copy_text(path, cap, "/mnt/usb0/PS5/FLAN-SAVES/PPSA90001_SaveSlot_01_20261230-101500"); return true; }
-bool api_transfer(int idx, const char *uid, const char *aid, const char *tid, char *msg, int)
+bool api_transfer(int idx, const char *expect, const char *uid, const char *aid, const char *tid, char *msg, int)
 {
-    std::printf("[mock] transfer idx=%d uid=%s aid=%s tid=%s\n", idx, uid, aid, tid);
+    std::printf("[mock] transfer idx=%d expect=%s uid=%s aid=%s tid=%s\n", idx, expect, uid, aid, tid);
     msg[0] = 0;
     return true;
 }
@@ -179,7 +197,7 @@ bool api_save_meta(SaveList &list)
         char path[1024];
         std::snprintf(path, sizeof path, "%s/meta.json", real_dir());
         const int n = read_all(path, m, sizeof m);
-        if (n > 0) merge_save_meta(list, m, n);
+        if (n > 0) merge_save_meta(list, m, n, "1000000a");
         return true;
     }
     if (demo())
@@ -190,7 +208,7 @@ bool api_save_meta(SaveList &list)
             "{\"title_id\":\"PPSA90002\",\"dir\":\"World_A\",\"subtitle\":\"Year 3, Spring\",\"mtime\":\"2026-12-26T09:45:12.00Z\"},"
             "{\"title_id\":\"PPSA90003\",\"dir\":\"Career\",\"subtitle\":\"Season 2\",\"mtime\":\"2026-12-24T16:30:00.00Z\"},"
             "{\"title_id\":\"PPSA90004\",\"dir\":\"Farm1\",\"subtitle\":\"Day 112\",\"mtime\":\"2026-12-28T11:05:33.00Z\"}]}";
-        merge_save_meta(list, d, static_cast<int>(std::strlen(d)));
+        merge_save_meta(list, d, static_cast<int>(std::strlen(d)), "1000000a");
         return true;
     }
     const char *body = "{\"ok\":true,\"saves\":["
@@ -200,7 +218,10 @@ bool api_save_meta(SaveList &list)
         "{\"title_id\":\"PPSA01547\",\"dir\":\"SAVEDATASARC0003\",\"subtitle\":\"Photo/Shoot\",\"mtime\":\"2026-12-15T17:58:19.00Z\"},"
         "{\"title_id\":\"PPSA01547\",\"dir\":\"sce_sdmemory\",\"subtitle\":\"(Autosave) Too Much Baggage\",\"mtime\":\"2026-12-25T18:27:28.00Z\"},"
         "{\"title_id\":\"PPSA09663\",\"dir\":\"SAVESERVICE-LINE-0-0\",\"subtitle\":\"GameData 1/4\",\"mtime\":\"2026-12-15T07:03:40.00Z\"}]}";
-    merge_save_meta(list, body, static_cast<int>(std::strlen(body)));
+    merge_save_meta(list, body, static_cast<int>(std::strlen(body)), "1000000a");
+    const char *other = "{\"ok\":true,\"saves\":["
+        "{\"title_id\":\"PPSA01547\",\"dir\":\"SAVEDATASARC0000\",\"subtitle\":\"Ride Along\",\"mtime\":\"2026-12-29T20:05:00.00Z\"}]}";
+    merge_save_meta(list, other, static_cast<int>(std::strlen(other)), "1000000b");
     return true;
 }
 bool api_gta_named_stats(GtaState &state)

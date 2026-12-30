@@ -33,7 +33,9 @@ struct UserList
 bool api_list_saves(SaveList &out);
 bool api_users(UserList &out);
 bool api_export_usb(int list_index, char *path, int path_cap, char *error, int capacity);
-bool api_transfer(int list_index, const char *uid, const char *aid, const char *tid, char *message, int capacity);
+// expect: "TITLE/save" of the save at list_index when the list was read (Save Manager refuses a copy of another save)
+bool api_transfer(int list_index, const char *expect, const char *uid, const char *aid, const char *tid, char *message,
+                  int capacity);
 bool api_status(bool *mounted);
 bool api_mount(int list_index, char *error, int capacity);
 bool api_unmount(char *error, int capacity);
@@ -98,6 +100,7 @@ struct Job
     char uid[16];           // Transfer: the user to install for ("" = the save's own)
     char aid[20];           // Transfer: an Account ID typed in by hand ("" = the user's own)
     char tid[16];           // Transfer: another Title ID ("" = the same)
+    char expect[128];       // Transfer: "TITLE/save" of the listed save, checked by Save Manager before it copies
 };
 
 struct JobResult

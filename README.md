@@ -50,8 +50,9 @@ To have Flan Saves ready after every jailbreak, turn on **Autoload** for it in P
 ## 4. Edit a save
 
 1. Close the game you want to edit.
-2. Open Flan Saves. The left column lists every game that has saves on the console.
-3. Select the game, then the save.
+2. Open Flan Saves. The left column lists every game that has saves on the console or on a connected USB drive.
+3. Select the game, then the save. When more than one user on the console has saves of a game, each save shows its
+   user's name next to the date. Saves on a USB drive show **USB drive**.
 4. Pick a group on the left (Money, Character, Inventory and so on), then pick a value on the right.
 
    ![Editor groups and values](screenshots/money.jpg)
@@ -78,6 +79,9 @@ On the home screen, select a save and press **Options**:
 - **Copy to Another Account**: lists the users on the console with their Account IDs. Pick one to sign a copy of
   the save for that user and install it for them. Pick **Enter an Account ID** and type the 16-digit ID to sign a
   copy for an account on another console: the copy is written to `PS5/FLAN-SAVES/` on a USB drive, for that console.
+- **Install on This Console** (a save on a USB drive): lists the users on the console. Pick one to sign the save
+  for that user and install it. Flan Saves finds the saves in `PS5/FLAN-SAVES/` (from **Export to USB** or a copy for
+  another account) and in `PS5/SAVEDATA/GARLIC/`. The USB drive is left as it is.
 - **Change Region**: lists every other region's copy of the game (US / Americas, Europe / UK / Australia, Japan,
   Asia and so on) and installs a copy of the save for it. Pick **Enter a Title ID** to type one in.
 

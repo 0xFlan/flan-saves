@@ -232,7 +232,7 @@ void run_job(const Job &job, JobResult &r, void (*progress)(const char *))
             return;
         }
         char note[240] = {0};
-        if (!api_transfer(job.list_index, job.uid, job.aid, job.tid, note, sizeof note))
+        if (!api_transfer(job.list_index, job.expect, job.uid, job.aid, job.tid, note, sizeof note))
         {
             fail_with(r, "Couldn't copy this save.", note);
             return;

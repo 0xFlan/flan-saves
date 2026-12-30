@@ -177,7 +177,9 @@ GameKind game_kind(const char *title_id)
     {
         return GameKind::ReadyOrNot;
     }
-    if (same_text(title_id, "PPSA09663"))
+    // US, Europe, Japan, Asia
+    if (same_text(title_id, "PPSA09663") || same_text(title_id, "PPSA09664") || same_text(title_id, "PPSA09665") ||
+        same_text(title_id, "PPSA18727"))
     {
         return GameKind::DragonsDogma2;
     }
@@ -204,9 +206,19 @@ SaveLabel save_label(const char *title_id, const char *save_name)
         set_label(l, "Autosave", 0);
         return l;
     }
-    // System bookkeeping and the console's own automatic backups stay hidden.
-    if (starts_with(name, "sce_bu_") || starts_with(name, "sce_sdmemory") || starts_with(name, "sce_"))
+    // The console's own automatic backups stay hidden.
+    if (starts_with(name, "sce_bu_"))
     {
+        return l;
+    }
+    // A game that keeps its data with the system's save memory has all of it in sce_sdmemory; games with their own
+    // editor here keep only settings there.
+    if (starts_with(name, "sce_"))
+    {
+        if (game_kind(title_id) == GameKind::Unknown && starts_with(name, "sce_sdmemory"))
+        {
+            set_label(l, "Game Data", 40);
+        }
         return l;
     }
 
@@ -3294,7 +3306,7 @@ long long parse_iso_utc(const char *t)
     return days * 86400 + h * 3600 + mi * 60 + se;
 }
 
-void merge_save_meta(SaveList &list, const char *body, int length)
+void merge_save_meta(SaveList &list, const char *body, int length, const char *uid)
 {
     const char *limit = body + length;
     const char *at = find_array(body, limit, "\"saves\"");
@@ -3324,7 +3336,7 @@ void merge_save_meta(SaveList &list, const char *body, int length)
             {
                 name += 6;
             }
-            if (same_text(e.title_id, tid) && same_text(name, dir))
+            if (same_text(e.user_id, uid) && same_text(e.title_id, tid) && same_text(name, dir))
             {
                 copy_text(e.subtitle, sizeof e.subtitle, sub);
                 copy_text(e.detail, sizeof e.detail, detail);

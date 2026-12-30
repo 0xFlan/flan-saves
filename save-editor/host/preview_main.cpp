@@ -276,6 +276,15 @@ int main(int argc, char **argv)
         go(kBtnRight, nullptr);
         for (int i = 0; i < std::atoi(argv[5]); ++i) go(kBtnDown, nullptr);
         go(0, "home");
+        if (argc > 8 && std::strcmp(argv[8], "usbopts") == 0)
+        {
+            // a save on a USB drive: Options, Install on This Console, the first user, Install
+            go(kBtnOptions, "u0-options");
+            go(kBtnCross, "u1-users");
+            go(kBtnCross, "u2-confirm");
+            go(kBtnCross, "u3-done");
+            return 0;
+        }
         if (argc > 8 && std::strcmp(argv[8], "opts") == 0)
         {
             go(kBtnOptions, "o0-options");

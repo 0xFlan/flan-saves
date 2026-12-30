@@ -421,6 +421,7 @@ bool api_list_saves(SaveList &out)
         read_string(at, close + 1, "\"title_name\":", e.title_name, sizeof e.title_name);
         read_string(at, close + 1, "\"uid\":", e.user_id, sizeof e.user_id);
         e.backup = read_bool(at, close + 1, "\"backup\":");
+        e.usb = read_bool(at, close + 1, "\"usb\":");
         e.list_index = index++;
         if (e.title_id[0] && e.save_name[0])
         {
@@ -472,11 +473,24 @@ bool api_export_usb(int list_index, char *path, int path_cap, char *error, int c
     return true;
 }
 
-bool api_transfer(int list_index, const char *uid, const char *aid, const char *tid, char *message, int capacity)
+bool api_transfer(int list_index, const char *expect, const char *uid, const char *aid, const char *tid, char *message,
+                  int capacity)
 {
-    char url[160];
-    append_text(append_uint(append_text(url, url + sizeof url, "/api/mount_copy?idx="), url + sizeof url,
-                            static_cast<unsigned long long>(list_index)), url + sizeof url, "&keep=1");
+    char url[400];
+    char *u = append_text(append_uint(append_text(url, url + sizeof url, "/api/mount_copy?idx="), url + sizeof url,
+                                      static_cast<unsigned long long>(list_index)), url + sizeof url, "&keep=1");
+    if (expect && expect[0])
+    {
+        // hex, so any save name goes through the URL as it is
+        static const char kHex[] = "0123456789abcdef";
+        u = append_text(u, url + sizeof url, "&expect=");
+        for (const unsigned char *c = reinterpret_cast<const unsigned char *>(expect); *c && url + sizeof url - u > 3; ++c)
+        {
+            *u++ = kHex[*c >> 4];
+            *u++ = kHex[*c & 15];
+        }
+        *u = 0;
+    }
     int status = 0;
     int n = get(url, 60000, &status);
     if (n < 0 || status != 200 || read_string(g_body, g_body + n, "\"error\":", message, capacity))
@@ -687,18 +701,28 @@ static bool raw_node(const char *route, const char *section, const char *path, i
     return true;
 }
 
+// Each console user's own savedata.db, so a second user's saves (a shared console) get their own dates and titles.
 bool api_save_meta(SaveList &list)
 {
-    int status = 0;
-    const int n = get("/api/save_meta", 6000, &status);
-    if (n < 0 || status != 200 || !read_bool(g_body, g_body + n, "\"ok\":"))
+    bool any = false;
+    for (int i = 0; i < list.count; ++i)
     {
-        return false; // older Save Manager without the route: labels still work
-    }
-    merge_save_meta(list, g_body, n);
-    const char *off = find_text(g_body, g_body + n, "\"utc_offset\":");
-    if (off)
-    {
+        const char *uid = list.items[i].user_id;
+        bool seen = !uid[0];
+        for (int k = 0; k < i && !seen; ++k) seen = same_text(list.items[k].user_id, uid);
+        if (seen) continue;
+        char url[64];
+        append_text(append_text(url, url + sizeof url, "/api/save_meta?uid="), url + sizeof url, uid);
+        int status = 0;
+        const int n = get(url, 6000, &status);
+        if (n < 0 || status != 200 || !read_bool(g_body, g_body + n, "\"ok\":"))
+        {
+            continue; // older Save Manager without the route: labels still work
+        }
+        any = true;
+        merge_save_meta(list, g_body, n, uid);
+        const char *off = find_text(g_body, g_body + n, "\"utc_offset\":");
+        if (!off) continue;
         const char *c = off + 13;
         const bool negative = *c == '-';
         c += negative ? 1 : 0;
@@ -709,7 +733,7 @@ bool api_save_meta(SaveList &list)
         }
         set_utc_offset(negative ? -v : v);
     }
-    return true;
+    return any;
 }
 
 bool api_gta_named_stats(GtaState &state)

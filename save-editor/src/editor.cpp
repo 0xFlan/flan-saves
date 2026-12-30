@@ -283,9 +283,16 @@ bool g_notes_loaded = false;
 Keyboard g_note_kb;
 Keyboard g_id_kb;           // an Account ID or Title ID typed in from Save Options
 UserList g_users{};         // the console's users, from the last save list load
+// a console user's name, from the user ID (hex) of a save
+const char *user_name_of(const char *uid)
+{
+    for (int i = 0; i < g_users.count; ++i)
+        if (same_text(g_users.items[i].id, uid) && g_users.items[i].name[0]) return g_users.items[i].name;
+    return uid[0] ? uid : "Unknown user";
+}
 Job g_pending{};            // the Save Options job waiting for its confirm dialog
 bool g_modal_reopened = false; // a choice opened another modal; keep it
-enum class ChoiceMode { None, SaveOptions, Account, Region };
+enum class ChoiceMode { None, SaveOptions, UsbOptions, Account, Install, Region };
 ChoiceMode g_choice_mode = ChoiceMode::None;
 ChoiceMode g_id_mode = ChoiceMode::None;
 int g_opt_save = -1;        // SaveList index of the save Save Options was opened on
@@ -336,32 +343,40 @@ void notes_load()
     }
 }
 
-const char *note_for(const SaveEntry &e)
+// a note belongs to one user's save: "<user>/<save>" ("usb/<save>" on a USB drive); a note from before has the save
+// name alone and shows on that save for every user until it is changed
+void note_key(const SaveEntry &e, char *out, int cap)
+{
+    append_text(append_text(append_text(out, out + cap, e.usb ? "usb" : e.user_id), out + cap, "/"), out + cap, e.save_name);
+}
+
+int note_index(const SaveEntry &e)
 {
     if (!g_notes_loaded)
     {
         notes_load();
     }
+    char key[96];
+    note_key(e, key, sizeof key);
+    int legacy = -1;
     for (int i = 0; i < g_note_count; ++i)
     {
-        if (same_text(g_notes[i].title_id, e.title_id) && same_text(g_notes[i].save, e.save_name))
-        {
-            return g_notes[i].note;
-        }
+        if (!same_text(g_notes[i].title_id, e.title_id)) continue;
+        if (same_text(g_notes[i].save, key)) return i;
+        if (legacy < 0 && !e.usb && same_text(g_notes[i].save, e.save_name)) legacy = i;
     }
-    return "";
+    return legacy;
+}
+
+const char *note_for(const SaveEntry &e)
+{
+    const int i = note_index(e);
+    return i >= 0 ? g_notes[i].note : "";
 }
 
 void note_set(const SaveEntry &e, const char *text)
 {
-    int at = -1;
-    for (int i = 0; i < g_note_count; ++i)
-    {
-        if (same_text(g_notes[i].title_id, e.title_id) && same_text(g_notes[i].save, e.save_name))
-        {
-            at = i;
-        }
-    }
+    int at = note_index(e);
     if (!text[0])
     {
         if (at >= 0)
@@ -378,7 +393,7 @@ void note_set(const SaveEntry &e, const char *text)
         if (at >= 0)
         {
             copy_text(g_notes[at].title_id, sizeof g_notes[at].title_id, e.title_id);
-            copy_text(g_notes[at].save, sizeof g_notes[at].save, e.save_name);
+            note_key(e, g_notes[at].save, sizeof g_notes[at].save);
             char clean[96];
             int k = 0;
             for (const char *p = text; *p && k < 95; ++p)
@@ -595,7 +610,7 @@ void fmt_hours(char *out, int capacity, long long ms)
 
 void hours_load()
 {
-    static char buffer[8192];
+    static char buffer[32768];
     const int n = cache_read(buffer, sizeof buffer - 1);
     g.hours_count = 0;
     if (n <= 0)
@@ -645,12 +660,13 @@ void hours_load()
 
 void hours_save()
 {
-    static char buffer[8192];
+    static char buffer[32768];
     char *at = buffer;
     char *limit = buffer + sizeof buffer;
     for (int i = 0; i < g.hours_count; ++i)
     {
         const auto &h = g.hours[i];
+        if (limit - at < 160) break; // whole lines only (title, dir, two numbers)
         at = append_text(at, limit, h.title_id);
         at = append_text(at, limit, "|");
         at = append_text(at, limit, h.dir);
@@ -663,32 +679,34 @@ void hours_save()
     cache_write(buffer, static_cast<int>(at - buffer));
 }
 
+// Hours belong to one user's save: "<user>/<dir>"; hours learned before have the dir alone.
+int hours_slot(const SaveEntry &e)
+{
+    const char *dir = strip_sdimg(e.save_name);
+    char key[96];
+    append_text(append_text(append_text(key, key + sizeof key, e.usb ? "usb" : e.user_id), key + sizeof key, "/"),
+                key + sizeof key, dir);
+    int legacy = -1;
+    for (int i = 0; i < g.hours_count; ++i)
+    {
+        if (!same_text(g.hours[i].title_id, e.title_id)) continue;
+        if (same_text(g.hours[i].dir, key)) return i;
+        if (legacy < 0 && !e.usb && same_text(g.hours[i].dir, dir)) legacy = i;
+    }
+    return legacy;
+}
+
 // Hours known for a save at its current save time (or -1).
 long long hours_for(const SaveEntry &e)
 {
-    const char *dir = strip_sdimg(e.save_name);
-    for (int i = 0; i < g.hours_count; ++i)
-    {
-        const auto &h = g.hours[i];
-        if (same_text(h.title_id, e.title_id) && same_text(h.dir, dir) && (h.mtime == e.mtime || h.mtime == 0))
-        {
-            return h.play_ms;
-        }
-    }
+    const int i = hours_slot(e);
+    if (i >= 0 && (g.hours[i].mtime == e.mtime || g.hours[i].mtime == 0)) return g.hours[i].play_ms;
     return -1;
 }
 
 void hours_store(const SaveEntry &e, long long mtime, long long play_ms)
 {
-    const char *dir = strip_sdimg(e.save_name);
-    int slot = -1;
-    for (int i = 0; i < g.hours_count; ++i)
-    {
-        if (same_text(g.hours[i].title_id, e.title_id) && same_text(g.hours[i].dir, dir))
-        {
-            slot = i;
-        }
-    }
+    int slot = hours_slot(e);
     if (slot < 0 && g.hours_count < kMaxSaves)
     {
         slot = g.hours_count++;
@@ -699,7 +717,9 @@ void hours_store(const SaveEntry &e, long long mtime, long long play_ms)
     }
     auto &h = g.hours[slot];
     copy_text(h.title_id, sizeof h.title_id, e.title_id);
-    copy_text(h.dir, sizeof h.dir, dir);
+    h.dir[0] = 0;
+    append_text(append_text(append_text(h.dir, h.dir + sizeof h.dir, e.usb ? "usb" : e.user_id), h.dir + sizeof h.dir, "/"),
+                h.dir + sizeof h.dir, strip_sdimg(e.save_name));
     h.mtime = mtime;
     h.play_ms = play_ms;
     hours_save();
@@ -994,6 +1014,15 @@ void build_home_rows()
     }
     const Game &game = g.games[g.home_nav];
     const bool editable = game_editable(game.kind);
+    bool several_users = false;
+    const char *first_user = nullptr;
+    for (int i = 0; i < game.count && !several_users; ++i)
+    {
+        const SaveEntry &e = g.saves.items[game.saves[i]];
+        if (e.usb) continue;
+        if (!first_user) first_user = e.user_id;
+        else several_users = !same_text(first_user, e.user_id);
+    }
     for (int i = 0; i < game.count; ++i)
     {
         Row &r = add_row(RowKind::Open, RowId::Save, i, game.labels[i]);
@@ -1013,6 +1042,14 @@ void build_home_rows()
             copy_text(r.sublabel, sizeof r.sublabel, sub);
         }
         fmt_date(r.value, sizeof r.value, e.mtime, false);
+        // whose save it is, when more than one user's saves are here (a shared console), or that it's on a USB drive
+        if (e.usb || several_users)
+        {
+            char when[64];
+            copy_text(when, sizeof when, r.value);
+            char *v = append_text(r.value, r.value + sizeof r.value, e.usb ? "USB drive" : user_name_of(e.user_id));
+            if (when[0]) append_text(append_text(v, r.value + sizeof r.value, "  \xC2\xB7  "), r.value + sizeof r.value, when);
+        }
         char *at = r.desc;
         char *limit = r.desc + sizeof r.desc;
         const char *note = note_for(e);
@@ -4970,6 +5007,13 @@ void open_save_options()
     if (!e) return;
     g_opt_save = static_cast<int>(e - g.saves.items);
     g.choice_count = 0;
+    if (e->usb)
+    {
+        // a save on a USB drive (Export to USB, a copy for this account, or PS5/SAVEDATA/GARLIC): install it here
+        copy_text(g.choice_labels[g.choice_count++], 48, "Install on This Console");
+        options_menu(ChoiceMode::UsbOptions);
+        return;
+    }
     copy_text(g.choice_labels[g.choice_count++], 48, "Export to USB");
     copy_text(g.choice_labels[g.choice_count++], 48, "Copy to Another Account");
     copy_text(g.choice_labels[g.choice_count++], 48, "Change Region");
@@ -4983,6 +5027,24 @@ void pending_for(const SaveEntry &e, JobKind kind)
     g_pending.list_index = e.list_index;
     g_pending.game = game_kind(e.title_id);
     copy_text(g_pending.uid, sizeof g_pending.uid, e.user_id);
+    append_text(append_text(append_text(g_pending.expect, g_pending.expect + sizeof g_pending.expect, e.title_id),
+                            g_pending.expect + sizeof g_pending.expect, "/"),
+                g_pending.expect + sizeof g_pending.expect, e.save_name);
+}
+
+// Install on This Console: the users of this console, each signs the copy for their own account
+void open_install_menu()
+{
+    g.choice_count = 0;
+    for (int i = 0; i < g_users.count && g.choice_count < 12; ++i)
+        copy_text(g.choice_labels[g.choice_count++], 48, g_users.items[i].name);
+    if (!g.choice_count)
+    {
+        play(Cue::Error);
+        open_dialog("No Users", "No users were found on this console.", "OK", nullptr, DialogAction::Dismiss);
+        return;
+    }
+    options_menu(ChoiceMode::Install);
 }
 
 void open_account_menu()
@@ -5088,16 +5150,14 @@ void confirm_transfer(const SaveEntry &e)
             g_modal_reopened = true;
             return;
         }
-        at = append_text(at, end, "A copy of this save is signed for ");
-        const char *name = g_pending.uid;
-        for (int i = 0; i < g_users.count; ++i)
-            if (same_text(g_users.items[i].id, g_pending.uid)) name = g_users.items[i].name;
-        at = append_text(at, end, name);
+        at = append_text(at, end, e.usb ? "This save from the USB drive is signed for " : "A copy of this save is signed for ");
+        at = append_text(at, end, user_name_of(g_pending.uid));
         at = append_text(at, end, " and installed for that user.");
     }
-    append_text(at, end, " A save already there with the same name is kept as a backup first.");
-    (void)e;
-    open_dialog(g_pending.tid[0] ? "Change Region?" : "Copy to Account?", text, "Copy", "Cancel", DialogAction::Transfer);
+    append_text(at, end, e.usb ? " A save already there with the same name is kept as a backup first. The USB drive stays as it is."
+                               : " A save already there with the same name is kept as a backup first.");
+    open_dialog(g_pending.tid[0] ? "Change Region?" : e.usb ? "Install Save?" : "Copy to Account?", text,
+                e.usb ? "Install" : "Copy", "Cancel", DialogAction::Transfer);
     g_modal_reopened = true;
 }
 
@@ -5109,6 +5169,19 @@ bool save_options_choice()
     const SaveEntry *e = options_save();
     if (!e) return false;
     const int pick = g.choice_focus;
+    if (mode == ChoiceMode::UsbOptions)
+    {
+        open_install_menu();
+        return true;
+    }
+    if (mode == ChoiceMode::Install)
+    {
+        if (pick < 0 || pick >= g_users.count) return false;
+        pending_for(*e, JobKind::Transfer);
+        copy_text(g_pending.uid, sizeof g_pending.uid, g_users.items[pick].id);
+        confirm_transfer(*e);
+        return true;
+    }
     if (mode == ChoiceMode::SaveOptions)
     {
         if (pick == 0)
@@ -5496,21 +5569,14 @@ void handle_result(JobResult &r)
             g_opt_save = -1;
             g.game_count = build_games(g.saves, g.games, kMaxGames);
             bool changed = false;
-            for (int h = 0; h < g.hours_count; ++h)
+            for (int i = 0; i < g.saves.count; ++i)
             {
-                if (g.hours[h].mtime != 0)
+                const SaveEntry &e = g.saves.items[i];
+                const int h = e.mtime > 0 ? hours_slot(e) : -1;
+                if (h >= 0 && g.hours[h].mtime == 0)
                 {
-                    continue;
-                }
-                for (int i = 0; i < g.saves.count; ++i)
-                {
-                    const SaveEntry &e = g.saves.items[i];
-                    if (same_text(e.title_id, g.hours[h].title_id) && same_text(strip_sdimg(e.save_name), g.hours[h].dir) &&
-                        e.mtime > 0)
-                    {
-                        g.hours[h].mtime = e.mtime;
-                        changed = true;
-                    }
+                    g.hours[h].mtime = e.mtime;
+                    changed = true;
                 }
             }
             if (changed)

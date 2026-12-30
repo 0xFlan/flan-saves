@@ -1656,6 +1656,59 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      closedir(d);
  }
 
+ /* 4 capital letters and 5 digits, like PPSA01547 */
+ static int is_title_id_text(const char *t) {
+     for (int i = 0; i < 9; i++) {
+         if (i < 4 ? (t[i] < 'A' || t[i] > 'Z') : (t[i] < '0' || t[i] > '9')) return 0;
+     }
+     return 1;
+ }
+
+ /* /mnt/usbK/PS5/FLAN-SAVES/<TITLE>_<save>_.../ as Flan Saves writes it: Export to USB keeps the image in encrypted/,
+  * a copy for another account keeps it in the folder itself. Each sdimg_ image there is a save that can be installed. */
+ static void scan_flan_usb(const char *base) {
+     DIR *d = opendir(base);
+     if (!d) return;
+     struct dirent *ent;
+     while ((ent = readdir(d))) {
+         if (ent->d_name[0] == '.' || strlen(ent->d_name) < 10 || !is_title_id_text(ent->d_name) || ent->d_name[9] != '_')
+             continue;
+         for (int sub = 0; sub < 2; sub++) {
+             char folder[MAX_PATH_LEN];
+             if (snprintf(folder, sizeof(folder), "%s/%s%s", base, ent->d_name, sub ? "/encrypted" : "") >= (int)sizeof(folder))
+                 continue;
+             DIR *fd = opendir(folder);
+             if (!fd) continue;
+             struct dirent *fe;
+             while ((fe = readdir(fd))) {
+                 if (strncmp(fe->d_name, "sdimg_", 6) != 0 || !fe->d_name[6]) continue;
+                 char filepath[MAX_PATH_LEN];
+                 if (snprintf(filepath, sizeof(filepath), "%s/%s", folder, fe->d_name) >= (int)sizeof(filepath)) continue;
+                 struct stat fst;
+                 if (stat(filepath, &fst) < 0 || !S_ISREG(fst.st_mode)) continue;
+                 save_entry_t *s = save_alloc();
+                 if (!s) { closedir(fd); closedir(d); return; }
+                 snprintf(s->path, sizeof(s->path), "%s", filepath);
+                 snprintf(s->title_id, sizeof(s->title_id), "%.9s", ent->d_name);
+                 snprintf(s->save_name, sizeof(s->save_name), "%s", fe->d_name);
+                 snprintf(s->dir_name, sizeof(s->dir_name), "%s_%s", s->title_id, fe->d_name);
+                 s->is_backup = 0;
+                 s->user_id[0] = 0;
+                 s->is_usb = 1;
+                 s->is_ps4 = 0;
+                 int hfd = open(filepath, O_RDONLY);
+                 if (hfd >= 0) {
+                     uint8_t hdr;
+                     if (pread(hfd, &hdr, 1, 0) == 1 && hdr == 0x01) s->is_ps4 = 1;
+                     close(hfd);
+                 }
+             }
+             closedir(fd);
+         }
+     }
+     closedir(d);
+ }
+
  static void scan_saves(void) {
      g_save_count = 0;
 
@@ -1681,6 +1734,8 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          char usb_path[MAX_PATH_LEN];
          snprintf(usb_path, sizeof(usb_path), "/mnt/usb%d/PS5/SAVEDATA/GARLIC", u);
          scan_usb_saves(usb_path);
+         snprintf(usb_path, sizeof(usb_path), "/mnt/usb%d/PS5/FLAN-SAVES", u);
+         scan_flan_usb(usb_path);
      }
 
  }
@@ -6947,7 +7002,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          rd_file o;
          rc = dd2_apply_json(&f, body, body_len, &o, out, err, err_sz);
          if (rc == 0) {
-             game_backup(DD2_TITLE_ID, g_saves[g_mounted_idx].save_name, d, len);
+             game_backup(g_saves[g_mounted_idx].title_id, g_saves[g_mounted_idx].save_name, d, len);
              if (game_write_checked(path, o.data, o.len, d, len) < 0) { snprintf(err, err_sz, "Couldn't write %s (left as it was)", name); rc = -1; }
              else logprintf("[Flan Saves] Dragon's Dogma 2 apply: %s written (%zu bytes)\n", name, o.len);
              free((void *)o.key);
@@ -7095,8 +7150,11 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          const char *sn = g_saves[g_mounted_idx].save_name;
          int is_ron = !strcmp(g_saves[g_mounted_idx].title_id, RON_TITLE_ID) &&
                       (strstr(sn, "CommanderSlot") || strstr(sn, "MetaGameProfile") || strstr(sn, "LevelStats") || strstr(sn, "Achievements"));
-         int is_dd2 = !strcmp(g_saves[g_mounted_idx].title_id, DD2_TITLE_ID);
-         int is_ac6 = !strcmp(g_saves[g_mounted_idx].title_id, AC6_TITLE_ID) || !strcmp(g_saves[g_mounted_idx].title_id, "PPSA06774");
+         /* every region's copy: Dragon's Dogma 2 US, Europe, Japan, Asia; Armored Core VI Japan, Europe, US */
+         const char *mtid = g_saves[g_mounted_idx].title_id;
+         int is_dd2 = !strcmp(mtid, DD2_TITLE_ID) || !strcmp(mtid, "PPSA09664") || !strcmp(mtid, "PPSA09665") ||
+                      !strcmp(mtid, "PPSA18727");
+         int is_ac6 = !strcmp(mtid, AC6_TITLE_ID) || !strcmp(mtid, "PPSA06773") || !strcmp(mtid, "PPSA06774");
          int is_gta = gta6_title_supported(g_saves[g_mounted_idx].title_id);
          if (is_gta) { gta6_send_error(sock, "not_offered: GTA VI has its own editor"); return; }
          if (g_ed_buf) { gta6_send_error(sock, "Close the open file editor first"); return; }
@@ -7838,6 +7896,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              int lu = 0; sceUserServiceGetForegroundUser(&lu);
              snprintf(uid_hex, sizeof(uid_hex), "%x", (uint32_t)lu);
          }
+         for (const char *c = uid_hex; *c; c++)
+             if (!isxdigit((unsigned char)*c)) { http_json(sock, "{\"error\":\"uid must be a hex user ID\"}"); return; }
          size_t cap = 65536, pos = 0;
          char *resp = malloc(cap);
          if (!resp) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
@@ -9786,6 +9846,29 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
 
          save_entry_t *s = &g_saves[idx];
+         /* expect=<hex of "TITLE/save">: the save the app listed at that index; a USB drive connected or removed since
+          * then moves the list, and a copy must never be made of another save */
+         char *ex = strstr(url, "expect=");
+         if (ex) {
+             char want[320] = {0}, have[320];
+             int wn = 0;
+             for (const char *h = ex + 7; wn < (int)sizeof(want) - 1 && isxdigit((unsigned char)h[0]) && isxdigit((unsigned char)h[1]); h += 2) {
+                 char hx[3] = {h[0], h[1], 0};
+                 want[wn++] = (char)strtol(hx, NULL, 16);
+             }
+             snprintf(have, sizeof(have), "%s/%s", s->title_id, s->save_name);
+             /* the app keeps 95 bytes of a save name: a longer name is checked as far as it goes */
+             size_t wl = strlen(want);
+             if (strncmp(want, have, wl) != 0 || (strlen(have) != wl && wl < 100)) {
+                 http_json(sock, "{\"error\":\"The list of saves changed (a USB drive was connected or removed). Go back to the home screen, press Refresh and try again.\"}");
+                 return;
+             }
+         }
+         struct stat src_st;
+         if (stat(s->path, &src_st) == 0 && S_ISDIR(src_st.st_mode)) {
+             http_json(sock, "{\"error\":\"This save on the USB drive is a folder of decrypted files. Installing needs the save image, like the one Export to USB keeps in encrypted/.\"}");
+             return;
+         }
          kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
 
          /* Copy save to temp location */
