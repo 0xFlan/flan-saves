@@ -563,13 +563,76 @@
 .pcbar:hover{background:linear-gradient(90deg,rgba(0,112,255,.32),rgba(0,187,255,.16))}
 .pcbar-t{font-size:15px}
 .pcbar-b{background:var(--ac);color:#fff;font-weight:600;font-size:14px;padding:9px 18px;border-radius:999px;white-space:nowrap}
+
+/* ── The PS5 app's look: plain light type on a dark backdrop, thin row dividers, a white frame on what's picked,
+ *    dialogs and buttons as the app draws them ── */
+:root { --bg:#0b0d14; --s1:#14171f; --bd:rgba(255,255,255,.12); --ac:#ffffff; --ac2:#ffffff; --gl:rgba(255,255,255,.08);
+        --tx:#ffffff; --dm:rgba(255,255,255,.55); --lb:#08090e; }
+body { background:#0b0d14 radial-gradient(1200px 700px at 18% -8%, rgba(255,240,225,.10), transparent 60%);
+       font-weight:300; letter-spacing:0 }
+nav { height:76px; background:transparent; border-bottom:0; padding:0 48px; gap:4px }
+.logo { font-weight:300; font-size:30px; letter-spacing:0; text-transform:none; color:#fff; -webkit-text-fill-color:#fff; background:none; margin-right:28px }
+.tab, .mob-menu .tab { text-transform:none; letter-spacing:0; font-size:17px; font-weight:300; color:rgba(255,255,255,.62);
+        background:none; border:2px solid transparent; border-radius:6px; padding:7px 14px }
+.tab:hover { color:#fff; border-color:transparent; background:rgba(255,255,255,.06) }
+.tab.active, .mob-menu .tab.active { color:#fff; background:rgba(255,255,255,.08); border-color:#fff; border-radius:6px; box-shadow:none }
+.shut { background:none; border:2px solid rgba(255,255,255,.35); color:#fff; border-radius:999px; font-weight:400; text-transform:none; letter-spacing:0; padding:6px 16px }
+.shut:hover { background:#fff; color:#0b0d14; border-color:#fff }
+.user-btn { background:none; border:0; color:rgba(255,255,255,.75); font-weight:300; font-size:15px }
+.main { padding:0 32px }
+.left { background:transparent; border-right:1px solid var(--bd) }
+.right { background:transparent }
+.shdr, .desk-shdr { text-transform:none; letter-spacing:0; font-size:15px; font-weight:300; color:var(--dm); background:none; border-bottom:1px solid var(--bd) }
+.ptab { text-transform:none; font-weight:300; font-size:15px; background:none; border:2px solid transparent; color:var(--dm); border-radius:6px !important }
+.ptab.active { background:rgba(255,255,255,.08); color:#fff; border-color:#fff }
+.bulk-bar { background:none; border-bottom:1px solid var(--bd) }
+.bulk-bar .bulk-btn, .bulk-bar .bulk-btn.grn, #bulkDumpAll { background:none !important; color:rgba(255,255,255,.75) !important; border:1px solid rgba(255,255,255,.28);
+        border-radius:999px; text-transform:none; letter-spacing:0; font-weight:400; font-size:12px; padding:4px 12px }
+.bulk-bar .bulk-btn:hover:not(:disabled) { background:#fff !important; color:#0b0d14 !important }
+.bulk-bar .bulk-all, .bulk-bar .bulk-count { text-transform:none; letter-spacing:0; font-weight:300 }
+.sv { margin:0; border-radius:6px; border:2px solid transparent; border-bottom:1px solid var(--bd); padding:16px 18px; background:none; box-shadow:none; transition:background .12s }
+.sv:hover { background:rgba(255,255,255,.04) }
+.sv.sel { background:rgba(255,255,255,.08); border:2px solid #fff; box-shadow:none }
+.sv .tid { font-size:18px; font-weight:300; letter-spacing:0; color:#fff }
+.sv .sn { font-size:14px; font-weight:300; color:var(--dm) }
+.badge, .badge-ps4, .badge-ps5, .badge-usb, .badge-bu { background:none !important; color:var(--dm) !important; font-weight:300; font-size:12px; padding:0; border-radius:0 }
+.fi { font-size:17px; font-weight:300; padding:14px 18px; border-bottom:1px solid var(--bd); border-radius:0; margin:0 }
+.fi:hover { background:rgba(255,255,255,.04) }
+.fi.dir { color:#fff; font-weight:300 }
+.fi .sz { color:var(--dm); font-size:14px }
+.btn, .bbtn { background:rgba(255,255,255,.08); color:#fff; border:2px solid rgba(255,255,255,.35); border-radius:999px; font-weight:400;
+        text-transform:none; letter-spacing:0; box-shadow:none; padding:10px 28px; font-size:16px }
+.btn:hover, .bbtn:hover, .btn:focus-visible, .bbtn:focus-visible { background:#fff; color:#0b0d14; border-color:#fff; box-shadow:none; filter:none }
+.btn.red, .btn.grn { background:rgba(255,255,255,.08); color:#fff }
+.btn.red:hover, .btn.grn:hover { background:#fff; color:#0b0d14 }
+.modal-bg { background:rgba(0,0,0,.6); backdrop-filter:none }
+.modal { background:#262a35; border:1px solid rgba(255,255,255,.08); border-radius:6px; box-shadow:0 30px 80px rgba(0,0,0,.6); color:#fff }
+.modal h2, .modal h3 { font-weight:300; font-size:30px; letter-spacing:0; text-transform:none }
+input, select, textarea { border-radius:6px !important; background:rgba(0,0,0,.35) !important; border:1px solid rgba(255,255,255,.2) !important; color:#fff !important; font-weight:300 }
+input:focus, select:focus, textarea:focus { outline:none !important; border:2px solid #fff !important }
+.log { background:transparent; border-top:1px solid var(--bd) }
+.logbar { text-transform:none; letter-spacing:0; font-weight:300; color:var(--dm) }
+.pcbar { background:none; border:0; border-bottom:1px solid var(--bd); margin:0 32px; padding:16px 18px; border-radius:0 }
+.pcbar:hover { background:rgba(255,255,255,.04) }
+.pcbar-t { font-size:17px; font-weight:300; color:#fff }
+.pcbar-b { background:rgba(255,255,255,.08); color:#fff; border:2px solid rgba(255,255,255,.35); font-weight:400 }
+.pcbar:hover .pcbar-b { background:#fff; color:#0b0d14; border-color:#fff }
+.empty, .drop { border:0 !important; color:var(--dm) }
+.dh { opacity:.5 }
+nav > * { white-space:nowrap; flex-shrink:0 }
+nav { padding:0 32px; overflow:hidden }
+.logo { font-size:26px; margin-right:18px }
+.tab, .mob-menu .tab { font-size:16px; padding:6px 12px }
+.shut { font-size:13px; padding:5px 14px }
+.ll { color:rgba(255,255,255,.6) } .ll.ok { color:#fff } .ll.err { color:#ff8a8a } .ll.warn { color:#ffd27a }
+::-webkit-scrollbar-thumb { background:rgba(255,255,255,.2) }
 </style>
 </head>
 <body>
 
 <!-- ── Navigation ──────────────────────────────────── -->
 <nav>
-  <span class="logo">FLAN SAVES</span>
+  <span class="logo">Flan Saves</span>
   <div class="user-sel" id="usersel">
     <button class="user-btn" onclick="toggleUserDD()"><span id="curuser" data-i18n="common.loading">Loading...</span> <span class="arrow">&#9662;</span></button>
     <div class="user-dd" id="userdd"></div>
@@ -583,7 +646,7 @@
   <button class="tab" data-tab="settings" data-i18n="nav.settings" onclick="switchTab('settings')">Settings</button>
   <span class="spacer"></span>
   <button class="shut" data-i18n="nav.kill" onclick="shutdown()">Stop Flan Saves</button>
-  <span style="font-size:10px;color:#ffeb3b;margin-left:4px">__VERSION__</span>
+  <span style="font-size:12px;color:#8c94a8;margin-left:6px">__VERSION__</span>
   <a id="updnote" class="updnote" target="_blank" rel="noopener" style="display:none"></a>
   <button class="hamburger" onclick="toggleMenu()">&#9776;</button>
 </nav>
@@ -596,13 +659,13 @@
   <button class="tab" data-tab="online" onclick="switchTab('online')">Online Saves</button>
   <button class="tab" data-tab="settings" data-i18n="nav.settings" onclick="switchTab('settings')">Settings</button>
   <button class="shut" data-i18n="nav.kill" onclick="shutdown()">Stop Flan Saves</button>
-  <span style="font-size:10px;color:#ffeb3b">__VERSION__</span>
+  <span style="font-size:12px;color:#8c94a8">__VERSION__</span>
 </div>
 
 <!-- ── Back Up Everything to a Computer: the page for it ── -->
 <a class="pcbar" href="/pc">
   <span class="pcbar-t">Back up every save to this computer, or put them back</span>
-  <span class="pcbar-b">Back Up to This Computer &rarr;</span>
+  <span class="pcbar-b">Back Up to This Computer</span>
 </a>
 
 <!-- ── Main layout ─────────────────────────────────── -->
