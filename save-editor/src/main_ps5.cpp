@@ -7,6 +7,7 @@
 #include "../../ui/ps5ui.hpp"
 #include "backend.hpp"
 #include "editor.hpp"
+#include "tr.hpp"
 #include "util.hpp"
 
 #include <cstddef>
@@ -31,6 +32,7 @@ extern "C"
     int scePthreadAttrSetstacksize(void **attr, std::size_t size);
     int scePthreadCreate(void **thread, void **attr, void *(*entry)(void *), void *arg, const char *name);
     int sceSystemServiceHideSplashScreen();
+    int sceSystemServiceParamGetInt(int param_id, int *value);
 
     // Video
     int sceVideoOutOpen(int user_id, int bus_type, int index, const void *param);
@@ -1097,6 +1099,10 @@ int main()
     g_user_init_rc = sceUserServiceInitialize(nullptr);
     g_pad_init_rc = scePadInit();
     stage("services");
+
+    // the console's language (parameter 1) for the app's own words
+    int system_language = 1;
+    if (sceSystemServiceParamGetInt(1, &system_language) == 0) se::tr_init(system_language);
 
     // Video first so the splash can go away quickly.
     (void)sceSystemServiceHideSplashScreen();

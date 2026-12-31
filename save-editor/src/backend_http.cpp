@@ -18,6 +18,7 @@ extern "C"
                          unsigned int length);
     int sceNetBind(int socket, const void *address, unsigned int length);
     int sceNetListen(int socket, int backlog);
+    unsigned long long sceKernelGetProcessTime();
 }
 
 namespace se
@@ -104,11 +105,14 @@ void set_nonblocking(int descriptor)
     sceNetSetsockopt(descriptor, kSolSocket, kSoNonBlocking, &enabled, sizeof enabled);
 }
 
+const char *g_http_note = ""; // why the last request failed, for the support log
+
 // Talks to 127.0.0.1:kBackendPort. Returns body length, or -1 on failure.
 // The response is NUL terminated. idle_ms bounds the wait for more data.
-int http_request(const char *method, const char *path, const char *body, char *response,
-                 int capacity, int *status_code, int idle_ms)
+int http_request_raw(const char *method, const char *path, const char *body, char *response,
+                     int capacity, int *status_code, int idle_ms)
 {
+    g_http_note = "";
     if (status_code)
     {
         *status_code = 0;
@@ -141,6 +145,7 @@ int http_request(const char *method, const char *path, const char *body, char *r
     const int socket = open_socket(kBackendPort, false);
     if (socket < 0)
     {
+        g_http_note = "can't connect to Flan Saves on port 8082";
         return -1;
     }
     bool sent = send_all(socket, request, static_cast<int>(at - request));
@@ -208,9 +213,15 @@ int http_request(const char *method, const char *path, const char *body, char *r
     sceNetSocketClose(socket);
     if (!sent || used <= 0)
     {
+        g_http_note = !sent ? "couldn't send the request" : "no answer before the wait ran out";
         return -1;
     }
     incoming[used] = '\0';
+    if (header_end >= 0 && content_length >= 0 && used < header_end + content_length)
+    {
+        g_http_note = used >= static_cast<int>(sizeof incoming) - 1 ? "answer cut short: bigger than the app's buffer"
+                                                                    : "answer cut short: the wait ran out";
+    }
 
     int code = 0;
     const char *space = find_text(incoming, incoming + (used < 24 ? used : 24), " ");
@@ -231,6 +242,7 @@ int http_request(const char *method, const char *path, const char *body, char *r
     const char *header_marker = find_text(incoming, incoming + used, "\r\n\r\n");
     if (!header_marker)
     {
+        g_http_note = "answer without HTTP headers";
         return -1;
     }
     const int body_at = static_cast<int>(header_marker - incoming) + 4;
@@ -243,12 +255,68 @@ int http_request(const char *method, const char *path, const char *body, char *r
     {
         length = capacity - 1;
     }
+    if (used - body_at > capacity - 1)
+    {
+        g_http_note = "answer cut short: bigger than the reply buffer";
+    }
     for (int index = 0; index < length; ++index)
     {
         response[index] = incoming[body_at + index];
     }
     response[length] = '\0';
     return length;
+}
+
+// The app's own events for the support log (its failures and slow requests), sent to Flan Saves after each job.
+// The UI thread and the worker both add to it, so it is used under a small lock.
+char g_app_log[16384 + 1];
+int g_app_log_len = 0;
+unsigned long long g_app_log_dropped = 0;   // bytes of old lines dropped for room, ever
+volatile int g_app_log_lock = 0;
+void app_log_lock()
+{
+    while (__atomic_exchange_n(&g_app_log_lock, 1, __ATOMIC_ACQUIRE)) {}
+}
+void app_log_unlock() { __atomic_store_n(&g_app_log_lock, 0, __ATOMIC_RELEASE); }
+
+int http_request(const char *method, const char *path, const char *body, char *response,
+                 int capacity, int *status_code, int idle_ms)
+{
+    const unsigned long long t0 = sceKernelGetProcessTime();
+    int status = 0;
+    const int n = http_request_raw(method, path, body, response, capacity, &status, idle_ms);
+    if (status_code)
+    {
+        *status_code = status;
+    }
+    const unsigned ms = static_cast<unsigned>((sceKernelGetProcessTime() - t0) / 1000);
+    const bool failed = n < 0 || status >= 400 || g_http_note[0];
+    if ((failed || ms > 8000) && find_text(path, path + text_length(path), "/api/log/app") != path)
+    {
+        char line[400];
+        char *end = line + sizeof line;
+        char *at = append_text(line, end, failed ? "request failed: " : "slow request: ");
+        at = append_text(at, end, method);
+        at = append_text(at, end, " ");
+        const char *q = path;
+        while (*q && *q != '?' && at < end - 1) *at++ = *q++;
+        *at = '\0';
+        if (status)
+        {
+            at = append_text(at, end, ", status ");
+            at = append_int(at, end, status);
+        }
+        if (g_http_note[0])
+        {
+            at = append_text(at, end, ", ");
+            at = append_text(at, end, g_http_note);
+        }
+        at = append_text(at, end, ", ");
+        at = append_uint(at, end, ms);
+        append_text(at, end, " ms");
+        app_log(line);
+    }
+    return n;
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +376,76 @@ bool pldmgr_post(const char *path)
     return n > 0 && find_text(reply, reply + n, " 200") != nullptr;
 }
 
+} // namespace
+
+void app_log(const char *text)
+{
+    char line[480];
+    char *end = line + sizeof line - 2;
+    const unsigned long long ms = sceKernelGetProcessTime() / 1000;
+    char *at = append_text(line, end, "+");
+    at = append_uint(at, end, ms / 1000);
+    at = append_text(at, end, ".");
+    const unsigned frac = static_cast<unsigned>(ms % 1000);
+    if (frac < 100) at = append_text(at, end, "0");
+    if (frac < 10) at = append_text(at, end, "0");
+    at = append_uint(at, end, frac);
+    at = append_text(at, end, "s ");
+    at = append_text(at, end, text);
+    *at++ = '\n';
+    *at = '\0';
+    log_text(line);
+    const int n = static_cast<int>(at - line);
+    const int cap = static_cast<int>(sizeof g_app_log) - 1;
+    app_log_lock();
+    if (g_app_log_len + n > cap)
+    {
+        // the oldest whole lines go
+        int drop = g_app_log_len + n - cap;
+        while (drop < g_app_log_len && g_app_log[drop - 1] != '\n') ++drop;
+        if (drop > g_app_log_len) drop = g_app_log_len;
+        for (int i = drop; i < g_app_log_len; ++i) g_app_log[i - drop] = g_app_log[i];
+        g_app_log_len -= drop;
+        g_app_log_dropped += static_cast<unsigned long long>(drop);
+    }
+    for (int i = 0; i < n; ++i) g_app_log[g_app_log_len + i] = line[i];
+    g_app_log_len += n;
+    g_app_log[g_app_log_len] = '\0';
+    app_log_unlock();
+}
+
+void app_log_flush()
+{
+    // sent from a copy; lines added while it is sent stay for the next time
+    static char sending[sizeof g_app_log];
+    app_log_lock();
+    const int len = g_app_log_len;
+    const unsigned long long dropped_before = g_app_log_dropped;
+    for (int i = 0; i <= len; ++i) sending[i] = g_app_log[i];
+    app_log_unlock();
+    if (!len)
+    {
+        return;
+    }
+    static char reply[256];
+    int status = 0;
+    const int n = http_request_raw("POST", "/api/log/app", sending, reply, sizeof reply, &status, 1500);
+    if (n >= 0 && status == 200)
+    {
+        app_log_lock();
+        // the lines sent are the oldest ones, less what was dropped for room meanwhile (those were the sent ones)
+        const unsigned long long gone = g_app_log_dropped - dropped_before;
+        int sent = gone >= static_cast<unsigned long long>(len) ? 0 : len - static_cast<int>(gone);
+        if (sent > g_app_log_len) sent = g_app_log_len;
+        for (int i = sent; i < g_app_log_len; ++i) g_app_log[i - sent] = g_app_log[i];
+        g_app_log_len -= sent;
+        g_app_log[g_app_log_len] = '\0';
+        app_log_unlock();
+    }
+}
+
+namespace
+{
 int get(const char *path, int idle_ms, int *status)
 {
     return http_request("GET", path, nullptr, g_body, kMaxBody, status, idle_ms);
@@ -422,6 +560,8 @@ bool api_list_saves(SaveList &out)
         read_string(at, close + 1, "\"uid\":", e.user_id, sizeof e.user_id);
         e.backup = read_bool(at, close + 1, "\"backup\":");
         e.usb = read_bool(at, close + 1, "\"usb\":");
+        read_string(at, close + 1, "\"path\":", e.path, sizeof e.path);
+        read_string(at, close + 1, "\"owner\":", e.owner, sizeof e.owner);
         e.list_index = index++;
         if (e.title_id[0] && e.save_name[0])
         {
@@ -457,11 +597,28 @@ bool api_users(UserList &out)
     return true;
 }
 
-bool api_export_usb(int list_index, char *path, int path_cap, char *error, int capacity)
+// "&expect=" and the hex of "TITLE/save", so any save name goes through the URL as it is
+static char *append_expect(char *u, char *limit, const char *expect)
 {
-    char url[64];
-    append_uint(append_text(url, url + sizeof url, "/api/export_usb?idx="), url + sizeof url,
-                static_cast<unsigned long long>(list_index));
+    if (!expect || !expect[0]) return u;
+    static const char kHex[] = "0123456789abcdef";
+    u = append_text(u, limit, "&expect=");
+    for (const unsigned char *c = reinterpret_cast<const unsigned char *>(expect); *c && limit - u > 3; ++c)
+    {
+        *u++ = kHex[*c >> 4];
+        *u++ = kHex[*c & 15];
+    }
+    *u = 0;
+    return u;
+}
+
+bool api_export_usb(int list_index, const char *expect, char *path, int path_cap, char *error, int capacity, bool one_file)
+{
+    char url[400];
+    char *u = append_uint(append_text(url, url + sizeof url, "/api/export_usb?idx="), url + sizeof url,
+                          static_cast<unsigned long long>(list_index));
+    if (one_file) u = append_text(u, url + sizeof url, "&zip=1");
+    append_expect(u, url + sizeof url, expect);
     int status = 0;
     const int n = get(url, 180000, &status);
     if (n < 0 || status != 200 || read_string(g_body, g_body + n, "\"error\":", error, capacity))
@@ -473,24 +630,121 @@ bool api_export_usb(int list_index, char *path, int path_cap, char *error, int c
     return true;
 }
 
+// a JSON string's text with its line breaks (read_string makes them spaces)
+static bool read_lines(const char *start, const char *limit, const char *key, char *out, int capacity)
+{
+    const char *at = find_text(start, limit, key);
+    if (!at || capacity <= 0) return false;
+    at += text_length(key);
+    while (at < limit && *at == ' ') ++at;
+    if (at >= limit || *at != '"') return false;
+    ++at;
+    int k = 0;
+    while (at < limit && *at && *at != '"' && k < capacity - 1)
+    {
+        if (*at == '\\' && at + 1 < limit)
+        {
+            ++at;
+            if (*at == 'n') { out[k++] = '\n'; ++at; continue; }
+            if (*at == 't') { out[k++] = ' '; ++at; continue; }
+            if (*at == 'u')
+            {
+                char buf[5];
+                const int used = utf8_from_escape(at + 1, limit, buf);
+                if (used)
+                {
+                    for (int i = 0; buf[i] && k < capacity - 1; ++i) out[k++] = buf[i];
+                    at += 1 + (used > 0 ? used : -used);
+                    continue;
+                }
+            }
+        }
+        out[k++] = *at++;
+    }
+    out[k] = '\0';
+    return true;
+}
+
+bool api_get_json(const char *path, char *out, int capacity, char *error, int error_cap)
+{
+    int status = 0;
+    const int n = get(path, 300000, &status);
+    // an "error" that's empty isn't one
+    if (n < 0 || status != 200 || (read_string(g_body, g_body + n, "\"error\":", error, error_cap) && error[0]))
+    {
+        if (n < 0 || status != 200) error_from(g_body, n, status, error, error_cap, "no answer");
+        return false;
+    }
+    const int k = n < capacity - 1 ? n : capacity - 1;
+    for (int i = 0; i < k; ++i) out[i] = g_body[i];
+    out[k] = '\0';
+    return true;
+}
+
+bool api_bring_sources(int list_index, const char *expect, char *out, int capacity, char *error, int error_cap)
+{
+    char url[400];
+    append_expect(append_uint(append_text(url, url + sizeof url, "/api/bring_sources?idx="), url + sizeof url,
+                              static_cast<unsigned long long>(list_index)), url + sizeof url, expect);
+    int status = 0;
+    const int n = get(url, 60000, &status);
+    if (n < 0 || status != 200 || read_string(g_body, g_body + n, "\"error\":", error, error_cap))
+    {
+        if (n < 0 || status != 200) error_from(g_body, n, status, error, error_cap, "couldn't look for files");
+        return false;
+    }
+    char *w = out, *end = out + capacity;
+    *w = 0;
+    const char *limit = g_body + n;
+    const char *at = find_array(g_body, limit, "\"sources\"");
+    while (at && at < limit)
+    {
+        while (at < limit && (*at == ' ' || *at == ',' || *at == '\n')) ++at;
+        if (at >= limit || *at != '{') break;
+        const char *close = find_text(at + 1, limit, "}");
+        if (!close) break;
+        char id[2200], label[160];
+        if (read_string(at, close + 1, "\"id\":", id, sizeof id) && read_string(at, close + 1, "\"label\":", label, sizeof label) &&
+            end - w > text_length(id) + text_length(label) + 3)
+        {
+            w = append_text(append_text(append_text(append_text(w, end, id), end, "\t"), end, label), end, "\n");
+        }
+        at = close + 1;
+    }
+    return true;
+}
+
+bool api_bring_in(int list_index, const char *expect, const char *src, bool dry, char *text, int text_cap, char *error,
+                  int error_cap)
+{
+    static char url[3000];
+    char *u = append_uint(append_text(url, url + sizeof url, "/api/bring_in?idx="), url + sizeof url,
+                          static_cast<unsigned long long>(list_index));
+    u = append_text(append_text(u, url + sizeof url, "&src="), url + sizeof url, src);
+    if (dry) u = append_text(u, url + sizeof url, "&dry=1");
+    append_expect(u, url + sizeof url, expect);
+    int status = 0;
+    const int n = get(url, 600000, &status);
+    if (n < 0 || status != 200 || read_string(g_body, g_body + n, "\"error\":", error, error_cap))
+    {
+        if (n < 0 || status != 200) error_from(g_body, n, status, error, error_cap, dry ? "couldn't match the files" : "couldn't bring the files in");
+        return false;
+    }
+    text[0] = 0;
+    read_lines(g_body, g_body + n, "\"text\":", text, text_cap);
+    char warning[300];
+    if (read_string(g_body, g_body + n, "\"warning\":", warning, sizeof warning))
+        append_text(append_text(text + text_length(text), text + text_cap, "\n"), text + text_cap, warning);
+    return true;
+}
+
 bool api_transfer(int list_index, const char *expect, const char *uid, const char *aid, const char *tid, char *message,
                   int capacity)
 {
     char url[400];
     char *u = append_text(append_uint(append_text(url, url + sizeof url, "/api/mount_copy?idx="), url + sizeof url,
                                       static_cast<unsigned long long>(list_index)), url + sizeof url, "&keep=1");
-    if (expect && expect[0])
-    {
-        // hex, so any save name goes through the URL as it is
-        static const char kHex[] = "0123456789abcdef";
-        u = append_text(u, url + sizeof url, "&expect=");
-        for (const unsigned char *c = reinterpret_cast<const unsigned char *>(expect); *c && url + sizeof url - u > 3; ++c)
-        {
-            *u++ = kHex[*c >> 4];
-            *u++ = kHex[*c & 15];
-        }
-        *u = 0;
-    }
+    append_expect(u, url + sizeof url, expect);
     int status = 0;
     int n = get(url, 60000, &status);
     if (n < 0 || status != 200 || read_string(g_body, g_body + n, "\"error\":", message, capacity))
@@ -524,11 +778,26 @@ bool api_transfer(int list_index, const char *expect, const char *uid, const cha
     return true;
 }
 
-bool api_mount(int list_index, char *error, int capacity)
+// the save api_mount opened ("TITLE/save"), sent with each edit so Save Manager refuses it if another save was opened
+static char g_open_expect[128];
+
+// path?expect=<hex of the open save>
+static const char *edit_url(const char *path)
 {
-    char path[48];
-    append_uint(append_text(path, path + sizeof path, "/api/mount?idx="), path + sizeof path,
-                static_cast<unsigned long long>(list_index));
+    static char url[400];
+    char *u = append_text(url, url + sizeof url, path);
+    if (g_open_expect[0]) append_expect(u, url + sizeof url, g_open_expect);
+    for (char *c = url; *c; ++c)
+        if (*c == '&') { *c = '?'; break; } // the first parameter
+    return url;
+}
+
+bool api_mount(int list_index, const char *expect, char *error, int capacity)
+{
+    copy_text(g_open_expect, sizeof g_open_expect, expect ? expect : "");
+    char path[400];
+    append_expect(append_uint(append_text(path, path + sizeof path, "/api/mount?idx="), path + sizeof path,
+                              static_cast<unsigned long long>(list_index)), path + sizeof path, expect);
     int status = 0;
     const int n = get(path, 25000, &status);
     if (n < 0 || status != 200 || read_string(g_body, g_body + n, "\"error\":", error, capacity))
@@ -595,7 +864,7 @@ bool api_gta_stat_present(const char *base, const char *qualifier, const char *o
 bool api_gta_apply(const char *body, char *message, int capacity)
 {
     int status = 0;
-    const int n = post("/api/gta6/apply", body, 25000, &status);
+    const int n = post(edit_url("/api/gta6/apply"), body, 25000, &status);
     if (n < 0 || status != 200 || !read_bool(g_body, g_body + n, "\"ok\":"))
     {
         error_from(g_body, n, status, message, capacity, "the save rejected the edit");
@@ -629,7 +898,7 @@ bool api_game_inspect(GenericState &state, char *error, int capacity)
 bool api_game_apply(const char *body, char *message, int capacity)
 {
     int status = 0;
-    const int n = post("/api/game/apply", body, 90000, &status);
+    const int n = post(edit_url("/api/game/apply"), body, 90000, &status);
     if (n < 0 || status != 200 || !read_bool(g_body, g_body + n, "\"ok\":"))
     {
         error_from(g_body, n, status, message, capacity, "the save rejected the edit");
@@ -655,7 +924,26 @@ static bool raw_node(const char *route, const char *section, const char *path, i
 {
     char url[3400];
     char *at = append_text(url, url + sizeof url, route);
-    if (section && section[0])
+    const bool find = section && same_text(section, "?find");   // the search: path is the text to find
+    if (find)
+    {
+        at = append_text(at, url + sizeof url, "?find=");
+        static const char hex[] = "0123456789ABCDEF";
+        for (const char *p = path ? path : ""; *p && at < url + sizeof url - 4; ++p)
+        {
+            const unsigned char c = static_cast<unsigned char>(*p);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')
+                *at++ = static_cast<char>(c);
+            else
+            {
+                *at++ = '%';
+                *at++ = hex[c >> 4];
+                *at++ = hex[c & 15];
+            }
+        }
+        *at = '\0';
+    }
+    else if (section && section[0])
     {
         at = append_text(at, url + sizeof url, "?section=");
         at = append_text(at, url + sizeof url, section);
@@ -794,12 +1082,39 @@ bool api_gta_restore(const char *id, char *message, int capacity)
     at = append_text(at, body + sizeof body, id);
     append_text(at, body + sizeof body, "\"}");
     int status = 0;
-    const int n = post("/api/gta6/restore", body, 25000, &status);
+    const int n = post(edit_url("/api/gta6/restore"), body, 25000, &status);
     if (n < 0 || status != 200 || !read_bool(g_body, g_body + n, "\"ok\":"))
     {
         error_from(g_body, n, status, message, capacity, "restore failed");
         return false;
     }
+    return true;
+}
+
+unsigned long long app_ms()
+{
+    return sceKernelGetProcessTime() / 1000;
+}
+
+bool api_save_log(char *place, int place_cap, bool *on_usb, char *error, int error_cap)
+{
+    app_log_flush();
+    int status = 0;
+    const int n = get("/api/diag/save", 30000, &status);
+    if (n < 0 || status != 200)
+    {
+        copy_text(error, error_cap, "Flan Saves didn't answer.");
+        return false;
+    }
+    const char *limit = g_body + n;
+    if (read_string(g_body, limit, "\"error\":", error, error_cap))
+    {
+        return false;
+    }
+    char where[16] = {0};
+    read_string(g_body, limit, "\"where\":", where, sizeof where);
+    *on_usb = same_text(where, "usb");
+    read_string(g_body, limit, *on_usb ? "\"path\":" : "\"url\":", place, place_cap);
     return true;
 }
 

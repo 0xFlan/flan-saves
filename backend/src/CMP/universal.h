@@ -45,6 +45,11 @@ int uv_inspect_lists(const rd_file *files, size_t n, const uv_meta *meta, gj_buf
 int uv_browse(const rd_file *files, size_t n, const char *section, const char *path_json, size_t offset, gj_buf *out,
               char *err, size_t err_sz);
 
+/* Search the Save Data: every value or group (in any file) whose name or value has text in it (any case), at most 100:
+ * {"found":[{"section","file","path":[the parent's keys and indexes],"index","label","where","kind","raw"}],"more":bool}.
+ * index is the value's place in its parent, so uv_browse(section, path, index / 200 * 200) lists it. */
+int uv_find(const rd_file *files, size_t n, const char *text, gj_buf *out, char *err, size_t err_sz);
+
 /* Apply body {"edits":[{"id":"u.<file>.<hash>","old":..,"value":..}]}: only ids starting "u." are this module's (the
  * rest are ignored). *outs (malloc'ed) are the changed files, whole, each checked by reading it again; changed gets
  * "Label old -> new" strings ("..." entries joined by commas, without brackets). *n_edits: how many edits were

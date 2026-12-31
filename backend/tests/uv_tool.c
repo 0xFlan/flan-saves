@@ -4,6 +4,7 @@
  *   uv_tool catalog PAKSDIR OUT                      -> ue_catalog_build_all: every asset of a game's paks / IoStore
  *   uv_tool paks PAKSDIR                             -> every file path in the paks and IoStore containers
  *   uv_tool browse SECTION PATH OFFSET FILE...       -> the Save Data browser ("" section for the file list)
+ *   uv_tool find TEXT FILE...                        -> the Save Data search
  *   uv_tool apply OUTDIR BODY.json FILE...           -> writes the changed files to OUTDIR, prints "changed"
  *   uv_tool fuzz SEED ROUNDS FILE...                 -> mutates the files and reads / browses / applies each */
 #include <stdio.h>
@@ -67,7 +68,7 @@ int main(int argc, char **argv) {
         printf("skipped %d\n", skipped);
         return 0;
     }
-    int first = !strcmp(cmd, "apply") ? 4 : !strcmp(cmd, "vfind") ? 5 : !strcmp(cmd, "browse") ? 5 : !strcmp(cmd, "fuzz") ? 4 : 2;
+    int first = !strcmp(cmd, "apply") ? 4 : !strcmp(cmd, "vfind") ? 5 : !strcmp(cmd, "browse") ? 5 : !strcmp(cmd, "fuzz") ? 4 : !strcmp(cmd, "find") ? 3 : 2;
     rd_file files[64];
     size_t nf = 0;
     for (int i = first; i < argc && nf < 64; i++) {
@@ -141,6 +142,14 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (!strcmp(cmd, "find")) {
+        gj_buf o;
+        gj_buf_init(&o);
+        if (uv_find(files, nf, argv[2], &o, err, sizeof err) < 0) { fprintf(stderr, "error: %s\n", err); return 1; }
+        printf("%s\n", o.data ? o.data : "");
+        gj_buf_free(&o);
+        return 0;
+    }
     if (!strcmp(cmd, "apply")) {
         size_t bl;
         char *body = (char *)slurp(argv[3], &bl);
@@ -193,6 +202,13 @@ int main(int argc, char **argv) {
             gj_buf_init(&l);
             int nfields;
             uv_inspect_lists(&one, 1, &meta, &g, &a, &l, &nfields, err, sizeof err);
+            {
+                gj_buf fo;
+                gj_buf_init(&fo);
+                static const char *const Q[] = {"a", "e", "1", "true", "Name"};
+                if (uv_find(&one, 1, Q[r % 5], &fo, err, sizeof err) == 0) must_json("find", fo.data, fo.len);
+                gj_buf_free(&fo);
+            }
             {
                 gj_buf all;
                 gj_buf_init(&all);

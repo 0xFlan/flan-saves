@@ -3,6 +3,7 @@
 //   preview FONT_DIR OUT_DIR
 #include "../../ui/host/host_support.hpp"
 #include "../src/editor.hpp"
+#include "../src/tr.hpp"
 #include "../src/looks_ui.hpp"
 #include "../src/picker_ui.hpp"
 #include <cstring>
@@ -67,6 +68,7 @@ void footer(void *, char *out, int cap) { int k = 0; for (bool b : sel) k += b; 
 
 int main(int argc, char **argv)
 {
+    if (const char *lang = std::getenv("FLAN_LANG")) se::tr_init(std::atoi(lang)); // the system's language number
     if (argc < 3) { std::fprintf(stderr, "usage: preview FONT_DIR OUT_DIR\n"); return 2; }
     ps5ui_host::load_fonts(argv[1]);
     ps5ui::Surface bg, s;
@@ -203,6 +205,13 @@ int main(int argc, char **argv)
         {0, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnRight, "s0-character"},
         {kBtnCross, "s1-keyboard"}, {kBtnCross, nullptr}, {kBtnCross, nullptr}, {kBtnR2, "s2-typed"}, {kBtnOptions, "s3-done"},
     };
+    // the Save Data search: Search Save Data, type "a", the results, go to the first one
+    const Step find_script[] = {
+        {0, nullptr}, {kBtnRight, nullptr}, {kBtnCross, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr},
+        {kBtnDown, nullptr}, {kBtnRight, nullptr}, {kBtnCross, "f0-files"}, {kBtnCross, "f1-keyboard"}, {kBtnDown, nullptr}, {kBtnCross, nullptr}, {kBtnR2, "f2-found"},
+        {kBtnDown, nullptr}, {kBtnDown, "f3-first"}, {kBtnCross, "f4-there"}, {kBtnCross, "f5-text"},
+    };
     const Step about_script[] = {
         {0, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, nullptr}, {kBtnDown, "a0-about-nav"},
         {kBtnRight, "a1-about-pane"},
@@ -283,6 +292,82 @@ int main(int argc, char **argv)
             go(kBtnCross, "u1-users");
             go(kBtnCross, "u2-confirm");
             go(kBtnCross, "u3-done");
+            return 0;
+        }
+        if (argc > 8 && std::strcmp(argv[8], "all") == 0)
+        {
+            // Options away from a save: Back Up Everything (confirm, done), then Install Everything (user, confirm, done)
+            go(kBtnLeft, "a0-nav");
+            go(kBtnOptions, "a1-menu");
+            go(kBtnCross, nullptr); go(kBtnDown, nullptr);
+            go(kBtnCross, "a2-confirm");
+            go(kBtnCross, "a3-done");
+            go(kBtnCross, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnDown, nullptr); go(kBtnCross, "a4-users");
+            go(kBtnCross, "a5-confirm");
+            go(kBtnCross, "a6-done");
+            return 0;
+        }
+        if (argc > 8 && std::strcmp(argv[8], "pc") == 0)
+        {
+            // Options away from a save: Back Up Everything, To a Computer (the steps when none is connected, or the
+            // computers), the confirm, the result
+            go(kBtnLeft, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnCross, "p0-where");
+            go(kBtnCross, "p1-computers");
+            if (!std::getenv("FLAN_PC")) { go(kBtnCross, "p1b-again"); return 0; }
+            go(kBtnDown, nullptr); go(kBtnDown, "p2-another"); go(kBtnCross, "p3-setup"); go(kBtnCircle, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnCross, nullptr); go(kBtnCross, nullptr);
+            go(kBtnCross, "p4-confirm");
+            go(kBtnCross, "p5-done");
+            return 0;
+        }
+        if (argc > 8 && std::strcmp(argv[8], "pcin") == 0)
+        {
+            // Options away from a save: Install Everything from a Computer, the user, the computer, the confirm
+            go(kBtnLeft, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnDown, "i0-menu");
+            go(kBtnCross, "i1-users");
+            go(kBtnCross, "i2-computers");
+            go(kBtnCross, "i3-confirm");
+            go(kBtnCross, "i4-result");
+            return 0;
+        }
+        if (argc > 8 && std::strcmp(argv[8], "bring") == 0)
+        {
+            // Options, Bring In Files, the first source, the plan, the result
+            go(kBtnOptions, nullptr); go(kBtnDown, nullptr); go(kBtnDown, "b0-options");
+            go(kBtnCross, "b1-sources");
+            go(kBtnCross, "b2-plan");
+            go(kBtnCross, "b3-done");
+            return 0;
+        }
+        if (argc > 8 && std::strcmp(argv[8], "trash") == 0)
+        {
+            // Options away from a save: Trash (put back, empty), Bring Back a Replaced Save; then Delete on a save
+            go(kBtnLeft, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnDown, nullptr); go(kBtnDown, "t0-menu");
+            go(kBtnCross, "t1-trash"); go(kBtnCross, "t2-confirm"); go(kBtnCross, "t3-done"); go(kBtnCross, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnDown, nullptr); go(kBtnDown, nullptr); go(kBtnDown, nullptr);
+            go(kBtnCross, "t4-replaced"); go(kBtnCross, "t5-confirm"); go(kBtnCross, "t6-done"); go(kBtnCross, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnDown, nullptr); go(kBtnDown, nullptr); go(kBtnCross, nullptr);
+            go(kBtnDown, nullptr); go(kBtnDown, "t7-empty"); go(kBtnCross, "t8-confirm"); go(kBtnCross, "t9-done"); go(kBtnCross, nullptr);
+            go(kBtnRight, nullptr);
+            go(kBtnOptions, nullptr); for (int i = 0; i < 5; ++i) go(kBtnDown, nullptr);
+            go(0, "ta-options");
+            go(kBtnCross, "tb-confirm"); go(kBtnCross, "tc-done");
+            return 0;
+        }
+        if (argc > 8 && std::strcmp(argv[8], "logs") == 0)
+        {
+            // Save a Log: from the game list (Options, the menu's last item, the result), then from a save's Options
+            go(kBtnLeft, "l0-nav");
+            go(kBtnOptions, nullptr); go(kBtnUp, "l1-ask");
+            go(kBtnCross, "l2-saved");
+            go(kBtnCross, nullptr);
+            go(kBtnRight, nullptr);
+            go(kBtnOptions, nullptr); go(kBtnUp, "l3-options");
+            go(kBtnCross, "l4-saved");
             return 0;
         }
         if (argc > 8 && std::strcmp(argv[8], "opts") == 0)
@@ -410,8 +495,10 @@ int main(int argc, char **argv)
     const bool stats_mode = argc > 3 && std::strcmp(argv[3], "stats") == 0;
     const bool world_mode = argc > 3 && std::strcmp(argv[3], "world") == 0;
     const bool items_mode = argc > 3 && std::strcmp(argv[3], "items") == 0;
-    const Step *steps = raw_mode ? raw_script : wx_mode ? wx_script : cmp_mode ? cmp_script : gar_mode ? gar_script : wd_mode ? wd_script : body_mode ? body_script : guns_mode ? guns_script : about_mode ? about_script : uvs_mode ? uvs_script : uv_mode ? uv_script : dd2_mode ? dd2_script : ron_mode ? ron_script : notes_mode ? notes_script : money_mode ? money_script : looks_mode ? looks_script : items_mode ? items_script : world_mode ? world_script : (stats_mode ? stats_script : script);
-    const int nsteps = raw_mode ? static_cast<int>(sizeof raw_script / sizeof raw_script[0])
+    const bool find_mode = argc > 3 && std::strcmp(argv[3], "find") == 0;
+    const Step *steps = find_mode ? find_script : raw_mode ? raw_script : wx_mode ? wx_script : cmp_mode ? cmp_script : gar_mode ? gar_script : wd_mode ? wd_script : body_mode ? body_script : guns_mode ? guns_script : about_mode ? about_script : uvs_mode ? uvs_script : uv_mode ? uv_script : dd2_mode ? dd2_script : ron_mode ? ron_script : notes_mode ? notes_script : money_mode ? money_script : looks_mode ? looks_script : items_mode ? items_script : world_mode ? world_script : (stats_mode ? stats_script : script);
+    const int nsteps = find_mode ? static_cast<int>(sizeof find_script / sizeof find_script[0])
+                     : raw_mode ? static_cast<int>(sizeof raw_script / sizeof raw_script[0])
                      : wx_mode ? static_cast<int>(sizeof wx_script / sizeof wx_script[0])
                      : cmp_mode ? static_cast<int>(sizeof cmp_script / sizeof cmp_script[0])
                      : gar_mode ? static_cast<int>(sizeof gar_script / sizeof gar_script[0])

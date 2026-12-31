@@ -288,6 +288,11 @@
       font-family: 'SF Mono', Consolas, monospace; font-size: 11px; line-height: 1.7;
     }
 
+    .logbar { display: flex; justify-content: space-between; align-items: center }
+    .updnote { font-size: 11px; color: #111; background: #ffeb3b; border-radius: 10px; padding: 2px 8px; margin-left: 8px; text-decoration: none; white-space: nowrap }
+    .loglink { position: relative; z-index: 2; color: var(--dm); text-decoration: none; font-size: 11px; letter-spacing: .3px }
+    .loglink:hover { color: var(--ok) }
+
     .ll { color: #4a6a5a; animation: fadeIn .2s ease }
     .ll.err { color: var(--er) }
     .ll.warn { color: #c89b00 }
@@ -574,6 +579,7 @@
   <span class="spacer"></span>
   <button class="shut" data-i18n="nav.kill" onclick="shutdown()">Stop Flan Saves</button>
   <span style="font-size:10px;color:#ffeb3b;margin-left:4px">__VERSION__</span>
+  <a id="updnote" class="updnote" target="_blank" rel="noopener" style="display:none"></a>
   <button class="hamburger" onclick="toggleMenu()">&#9776;</button>
 </nav>
 <div class="mob-menu" id="mobmenu">
@@ -620,7 +626,7 @@
 
 <!-- ── Log panel ───────────────────────────────────── -->
 <div class="logw">
-  <div class="shdr" data-i18n="layout.terminal">Terminal</div>
+  <div class="shdr logbar"><span data-i18n="layout.terminal">Terminal</span><a class="loglink" href="/api/diag?download=1" download="flan-saves-log.txt" title="A text file with this console's saves and what Flan Saves did, to send with a problem report. User names, Account IDs and IP addresses are left out.">Download Support Log</a></div>
   <div class="log" id="log"></div>
 </div>
 
@@ -720,6 +726,8 @@ function esc(s) {
 }
 
 function log(m, c) {
+  /* errors shown here go to Flan Saves' own log too, for the support log */
+  if (c === 'err') fetch('/api/log/app', {method: 'POST', body: 'web: ' + String(m).slice(0, 400)}).catch(() => {});
   const d = $('log'), t = new Date().toLocaleTimeString();
   d.innerHTML += '<div class="ll' + (c ? ' ' + c : '') + '">'
     + '<span class="t">' + t + '</span>' + esc(m) + '</div>';
@@ -1315,15 +1323,84 @@ function languageSettingsHtml() {
     + '<select id="setLanguage" onchange="setLanguage(this.value)" style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px">'
     + languageOptionsHtml() + '</select>'
     + '<div style="font-size:10px;color:var(--dm);margin-top:4px">' + t('settings.language_help', 'The language preference is saved only in this browser.') + '</div>'
+    + '<label style="display:flex;gap:8px;align-items:center;margin-top:14px;font-size:12px;color:var(--tx)">'
+    + '<input type="checkbox" id="setUpdateCheck" ' + (updateCheckOn() ? 'checked ' : '') + 'onchange="setUpdateCheck(this.checked)">'
+    + 'Check for a new version of Flan Saves</label>'
+    + '<div style="font-size:10px;color:var(--dm);margin-top:4px">Once a day, when this page opens, this browser asks GitHub for the newest release. Nothing about this console is sent.</div>'
     + '</div>'
+    + '<div id="trashPane" style="margin-bottom:16px"></div>'
     + '<div id="cloudSettings"><div class="empty">' + t('settings.loading', 'Loading settings...') + '</div></div>'
     + '</div>';
+}
+
+/* Trash (saves deleted from the console, kept 30 days) and the saves an install or copy replaced */
+function trashWhen(sec) { try { return new Date(sec * 1000).toLocaleString(); } catch (e) { return ''; } }
+function trashRow(it, buttons) {
+  const who = (typeof users !== 'undefined' && Array.isArray(users) ? (users.find(u => u.id === it.uid) || {}).name : '') || '';
+  return '<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--bd)">'
+    + '<div style="flex:1;min-width:0"><div style="font-size:12px;color:var(--tx);font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
+    + esc(it.title_name || it.title_id) + ' \u00b7 ' + esc(it.save) + '</div>'
+    + '<div style="font-size:10px;color:var(--dm)">' + esc(it.title_id) + (who ? ' \u00b7 ' + esc(who) : '') + ' \u00b7 ' + esc(trashWhen(it.time))
+    + ' \u00b7 ' + Math.max(1, Math.round((it.size || 0) / 1024)) + ' KB</div></div>' + buttons + '</div>';
+}
+async function renderTrashPane() {
+  const el = $('trashPane');
+  if (!el) return;
+  let trash = [], replaced = [];
+  try {
+    const [a, b] = await Promise.all([fetch('/api/trash').then(r => r.json()), fetch('/api/replaced').then(r => r.json())]);
+    trash = a.items || []; replaced = b.items || [];
+  } catch (e) { el.innerHTML = ''; return; }
+  trash.sort((x, y) => y.time - x.time); replaced.sort((x, y) => y.time - x.time);
+  window._trash = trash; window._replaced = replaced;
+  let h = '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:16px">'
+    + '<div style="font-size:13px;font-weight:700;color:var(--tx);margin-bottom:4px">Trash</div>'
+    + '<div style="font-size:11px;color:var(--dm);margin-bottom:8px">A save deleted from this console stays here for 30 days (the newest 40 are kept). Put Back puts it where it was.</div>';
+  if (!trash.length) h += '<div style="font-size:12px;color:var(--dm)">The Trash is empty.</div>';
+  trash.forEach((it, i) => { h += trashRow(it, '<button class="btn grn" onclick="trashAct(\'restore\',' + i + ')">Put Back</button>'
+    + '<button class="btn red" onclick="trashAct(\'delete\',' + i + ')">Delete</button>'); });
+  if (trash.length) h += '<div style="margin-top:8px"><button class="btn red" onclick="trashAct(\'empty\')">Empty the Trash</button></div>';
+  h += '<div style="font-size:13px;font-weight:700;color:var(--tx);margin:16px 0 4px">Replaced Saves</div>'
+    + '<div style="font-size:11px;color:var(--dm);margin-bottom:8px">When an install, a copy or Bring In Files replaces a save, the old one is kept here (the last 5 of each). Bring Back swaps it with the save there now.</div>';
+  if (!replaced.length) h += '<div style="font-size:12px;color:var(--dm)">No replaced saves.</div>';
+  replaced.forEach((it, i) => { h += trashRow(it, '<button class="btn grn" onclick="trashAct(\'bring\',' + i + ')">Bring Back</button>'); });
+  el.innerHTML = h + '</div>';
+}
+async function trashAct(what, i) {
+  if (bsy) return;
+  const it = what === 'bring' ? (window._replaced || [])[i] : (window._trash || [])[i];
+  if (what !== 'empty' && !it) return;
+  const name = it ? esc((it.title_name || it.title_id) + ' \u00b7 ' + it.save) : '';
+  const ask = {
+    restore: [name + '<br><br>Put this save back where it was? A save there now with the same name is kept with the replaced saves, so it can be swapped back.', 'Put Back'],
+    delete: [name + '<br><br>Delete this save for good? This can\'t be undone.', 'Delete'],
+    empty: ['Delete every save in the Trash for good? This can\'t be undone.', 'Empty'],
+    bring: [name + '<br><br>Swap this copy back in? The save there now is kept the same way, so it can be swapped back again.', 'Bring Back']
+  }[what];
+  if (!await showConfirmModal(ask[0], ask[1])) return;
+  const url = what === 'restore' ? '/api/trash_restore?id=' + hexText(it.id)
+    : what === 'delete' ? '/api/trash_delete?id=' + hexText(it.id)
+    : what === 'empty' ? '/api/trash_delete?id=' + hexText('all')
+    : '/api/replaced_restore?id=' + hexText(it.id);
+  bsy = true; renderTB();
+  try {
+    if (mt) { await fetch('/api/unmount'); mt = false; }
+    const d = await (await fetch(url)).json();
+    if (d.error) throw new Error(d.error);
+    log({restore: 'Put back ', delete: 'Deleted for good: ', empty: 'The Trash is empty', bring: 'Brought back '}[what] + (what === 'empty' ? '' : (it.title_id + '/' + it.save)), 'ok');
+    if (d.warning) log(d.warning, 'err');
+    si = -1; mt = null; cf = [];
+    await load();
+  } catch (e) { log('Couldn\'t do that: ' + e.message, 'err'); }
+  bsy = false; renderTB();
+  renderTrashPane();
 }
 
 async function renderSettings() {
   const c = $('ct');
   c.className = 'ct';
   c.innerHTML = languageSettingsHtml();
+  renderTrashPane();
   try {
     const r = await fetch('/api/settings/cloud');
     const d = await r.json();
@@ -1934,6 +2011,7 @@ function renderTB() {
       h += '<button class="btn desk-btn" onclick="dlBin()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.download_encrypted', 'Download Encrypted') + '</button>';
       h += '<button class="btn desk-btn" onclick="cloudBackupSave(si)" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.cloud_backup', 'Cloud Backup') + '</button>';
       h += '<button class="btn desk-btn" onclick="dumpUsb()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.dump_usb', 'Dump to USB') + '</button>';
+      if (S[si] && S[si].type === 'ps5' && !S[si].backup) h += '<button class="btn desk-btn" onclick="bringIn()" ' + (bsy ? 'disabled' : '') + '>Bring In Files (Experimental)</button>';
       h += '<button class="btn red desk-btn" onclick="um()" ' + (bsy ? 'disabled' : '') + '>' + t('common.unmount', 'Unmount') + '</button>';
     } else {
       h += '<button class="btn desk-btn" style="background:#8b5cf6" onclick="importUsb()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.import_system', 'Import to System') + '</button>';
@@ -1948,6 +2026,7 @@ function renderTB() {
           + '<div onclick="closeOpts();cloudBackupSave(si)">' + t('toolbar.cloud_backup', 'Cloud Backup') + '</div>'
           + '<div onclick="closeOpts();dumpUsb()">' + t('toolbar.dump_usb', 'Dump to USB') + '</div>'
           + '<div onclick="closeOpts();ctxUpload()">' + t('common.upload_file', 'Upload File') + '</div>'
+          + (S[si] && S[si].type === 'ps5' && !S[si].backup ? '<div onclick="closeOpts();bringIn()">Bring In Files (Experimental)</div>' : '')
           + '<div class="ctx-del" onclick="closeOpts();um()">' + t('common.unmount', 'Unmount') + '</div>')
       + '</div></div>';
   }
@@ -3337,13 +3416,20 @@ async function doImportFinish() {
 }
 
 /* ── Mount & browse save ───────────────────────────── */
+/* &expect=: the save's path (hex), so Save Manager finds that save even if the list moved since */
+function expectQ(sv) {
+  if (!sv) return '';
+  const b = new TextEncoder().encode(sv.path || (sv.title_id + '/' + sv.save_name));
+  return '&expect=' + Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+}
+
 async function mountBrw(i) {
   if (bsy) return;
   bsy = true;
   const s = S[i];
   try {
     log('Mounting ' + s.title_id + '/' + s.save_name + '...');
-    let r = await fetch('/api/mount?idx=' + i);
+    let r = await fetch('/api/mount?idx=' + i + expectQ(S[i]));
     let d = await r.json();
     if (d.error) { log('Mount failed: ' + d.error, 'err'); bsy = false; renderCt(); return }
     mt = true;
@@ -3360,7 +3446,7 @@ async function mountBrw(i) {
       const result = await showSfoModal({anyway: false});
       if (result && result.type === 'regen') {
         log('param.sfo regenerated', 'ok');
-        let r2 = await fetch('/api/mount?idx=' + i);
+        let r2 = await fetch('/api/mount?idx=' + i + expectQ(S[i]));
         let d2 = await r2.json();
         if (!d2.error) {
           cf = d2.files || [];
@@ -3633,14 +3719,14 @@ async function dumpAllUsb(usbNum) {
 
 async function deleteTitle(titleId) {
   closeCtxMenu();
-  const ok = await showConfirmModal(t('confirm.delete_title', 'Delete this profile\'s saves for {title}? This cannot be undone.', {title: esc(titleId)}));
+  const ok = await showConfirmModal(t('confirm.delete_title_trash', 'Delete this profile\'s saves for {title}? They go to the Trash for 30 days: Settings, then Trash, puts them back.', {title: esc(titleId)}));
   if (!ok) return;
   log('Deleting all saves for ' + titleId + '...');
   try {
     const r = await fetch('/api/delete_title?id=' + encodeURIComponent(titleId) + '&uid=' + encodeURIComponent(curUid));
     const d = await r.json();
     if (d.error) { log('Delete failed: ' + d.error, 'err'); return; }
-    log('Deleted ' + d.deleted + ' save(s) for ' + titleId, 'ok');
+    log('Deleted ' + d.deleted + ' save(s) for ' + titleId + (d.kept ? ' (' + d.kept + ' kept: see the log above)' : ''), d.kept ? 'err' : 'ok');
     si = -1; mt = null; cf = [];
     load();
   } catch(e) {
@@ -3683,7 +3769,7 @@ async function importSingleUsb(idx) {
   bsy = true;
   try {
     log('Importing ' + s.title_id + '/' + s.save_name + ' to system...');
-    let r = await fetch('/api/import_usb_save?idx=' + idx + '&uid=' + encodeURIComponent(curUid));
+    let r = await fetch('/api/import_usb_save?idx=' + idx + '&uid=' + encodeURIComponent(curUid) + expectQ(S[idx]));
     let d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Imported ' + d.title_id + '/' + d.dir_name, 'ok');
@@ -3711,7 +3797,7 @@ async function importAllUsb(titleId) {
   for (const x of usbSaves) {
     try {
       log('Importing ' + x.s.save_name + '...');
-      const r = await fetch('/api/import_usb_save?idx=' + x.i + '&uid=' + encodeURIComponent(curUid));
+      const r = await fetch('/api/import_usb_save?idx=' + x.i + '&uid=' + encodeURIComponent(curUid) + expectQ(x.s));
       const d = await r.json();
       if (d.error) throw new Error(d.error);
       imported++;
@@ -3731,16 +3817,18 @@ async function importAllUsb(titleId) {
 async function deleteCurrentSave() {
   if (bsy || si < 0) return;
   const s = S[si];
-  const ok = await showConfirmModal(t('confirm.delete_save', 'Delete {save}? This cannot be undone.', {save: esc(s.title_id + '/' + s.save_name)}));
+  const ok = await showConfirmModal(s.usb ? t('confirm.delete_save', 'Delete {save}? This cannot be undone.', {save: esc(s.title_id + '/' + s.save_name)})
+    : t('confirm.delete_save_trash', 'Delete {save}? It goes to the Trash for 30 days: Settings, then Trash, puts it back.', {save: esc(s.title_id + '/' + s.save_name)}));
   if (!ok) return;
   bsy = true; renderTB();
   try {
     if (mt) { await fetch('/api/unmount'); mt = false; }
     log('Deleting ' + s.title_id + '/' + s.save_name + '...');
-    const r = await fetch('/api/delete_save?idx=' + si);
+    const r = await fetch('/api/delete_save?idx=' + si + expectQ(s));
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Deleted ' + s.save_name, 'ok');
+    if (d.warning) log(d.warning, 'err');
     si = -1; mt = null; cf = [];
     await load();
     renderL(); renderTB(); renderCt();
@@ -3753,14 +3841,16 @@ async function deleteCurrentSave() {
 async function deleteSave(idx) {
   closeCtxMenu();
   const s = S[idx];
-  const ok = await showConfirmModal(t('confirm.delete_save', 'Delete {save}? This cannot be undone.', {save: esc(s.title_id + '/' + s.save_name)}));
+  const ok = await showConfirmModal(s.usb ? t('confirm.delete_save', 'Delete {save}? This cannot be undone.', {save: esc(s.title_id + '/' + s.save_name)})
+    : t('confirm.delete_save_trash', 'Delete {save}? It goes to the Trash for 30 days: Settings, then Trash, puts it back.', {save: esc(s.title_id + '/' + s.save_name)}));
   if (!ok) return;
   try {
     log('Deleting ' + s.title_id + '/' + s.save_name + '...');
-    const r = await fetch('/api/delete_save?idx=' + idx);
+    const r = await fetch('/api/delete_save?idx=' + idx + expectQ(s));
     const d = await r.json();
     if (d.error) { log('Delete failed: ' + d.error, 'err'); return; }
     log('Deleted ' + s.save_name, 'ok');
+    if (d.warning) log(d.warning, 'err');
     if (idx === si) { si = -1; mt = null; cf = []; }
     load();
   } catch(e) {
@@ -4776,6 +4866,92 @@ async function cloudBackupTitle(titleId) {
 }
 
 /* ── Dump to USB with progress ─────────────────────── */
+/* ── Bring In Files ─────────────────────────────────────────────────────────────────────────────────────────────────
+ * Files from a computer (a PC save's files, a decrypted PS4 save), a Bring In folder on a USB drive, or a PS4 save go
+ * into this game's saves. Files from the computer are uploaded to the console's Bring In folder first and deleted after. */
+function hexText(v) { return Array.from(new TextEncoder().encode(v), x => x.toString(16).padStart(2, '0')).join(''); }
+function bringPick(sources) {
+  return new Promise(resolve => {
+    const m = document.createElement('div');
+    m.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:999';
+    const list = sources.map((x, i) => '<button class="btn" style="display:block;width:100%;margin:6px 0;text-align:left" data-src="' + i + '">' + esc(x.label) + '</button>').join('');
+    m.innerHTML = '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:24px;max-width:480px;width:90%">'
+      + '<div style="font-size:16px;font-weight:700;color:var(--tx);margin-bottom:8px">Bring In Files <span style="font-size:11px;color:#f59e0b;font-weight:600">EXPERIMENTAL</span></div>'
+      + '<div style="font-size:12px;color:#f59e0b;margin-bottom:8px">Files from a game\'s PC or PS4 version may not load in every game. Each file replaced is backed up first, so Restore a Backup in the save\'s editor puts it back.</div>'
+      + '<div style="font-size:13px;color:var(--dm);margin-bottom:12px">Choose a PC save\'s files (or a folder of them) from this computer. '
+      + 'Each file goes in place of the file with the same name in this game\'s saves; for an Unreal Engine game, <i>Slot</i>.sav goes into the save named <i>Slot</i>.</div>'
+      + '<button class="btn grn" id="bfFiles">Choose Files</button> <button class="btn grn" id="bfFolder">Choose a Folder</button>'
+      + '<input type="file" id="bfInFiles" multiple style="display:none"><input type="file" id="bfInFolder" webkitdirectory multiple style="display:none">'
+      + (sources.length ? '<div style="font-size:13px;color:var(--dm);margin:16px 0 4px">Or from:</div>' + list : '')
+      + '<div style="margin-top:16px;text-align:right"><button class="btn red" id="bfCancel">' + t('common.cancel', 'Cancel') + '</button></div></div>';
+    document.body.appendChild(m);
+    const done = v => { m.remove(); resolve(v); };
+    m.querySelector('#bfCancel').onclick = () => done(null);
+    m.querySelector('#bfFiles').onclick = () => m.querySelector('#bfInFiles').click();
+    m.querySelector('#bfFolder').onclick = () => m.querySelector('#bfInFolder').click();
+    m.querySelector('#bfInFiles').onchange = e => { if (e.target.files.length) done({files: Array.from(e.target.files)}); };
+    m.querySelector('#bfInFolder').onchange = e => { if (e.target.files.length) done({files: Array.from(e.target.files)}); };
+    m.querySelectorAll('[data-src]').forEach(b => b.onclick = () => done({id: sources[+b.dataset.src].id}));
+  });
+}
+async function bringIn() {
+  if (bsy || si < 0 || !S[si]) return;
+  const s = S[si], idx = si;
+  let sources = [];
+  try {
+    const r = await fetch('/api/bring_sources?idx=' + idx + expectQ(s));
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    sources = d.sources || [];
+  } catch (e) { log('Bring In Files: ' + e.message, 'err'); return; }
+  const pick = await bringPick(sources);
+  if (!pick) return;
+  bsy = true; renderTB();
+  let folder = '';
+  try {
+    let id = pick.id;
+    if (pick.files) {
+      const now = new Date(), pad = n => String(n).padStart(2, '0');
+      folder = 'Upload ' + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds());
+      const files = pick.files.filter(f => f.size > 0 && !/^\./.test(f.name)).slice(0, 64);
+      // the files go up by name only: two of the same name from different folders of the one picked can't both go
+      const seen = new Map();
+      for (const f of files) {
+        const key = f.name.toLowerCase(), where = f.webkitRelativePath || f.name;
+        if (seen.has(key)) throw new Error('two files are named ' + f.name + ' (' + seen.get(key) + ' and ' + where + '). Choose the folder that holds the save\'s files, or choose the files themselves.');
+        seen.set(key, where);
+      }
+      for (let k = 0; k < files.length; k++) {
+        log('Uploading ' + files[k].name + ' (' + (k + 1) + ' of ' + files.length + ')...');
+        const xhr = await upload('/api/bring_upload?folder=' + hexText(folder) + '&name=' + hexText(files[k].name), files[k]);
+        const d = JSON.parse(xhr.responseText || '{}');
+        if (d.error) throw new Error(files[k].name + ': ' + d.error);
+      }
+      id = hexText('u:/data/flan-saves/Bring In/' + folder);
+    }
+    log('Matching the files...');
+    let r = await fetch('/api/bring_in?idx=' + idx + '&src=' + id + '&dry=1' + expectQ(s));
+    let d = await r.json();
+    if (d.error) throw new Error(d.error);
+    mt = null; cf = []; renderF();
+    const html = '<div style="text-align:left">' + esc(d.text || '').replace(/\n/g, '<br>') + '</div>';
+    if (!await showConfirmModal(html, 'Bring In', t('common.cancel', 'Cancel'))) { log('Nothing was brought in.'); return; }
+    log('Bringing the files in...');
+    r = await fetch('/api/bring_in?idx=' + idx + '&src=' + id + expectQ(s));
+    d = await r.json();
+    if (d.error) throw new Error(d.error);
+    log((d.text || 'Brought in.').split('\n')[0], 'ok');
+    if (d.warning) log(d.warning, 'err');
+  } catch (e) {
+    log('Bring In Files: ' + e.message, 'err');
+  } finally {
+    if (folder) fetch('/api/bring_remove?folder=' + hexText(folder)).catch(() => {});
+    bsy = false; renderTB();
+    if (si === idx) mountBrw(idx);
+  }
+}
+
+
 async function dumpUsb() {
   if (bsy || si < 0) return;
   /* Detect connected USB drives */
@@ -4829,7 +5005,7 @@ async function importUsb() {
   bsy = true; renderTB();
   try {
     log('Importing ' + s.title_id + '/' + s.save_name + ' to system...');
-    const r = await fetch('/api/import_usb_save?idx=' + si + '&uid=' + encodeURIComponent(curUid));
+    const r = await fetch('/api/import_usb_save?idx=' + si + '&uid=' + encodeURIComponent(curUid) + expectQ(S[si]));
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Imported ' + d.title_id + '/' + d.dir_name, 'ok');
@@ -5057,8 +5233,52 @@ async function shutdown() {
 }
 
 /* ── Init ──────────────────────────────────────────── */
+/* the update notice: the newest release on GitHub, asked once a day by this browser (never by the console) */
+const FLAN_VERSION = '__VERSION__';
+function updateCheckOn() { return localStorage.getItem('flan_update_check') !== '0'; }
+function setUpdateCheck(on) {
+  localStorage.setItem('flan_update_check', on ? '1' : '0');
+  if (on) { localStorage.removeItem('flan_update_at'); checkForUpdate(); } else showUpdate(null);
+}
+function versionParts(v) { return String(v || '').replace(/^v/i, '').split(/[.-]/).map(x => parseInt(x, 10)).filter(x => !isNaN(x)); }
+function versionNewer(a, b) {
+  const x = versionParts(a), y = versionParts(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const p = x[i] || 0, q = y[i] || 0;
+    if (p !== q) return p > q;
+  }
+  return false;
+}
+function showUpdate(rel) {
+  const a = $('updnote');
+  if (!a) return;
+  if (!rel || !versionNewer(rel.tag, FLAN_VERSION) || /test|local/i.test(FLAN_VERSION)) { a.style.display = 'none'; return; }
+  a.textContent = 'Flan Saves ' + rel.tag.replace(/^v/i, '') + ' is out';
+  a.href = rel.url;
+  a.style.display = '';
+}
+async function checkForUpdate() {
+  if (!updateCheckOn()) return;
+  let rel = null;
+  try { rel = JSON.parse(localStorage.getItem('flan_update_latest') || 'null'); } catch (e) {}
+  showUpdate(rel);
+  const at = parseInt(localStorage.getItem('flan_update_at') || '0', 10);
+  if (Date.now() - at < 86400000) return;
+  localStorage.setItem('flan_update_at', String(Date.now()));
+  try {
+    const r = await fetch('https://api.github.com/repos/0xFlan/flan-saves/releases/latest', {cache: 'no-store', credentials: 'omit'});
+    if (!r.ok) return;
+    const d = await r.json();
+    if (!d || !d.tag_name || !/^https:\/\/github\.com\//.test(d.html_url || '')) return;
+    rel = {tag: String(d.tag_name), url: String(d.html_url)};
+    localStorage.setItem('flan_update_latest', JSON.stringify(rel));
+    showUpdate(rel);
+  } catch (e) { /* offline: no notice */ }
+}
+
 async function init() {
   applyLanguage();
+  checkForUpdate();
   if (window.innerWidth <= 768) $('drawer').classList.add('collapsed');
   else drawerOpen = true;
   updateDrawer();

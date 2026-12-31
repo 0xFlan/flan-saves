@@ -27,17 +27,24 @@ src/ui.h: src/ui.html src/i18n $(I18N_FILES) Makefile
 	sed -i '/^"__I18N_DICTIONARIES__";$$/d' "$$ui_tmp"; \
 	xxd -i -n src_ui_html "$$ui_tmp" > $@
 
+src/pc.h: src/pc.html Makefile
+	@set -e; \
+	pc_tmp=$$(mktemp); \
+	trap 'rm -f "$$pc_tmp"' EXIT HUP INT TERM; \
+	sed 's/__VERSION__/v$(VERSION)/g' $< > "$$pc_tmp"; \
+	xxd -i -n src_pc_html "$$pc_tmp" > $@
+
 src/sqlite3.o: src/sqlite3.c
 	$(PS5_CC) -O2 -D_BSD_SOURCE -std=gnu11 -I$(PS5_INCDIR) $(SQLITE_FLAGS) -c -o $@ $<
 
 src/miniz_tinfl.o: src/miniz_tinfl.c
 	$(PS5_CC) -O2 -D_BSD_SOURCE -std=gnu11 -Isrc -I$(PS5_INCDIR) -w -c -o $@ $<
 
-garlic-savemgr.elf: src/main.c src/sfo_account.h src/ui.h src/sqlite3.o src/miniz_tinfl.o $(CMP_SRCS)
+garlic-savemgr.elf: src/main.c src/sfo_account.h src/ui.h src/pc.h src/sqlite3.o src/miniz_tinfl.o $(CMP_SRCS)
 	$(PS5_CC) $(CFLAGS) $(LDFLAGS) -o $@ src/main.c src/miniz_tinfl.o src/sqlite3.o $(CMP_SRCS) $(LIBS)
 
 clean:
-	rm -f garlic-savemgr.elf src/ui.h src/sqlite3.o src/miniz_tinfl.o src/_ui_tmp.html
+	rm -f garlic-savemgr.elf src/ui.h src/pc.h src/sqlite3.o src/miniz_tinfl.o src/_ui_tmp.html
 
 ui-preview: src/ui.html src/i18n $(I18N_FILES)
 	mkdir -p $(PREVIEW_DIR)

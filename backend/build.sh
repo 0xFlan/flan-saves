@@ -36,6 +36,9 @@ for line in html.splitlines(keepends=True):
 Path('src/ui.built.html').write_text(''.join(out))
 PY
 xxd -i -n src_ui_html src/ui.built.html > src/ui.h
+# src/pc.html (the page a computer opens for Back Up Everything to a Computer) -> src/pc.h
+sed "s/__VERSION__/v$VERSION/g" src/pc.html > src/pc.built.html
+xxd -i -n src_pc_html src/pc.built.html > src/pc.h
 
 export PS5_PAYLOAD_SDK="$SDK" LLVM_CONFIG
 CC="$SDK/bin/prospero-clang"

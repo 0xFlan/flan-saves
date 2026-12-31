@@ -118,6 +118,7 @@ bool api_list_saves(SaveList &out)
         copy_text(u.save_name, sizeof u.save_name, "sdimg_SAVEDATASARC0004");
         u.user_id[0] = 0;
         u.usb = true;
+        copy_text(u.path, sizeof u.path, "/mnt/usb0/PS5/FLAN-SAVES/PPSA90001_SAVEDATASARC0004_20261230-101500/encrypted/sdimg_SAVEDATASARC0004");
         u.list_index = i++;
     }
     return true;
@@ -131,15 +132,66 @@ bool api_users(UserList &out)
     copy_text(b.id, sizeof b.id, "1000000b"); copy_text(b.name, sizeof b.name, "Player Two");
     return true;
 }
-bool api_export_usb(int, char *path, int cap, char *, int) { copy_text(path, cap, "/mnt/usb0/PS5/FLAN-SAVES/PPSA90001_SaveSlot_01_20261230-101500"); return true; }
+bool api_export_usb(int, const char *, char *path, int cap, char *, int, bool one_file) { copy_text(path, cap, one_file ? "/mnt/usb0/PS5/FLAN-SAVES/Shared/PPSA90001_SaveSlot_01_20261230-101500.zip" : "/mnt/usb0/PS5/FLAN-SAVES/PPSA90001_SaveSlot_01_20261230-101500"); return true; }
 bool api_transfer(int idx, const char *expect, const char *uid, const char *aid, const char *tid, char *msg, int)
 {
     std::printf("[mock] transfer idx=%d expect=%s uid=%s aid=%s tid=%s\n", idx, expect, uid, aid, tid);
     msg[0] = 0;
     return true;
 }
+bool api_bring_sources(int, const char *, char *out, int cap, char *, int)
+{
+    copy_text(out, cap, "753a2f6d6e742f7573623000\tSaveGames (USB)\n753a2f646174610000\tMy PC save\n703a2f00\tPS4 \xC2\xB7 Sample Game \xC2\xB7 SAVEDATA00\n");
+    return true;
+}
+bool api_bring_in(int idx, const char *, const char *src, bool dry, char *text, int cap, char *, int)
+{
+    std::printf("[mock] bring in idx=%d src=%s dry=%d\n", idx, src, dry ? 1 : 0);
+    copy_text(text, cap, dry ? "3 files go into 3 saves of this game. Each file replaced is backed up first, so Restore a Backup puts it back.\n"
+                               "SaveSlot_01: ue4savegame.dpx.sav from SaveGames/SaveSlot_01.sav\n"
+                               "SaveSlot_02: ue4savegame.dpx.sav from SaveGames/SaveSlot_02.sav\n"
+                               "Settings: ue4savegame.dpx.sav from SaveGames/Settings.sav\n"
+                               "Not used: steam_autocloud.vdf"
+                             : "Brought in 3 files to 3 saves. Restore a Backup in a save's editor puts its files back.\n"
+                               "SaveSlot_01: ue4savegame.dpx.sav from SaveGames/SaveSlot_01.sav\n"
+                               "SaveSlot_02: ue4savegame.dpx.sav from SaveGames/SaveSlot_02.sav\n"
+                               "Settings: ue4savegame.dpx.sav from SaveGames/Settings.sav");
+    return true;
+}
 bool api_status(bool *mounted) { *mounted = g_mounted; return !g_offline; }
-bool api_mount(int, char *, int) { g_mounted = true; return true; }
+bool api_get_json(const char *path, char *out, int cap, char *, int)
+{
+    std::printf("[mock] get %s\n", path);
+    if (!std::strcmp(path, "/api/trash"))
+        copy_text(out, cap, "{\"items\":[{\"id\":\"1767100000_1a2b3c4d_PPSA90001_SaveSlot_02\",\"title_id\":\"PPSA90001\",\"title_name\":\"Sample Game\","
+                            "\"save\":\"SaveSlot_02\",\"uid\":\"10000001\",\"ps4\":false,\"time\":1767100000,\"size\":1048576},"
+                            "{\"id\":\"1767000000_1a2b3c4d_CUSA00001_SAVEDATA00\",\"title_id\":\"CUSA00001\",\"title_name\":\"Older Game\","
+                            "\"save\":\"SAVEDATA00\",\"uid\":\"10000001\",\"ps4\":true,\"time\":1767000000,\"size\":524288}]}");
+    else if (!std::strcmp(path, "/api/replaced"))
+        copy_text(out, cap, "{\"items\":[{\"id\":\"10000001/PPSA90001/sdimg_SaveSlot_01.1767150000\",\"title_id\":\"PPSA90001\","
+                            "\"title_name\":\"Sample Game\",\"save\":\"SaveSlot_01\",\"uid\":\"10000001\",\"time\":1767150000,\"size\":1048576}]}");
+    else if (!std::strcmp(path, "/api/pc/computers"))
+        copy_text(out, cap, std::getenv("FLAN_PC") ? "{\"ok\":true,\"address\":\"http://10.0.0.20:8082/pc\",\"computers\":["
+                                                    "{\"id\":\"abc123def\",\"name\":\"Windows PC\"},{\"id\":\"zz9988xx\",\"name\":\"Mac\"}]}"
+                                                  : "{\"ok\":true,\"address\":\"http://10.0.0.20:8082/pc\",\"computers\":[]}");
+    else if (!std::strcmp(path, "/api/pc/status"))
+        copy_text(out, cap, "{\"ok\":true,\"status\":{\"state\":\"done\",\"computer\":\"Windows PC\",\"computer_id\":\"abc123def\","
+                            "\"total\":37,\"done\":37,\"skipped\":1,\"changed\":0,\"sent\":1288490188,\"size\":1288490188,"
+                            "\"current\":\"\",\"file\":\"Flan Saves Backup 2026-12-31 1215.zip\",\"why\":\"\"}}");
+    else
+        copy_text(out, cap, "{\"ok\":true}");
+    return true;
+}
+void app_log(const char *text) { std::fprintf(stderr, "[app] %s\n", text); }
+void app_log_flush() {}
+unsigned long long app_ms() { return 0; }
+bool api_save_log(char *place, int cap, bool *on_usb, char *, int)
+{
+    *on_usb = !std::getenv("FLAN_NOUSB");
+    copy_text(place, cap, *on_usb ? "/mnt/usb0/flan-saves-log.txt" : "http://10.0.0.20:8082/api/diag");
+    return true;
+}
+bool api_mount(int, const char *, char *, int) { g_mounted = true; return true; }
 bool api_unmount(char *, int) { g_mounted = false; return true; }
 
 bool api_gta_inspect(GtaState &state, char *error, int capacity)
@@ -257,7 +309,13 @@ bool api_game_raw(const char *section, const char *path, int offset, char *out, 
 {
     // the host preview browses the universal fixtures through uv_tool (backend/tests/uv_tool.c)
     char cmd[2048];
-    std::snprintf(cmd, sizeof cmd, "/tmp/flan-saves/uv_tool browse '%s' '%s' %d /tmp/flan-saves/uvfx2/*", section ? section : "", path && path[0] ? path : "[]", offset);
+    if (section && std::strcmp(section, "?find") == 0)
+    {
+        if (!path || std::strchr(path, '\'')) { copy_text(error, error_cap, "bad search text"); return false; }
+        std::snprintf(cmd, sizeof cmd, "/tmp/flan-saves/uv_tool find '%s' /tmp/flan-saves/uvfx2/*", path);
+    }
+    else
+        std::snprintf(cmd, sizeof cmd, "/tmp/flan-saves/uv_tool browse '%s' '%s' %d /tmp/flan-saves/uvfx2/*", section ? section : "", path && path[0] ? path : "[]", offset);
     std::FILE *p = popen(cmd, "r");
     if (!p) { copy_text(error, error_cap, "no uv_tool"); return false; }
     const int n = static_cast<int>(std::fread(out, 1, static_cast<size_t>(capacity - 1), p));

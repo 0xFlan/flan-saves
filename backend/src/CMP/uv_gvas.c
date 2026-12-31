@@ -240,6 +240,7 @@ static size_t binary_struct_size(gr *g, const char *sname) {
 /* ---------------------------------------------------------------- property lists */
 static int read_props(gr *g, size_t *p, size_t end, unode *parent, int until_end);
 static int read_value(gr *g, const ptype *ty, unode *n, size_t p, size_t end);
+static int header(gr *g, size_t start, size_t end, size_t *p, int *ue5, char *eng, size_t eng_sz, const char **cls);
 
 /* one element of an array / set / map of a given inner type; *p advanced. Elements of variable size (strings,
  * structs) are read in sequence. */
@@ -367,6 +368,20 @@ static int read_array(gr *g, const ptype *ty, unode *n, size_t p, size_t end, in
         }
     } else if (is(inner->name, "ByteProperty")) {
         fixed = end - p == (size_t)count ? 1 : 0;
+        if (fixed == 1 && count > 64 && !memcmp(g->b + p, "GVAS", 4)) {
+            /* a whole save inside a byte array (UE5 games that keep sub-saves): its values in place, at their offsets */
+            size_t q;
+            int ue5n;
+            char eng[64];
+            const char *cls;
+            uint32_t before = n->nkids;
+            if (header(g, p, end, &q, &ue5n, eng, sizeof eng, &cls) == 0) {
+                n->kind = UN_OBJ;
+                n->type = cls;
+                if (read_props(g, &q, end, n, 0) == 0 && n->nkids > before) { n->count_at = (int64_t)count_at; return 0; }
+                n->nkids = 0;
+            }
+        }
         if (fixed == 1 && count > 64) {
             /* a byte blob: often an object saved as its own property list (Ready or Not's ObjectBytes) */
             size_t q = p;
@@ -685,11 +700,10 @@ static int read_props(gr *g, size_t *p, size_t end, unode *parent, int until_end
 }
 
 /* ---------------------------------------------------------------- the file */
-static int header(gr *g, size_t *p, int *ue5, char *eng, size_t eng_sz, const char **cls) {
+static int header(gr *g, size_t start, size_t end, size_t *p, int *ue5, char *eng, size_t eng_sz, const char **cls) {
     int32_t sgv, ue4v, ue5v = 0, cfmt, cc;
-    size_t end = g->n;
-    if (g->n < 32 || memcmp(g->b, "GVAS", 4)) return -1;
-    *p = 4;
+    if (end < start || end - start < 32 || memcmp(g->b + start, "GVAS", 4)) return -1;
+    *p = start + 4;
     if (i32at(g, p, end, &sgv) < 0 || i32at(g, p, end, &ue4v) < 0) return -1;
     if (sgv < 1 || sgv > 8) return -1;
     if (sgv >= 3 && i32at(g, p, end, &ue5v) < 0) return -1;
@@ -707,6 +721,15 @@ static int header(gr *g, size_t *p, int *ue5, char *eng, size_t eng_sz, const ch
         }
     }
     if (fstr(g, p, end, cls) < 0) return -1;
+    /* UE 5.4+ saves can have one zero byte after the class name: skipped when a property name follows it */
+    if (*p + 5 <= end && g->b[*p] == 0) {
+        int32_t l = (int32_t)(g->b[*p + 1] | g->b[*p + 2] << 8 | g->b[*p + 3] << 16 | (uint32_t)g->b[*p + 4] << 24);
+        if (l > 1 && l < 256 && *p + 5 + (size_t)l <= end && g->b[*p + 5 + l - 1] == 0) {
+            int ok = 1;
+            for (int32_t i = 0; i < l - 1 && ok; i++) ok = g->b[*p + 5 + i] >= 0x20 && g->b[*p + 5 + i] < 0x7f;
+            if (ok) *p += 1;
+        }
+    }
     *ue5 = ue5v;
     if (maj) snprintf(eng, eng_sz, "Unreal Engine %u.%u%s%s", maj, min, pat ? "." : "", pat ? rd_printf(g->t->a, "%u", pat) : "");
     else snprintf(eng, eng_sz, "Unreal Engine %s", ue5v >= 1000 ? "5" : "4");
@@ -719,7 +742,7 @@ int uv_read_gvas(utree *t, const uint8_t *d, size_t n) {
     int ue5;
     char eng[64];
     const char *cls;
-    if (header(&g, &p0, &ue5, eng, sizeof eng, &cls) < 0) return -1;
+    if (header(&g, 0, n, &p0, &ue5, eng, sizeof eng, &cls) < 0) return -1;
     t->engine = rd_strdup(t->a, eng);
     t->detail = cls;
     /* the layouts to try, most likely first */

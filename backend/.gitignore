@@ -8,3 +8,5 @@ test-results/
 playwright-report/
 tests/chives_zip_test
 tests/second_layer_test
+src/pc.h
+src/pc.built.html

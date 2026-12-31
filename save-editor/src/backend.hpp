@@ -32,12 +32,21 @@ struct UserList
 
 bool api_list_saves(SaveList &out);
 bool api_users(UserList &out);
-bool api_export_usb(int list_index, char *path, int path_cap, char *error, int capacity);
+bool api_export_usb(int list_index, const char *expect, char *path, int path_cap, char *error, int capacity,
+                    bool one_file = false);
 // expect: "TITLE/save" of the save at list_index when the list was read (Save Manager refuses a copy of another save)
 bool api_transfer(int list_index, const char *expect, const char *uid, const char *aid, const char *tid, char *message,
                   int capacity);
+// Bring In Files: where files can come from for the save at list_index, as lines "id<TAB>label" into out
+bool api_bring_sources(int list_index, const char *expect, char *out, int capacity, char *error, int error_cap);
+// which file goes where (dry) or the files brought in: Flan Saves' text for it (lines) into text
+bool api_bring_in(int list_index, const char *expect, const char *src, bool dry, char *text, int text_cap, char *error,
+                  int error_cap);
+// any GET that Flan Saves answers with JSON: the reply into out; false with its "error" (or what went wrong)
+bool api_get_json(const char *path, char *out, int capacity, char *error, int error_cap);
 bool api_status(bool *mounted);
-bool api_mount(int list_index, char *error, int capacity);
+// expect: "TITLE/save" of the save at list_index (Save Manager refuses another save there)
+bool api_mount(int list_index, const char *expect, char *error, int capacity);
 bool api_unmount(char *error, int capacity);
 bool api_gta_inspect(GtaState &state, char *error, int capacity);
 bool api_gta_stat_present(const char *base, const char *qualifier, const char *owner);
@@ -83,8 +92,24 @@ enum class JobKind
     Restore,
     RawNode,    // the raw save browser: one section listing or one node (mounted, read, closed)
     ExportUsb,  // the save, encrypted and decrypted, with an info file, to a USB drive
-    Transfer    // a copy of the save for another user / Account ID / Title ID
+    Transfer,   // a copy of the save for another user / Account ID / Title ID
+    SaveLog,    // the support log to a USB drive (or where to open it)
+    ShareUsb,   // the save as one .zip on a USB drive (PS5/FLAN-SAVES/Shared), to send to someone
+    ExportAll,  // every save on the console to a USB drive, each as Export to USB writes it
+    InstallAll, // every save on the USB drive (the newest copy of each) installed for one user
+    BringSources, // Bring In Files: the folders and PS4 saves files can come from (lines into raw)
+    BringPlan,    // which file goes where (text into raw); body = the source's id
+    BringIn,      // the files brought in (text into raw); body = the source's id
+    Fetch,        // body = a Flan Saves path; its JSON reply into raw (the Trash, the replaced saves)
+    Act,          // body = a Flan Saves path that changes saves (delete, put back); then the save list again
+    PcBackup,     // body = a computer's id: every save to that computer as one .zip, followed until it's done
+    PcImport      // body = a computer's id, uid = the user: a backup from that computer, every save in it installed
 };
+
+// Circle while a PcBackup runs: the job asks Flan Saves to stop the backup (safe from the drawing thread)
+void pc_backup_stop();
+// a PcBackup, or a PcImport still receiving, can be stopped with Circle
+bool pc_backup_can_stop();
 
 
 struct Job
@@ -119,5 +144,13 @@ struct JobResult
 
 // Runs a job to completion. `progress` receives short status lines.
 void run_job(const Job &job, JobResult &result, void (*progress)(const char *));
+
+// The support log: the app's own events (failed requests and jobs, what the save list hides) are kept here and sent
+// to Flan Saves after each job, which puts them in its log with everything else.
+void app_log(const char *text);
+void app_log_flush();
+unsigned long long app_ms();
+// Flan Saves writes the support log to a USB drive (on_usb, place = the file) or says where to open it (place = URL).
+bool api_save_log(char *place, int place_cap, bool *on_usb, char *error, int error_cap);
 
 } // namespace se

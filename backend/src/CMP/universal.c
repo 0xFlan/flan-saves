@@ -608,12 +608,12 @@ static void identify(rd_arena *a, ufile *u) {
     static const uint8_t NRBF[] = {0x00, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     if (!n) { u->what = "Empty file"; return; }
     if (n >= 4 && !memcmp(d, "PK\x03\x04", 4)) { u->what = "Zip archive"; u->note = "The files in this zip couldn't be read (empty, damaged, ZIP64 or inside another zip)."; return; }
-    if (n >= 16 && !memcmp(d, "SQLite format 3", 15)) { u->what = "SQLite database"; u->note = "Databases aren't read yet; Find a Value can still search it."; return; }
-    if (n >= 8 && !memcmp(d, "bplist00", 8)) { u->what = "Binary property list"; u->note = "Binary plists aren't read yet."; return; }
+    if (n >= 16 && !memcmp(d, "SQLite format 3", 15)) { u->what = "SQLite database"; u->note = "Its tables couldn't be read (damaged, encrypted, or saved mid-write). Find a Value can still search it."; return; }
+    if (n >= 8 && !memcmp(d, "bplist00", 8)) { u->what = "Binary property list"; u->note = "It couldn't be read (damaged or cut short). Find a Value can still search it."; return; }
     if (n >= sizeof NRBF && !memcmp(d, NRBF, sizeof NRBF)) { u->what = ".NET BinaryFormatter data (Unity)"; u->note = "Use Find a Value for its numbers."; return; }
     if (n >= 4 && !memcmp(d, "GDEC", 4)) { u->what = "Godot encrypted file"; u->note = "It's encrypted with the game's own key (a Godot export password), which this editor doesn't have, so it can't be read or changed."; return; }
     if (n >= 4 && d[0] == 0x28 && d[1] == 0xB5 && d[2] == 0x2F && d[3] == 0xFD) { u->what = "Zstandard-compressed data"; u->note = "It couldn't be unpacked (damaged, too big, or made with a dictionary)."; return; }
-    if (n >= 4 && d[0] == 0x04 && d[1] == 0x22 && d[2] == 0x4D && d[3] == 0x18) { u->what = "LZ4-compressed data"; u->note = "LZ4 isn't unpacked yet."; return; }
+    if (n >= 4 && d[0] == 0x04 && d[1] == 0x22 && d[2] == 0x4D && d[3] == 0x18) { u->what = "LZ4-compressed data"; u->note = "It couldn't be unpacked (damaged, cut short, or too big)."; return; }
     if (n == 131072 && d[0] == 'M' && d[1] == 'C') {
         /* a PlayStation memory card image: its saves' product codes */
         const char *list = "";
@@ -1513,11 +1513,126 @@ typedef struct {
     char list[16];
 } ucand;
 
+/* Tag-like texts ("Progression.State.Completed", "Plotline.Main.ch_000_prologue.cp070"): each text under the same key
+ * with the same prefix (up to its last dot) is one group; a text whose group holds two or more different values is a
+ * choice of them. The values come from the save itself, so a choice is always something the game wrote. */
+#define UV_TAG_GROUPS 128
+#define UV_TAG_VALUES 32
+typedef struct {
+    uint32_t key_h;
+    char prefix[128];
+    const char *vals[UV_TAG_VALUES];
+    int nv, used, prog, over;   /* over: more values than fit, so the choices would miss some: not offered */
+    char id[16];
+} utag;
+typedef struct { utag g[UV_TAG_GROUPS]; int n; } utags;
+
+/* "A.B.C": two or more parts of letters, digits and _; the length of the prefix (to the last dot) */
+static int tag_text(const char *s, size_t *plen) {
+    size_t l = s ? strlen(s) : 0, parts = 1, last = 0;
+    if (l < 3 || l > 200 || s[0] == '.' || s[l - 1] == '.') return 0;
+    for (size_t i = 0; i < l; i++) {
+        char c = s[i];
+        if (c == '.') { if (s[i + 1] == '.') return 0; parts++; last = i; continue; }
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return 0;
+    }
+    if (parts < 2) return 0;
+    if (plen) *plen = last;
+    return 1;
+}
+/* a text that names something for the game, not for a person: a tag, an ALL_CAPS_ID, "None" */
+static int ident_text(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (!strcmp(s, "None") || tag_text(s, NULL)) return 1;
+    int under = 0;
+    for (const char *c = s; *c; c++) {
+        if (*c == '_') under = 1;
+        else if (!((*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9'))) return 0;
+    }
+    return under;
+}
+/* inside the key of a map entry: changing it would make another entry, or a second one of the same */
+static int in_map_key(const unode *n) {
+    for (int up = 0; n && up < 4; up++, n = n->parent)
+        if (n->key && !strcmp(n->key, "Key") && n->parent && n->parent->parent && n->parent->parent->type &&
+            !strcmp(n->parent->parent->type, "MapProperty")) return 1;
+    return 0;
+}
+/* inside one of a list's items (a map's entries don't count): a list of tags, or a list of rules that hold tags */
+static int in_list(const unode *n) {
+    for (int up = 0; n && up < 64; up++, n = n->parent)
+        if (n->index >= 0 && !(n->parent && n->parent->type && !strcmp(n->parent->type, "MapProperty"))) return 1;
+    return 0;
+}
+/* the name half of a {Name, Value} pair (a setting saved by its name): the game looks the setting up by it */
+static int setting_key(const unode *n) {
+    if (!n->str || strchr(n->str, ' ') || !n->parent) return 0;
+    for (uint32_t i = 0; i < n->parent->nkids; i++) {
+        const unode *k = n->parent->kids[i];
+        const char *kk = k->key ? k->key : "";
+        if (kk[0] == 'b' && kk[1] >= 'A' && kk[1] <= 'Z') kk++;     /* bValue: a true/false one */
+        if (k != n && (ieq(kk, "Value") || ieq(kk, "Val"))) return 1;
+    }
+    return 0;
+}
+static uint32_t tag_key_hash(const unode *n) {
+    uint32_t h = 2166136261u;
+    for (const char *c = n->key ? n->key : ""; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+    return h;
+}
+static utag *tag_group(utags *T, const unode *n, int add) {
+    size_t pl = 0;
+    if (!T || n->kind != UN_STR || !n->str || !tag_text(n->str, &pl) || pl >= sizeof T->g[0].prefix) return NULL;
+    uint32_t kh = tag_key_hash(n);
+    for (int i = 0; i < T->n; i++)
+        if (T->g[i].key_h == kh && strlen(T->g[i].prefix) == pl && !strncmp(T->g[i].prefix, n->str, pl)) return &T->g[i];
+    if (!add || T->n >= UV_TAG_GROUPS) return NULL;
+    utag *g = &T->g[T->n++];
+    memset(g, 0, sizeof *g);
+    g->key_h = kh;
+    memcpy(g->prefix, n->str, pl);
+    g->prefix[pl] = 0;
+    return g;
+}
+static void collect_tags(utags *T, const unode *n, int depth) {
+    if (depth > 64) return;
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        const unode *c = n->kids[i];
+        if (c->kind == UN_OBJ || c->kind == UN_ARR) { collect_tags(T, c, depth + 1); continue; }
+        utag *g = tag_group(T, c, 1);
+        if (!g) continue;
+        int have = 0;
+        for (int k = 0; k < g->nv && !have; k++) have = !strcmp(g->vals[k], c->str);
+        if (!have && g->nv < UV_TAG_VALUES) g->vals[g->nv++] = c->str;
+        else if (!have) g->over = 1;
+    }
+}
+/* the choices of a group: "Completed", "Unlocked" (the part after the prefix, read as words) */
+static void tag_list_json(gj_buf *o, utag *g) {
+    gj_buf_printf(o, "%s\"%s\":[", o->len ? "," : "", g->id);
+    size_t pl = strlen(g->prefix);
+    const char *v[UV_TAG_VALUES];
+    for (int i = 0; i < g->nv; i++) v[i] = g->vals[i];
+    for (int i = 1; i < g->nv; i++)
+        for (int j = i; j > 0 && strcmp(v[j], v[j - 1]) < 0; j--) { const char *t = v[j]; v[j] = v[j - 1]; v[j - 1] = t; }
+    for (int i = 0; i < g->nv; i++) {
+        char lab[96];
+        humanize(v[i] + pl + 1, lab, sizeof lab);
+        gj_buf_printf(o, "%s{\"value\":\"", i ? "," : "");
+        gj_buf_esc(o, v[i]);
+        gj_buf_puts(o, "\",\"label\":\"");
+        gj_buf_esc(o, lab[0] ? lab : v[i] + pl + 1);
+        gj_buf_puts(o, "\"}");
+    }
+    gj_buf_puts(o, "]");
+}
+
 typedef struct {
     ucand *v;
     size_t n, cap;
     int order;
     int assets;         /* game references become choices */
+    utags *tags;        /* tag-like texts become choices of the save's own tags */
 } ucands;
 
 static int flag_like(const char *key) {
@@ -1553,6 +1668,16 @@ static int is_element(const unode *e) {
 
 static void label_of(const unode *n, char *out, size_t cap) {
     char base[96];
+    /* a tag's name ({TagName} in a GameplayTag struct): named by what holds it, the map entry's key or the struct */
+    if (n->key && ieq(n->key, "TagName") && n->parent && n->parent->key) {
+        const unode *p = n->parent;
+        if ((ieq(p->key, "Value") && p->parent && is_element(p->parent) && elem_name(p->parent, out, cap)) ||
+            (!is_element(p) && !ieq(p->key, "Value") && !ieq(p->key, "Key") && (node_label(p, out, cap), out[0]))) {
+            size_t l = strlen(out);
+            if (l > 60) { size_t c = 57; while (c > 0 && ((unsigned char)out[c] & 0xC0) == 0x80) c--; memcpy(out + c, "...", 4); }
+            return;
+        }
+    }
     const unode *named = n;
     int g = n->key ? generic_key(n->key) : 0;
     if (!n->key || g == 2) {
@@ -1637,7 +1762,7 @@ static void add_cands(ucands *cs, unode *n, int file, const char *fkey, int dept
         int editable = (c->kind == UN_INT || c->kind == UN_FLOAT || c->kind == UN_BOOL) && c->enc != UE_NONE && !c->readonly;
         /* a name someone may want to change (the hero, a squad member, the save): a text field */
         if (!editable && c->kind == UN_STR && !c->readonly && STR_ENC(c->enc) && c->enc != UE_SOFT && c->key &&
-            c->str && strlen(c->str) <= 64 && !strchr(c->str, '/') && !strstr(c->str, "::")) {
+            c->str && strlen(c->str) <= 64 && !strchr(c->str, '/') && !strstr(c->str, "::") && !ident_text(c->str) && !in_map_key(c) && !setting_key(c)) {
             char kw[64];
             key_word(c->key, kw, sizeof kw);
             size_t kl = strlen(kw);
@@ -1645,13 +1770,29 @@ static void add_cands(ucands *cs, unode *n, int file, const char *fkey, int dept
                                                 "savename", "callsign", "petname", "displayname", "fullname", "username", "surname"};
             for (size_t q = 0; q < sizeof NAMES / sizeof NAMES[0] && !editable; q++) editable = !strcmp(kw, NAMES[q]);
             if (!editable && kl > 4 && !strcmp(kw + kl - 4, "name") && !strstr(kw, "file") && !strstr(kw, "class") && !strstr(kw, "map") &&
-                !strstr(kw, "level") && !strstr(kw, "asset") && !strstr(kw, "row")) editable = 1;
+                !strstr(kw, "level") && !strstr(kw, "asset") && !strstr(kw, "row")) {
+                /* the name of a thing the game owns (an achievement, an item, a quest), not one a person gave */
+                static const char *const OWNED[] = {"achiev", "trophy", "item", "quest", "mission", "stat", "skill", "perk", "weapon",
+                                                    "setting", "option", "key", "event", "anim", "sound", "tag", "type", "scene", "zone",
+                                                    "socket", "bone", "actor", "package", "object", "slot", "component", "widget",
+                                                    "montage", "section", "state", "node", "mesh", "material", "texture", "bp", "blueprint",
+                                                    "variable", "property", "struct", "enum", "font", "locale", "culture", "platform"};
+                editable = 1;
+                for (size_t q = 0; q < sizeof OWNED / sizeof OWNED[0] && editable; q++) editable = !strstr(kw, OWNED[q]);
+            }
         }
         int asset = 0;
         aref ar;
         if (!editable && cs->assets && c->kind == UN_STR && !c->readonly && c->str &&
             STR_ENC(c->enc) && asset_ref(c->str, &ar))
             editable = asset = 1;
+        utag *tg = NULL;
+        /* a tag held by itself (a struct's field, a map entry's value), not one of a list of tags (a tag container) */
+        if (!editable && cs->tags && c->kind == UN_STR && !c->readonly && STR_ENC(c->enc) && c->enc != UE_SOFT && !in_map_key(c) &&
+            !in_list(c) &&
+            (tg = tag_group(cs->tags, c, 0)) != NULL && tg->nv >= 2 && !tg->over)
+            editable = 1;
+        else tg = NULL;
         if (!editable) continue;
         if (cs->n == cs->cap) {
             size_t cap = cs->cap ? cs->cap * 2 : 512;
@@ -1668,6 +1809,11 @@ static void add_cands(ucands *cs, unode *n, int file, const char *fkey, int dept
         u->asset = asset;
         label_of(c, u->label, sizeof u->label);
         classify(c, fkey, &u->cat, &u->score, asset);
+        if (tg) {
+            snprintf(u->list, sizeof u->list, "%s", tg->id);
+            tg->used = 1;
+            u->cat = tg->prog ? C_PROG : C_OTHER;
+        }
         u->intbool = c->kind == UN_INT && (c->inum == 0 || c->inum == 1) && c->key && flag_like(c->key) && c->width != 8;
         char pt[200];
         path_text(c, pt, sizeof pt);
@@ -1787,6 +1933,22 @@ int uv_inspect_lists(const rd_file *files, size_t n, const uv_meta *meta, gj_buf
     if (scan(files, n, &s) < 0) return rd_fail(err, err_sz, "out_of_memory");
     ucands cs = {0};
     cs.assets = lists != NULL;
+    utags *tags = lists ? calloc(1, sizeof *tags) : NULL;
+    if (tags) {
+        for (size_t i = 0; i < s.nf; i++) if (s.f[i].fmt && s.f[i].tree.root) collect_tags(tags, s.f[i].tree.root, 0);
+        for (int i = 0; i < tags->n; i++) {
+            utag *g = &tags->g[i];
+            char k[180];
+            snprintf(k, sizeof k, "%08x|%s", g->key_h, g->prefix);
+            snprintf(g->id, sizeof g->id, "uvt.%08x", seed_of(k));
+            g->prog = strstr(g->prefix, "State") || strstr(g->prefix, "Progress") || strstr(g->prefix, "Status") || strstr(g->prefix, "Plotline");
+            for (int q = 0; q < g->nv && !g->prog; q++) {
+                const char *leaf = g->vals[q] + strlen(g->prefix) + 1;
+                g->prog = !strcmp(leaf, "Completed") || !strcmp(leaf, "Unlocked") || !strcmp(leaf, "Locked") || !strcmp(leaf, "Finished");
+            }
+        }
+        cs.tags = tags;
+    }
     size_t total_values = 0;
     for (size_t i = 0; i < s.nf; i++) {
         if (s.f[i].fmt && s.f[i].tree.root) add_cands(&cs, s.f[i].tree.root, (int)i, s.f[i].src->key, 0);
@@ -1820,6 +1982,12 @@ int uv_inspect_lists(const rd_file *files, size_t n, const uv_meta *meta, gj_buf
         }
         if (L) free(L->own);
         free(L);
+    }
+    if (tags) {
+        for (int i = 0; i < tags->n; i++) if (tags->g[i].used) tag_list_json(lists, &tags->g[i]);
+        cs.tags = NULL;
+        free(tags);
+        tags = NULL;
     }
     /* Suggested: the best-scored numbers */
     char *placed = calloc(cs.n + 1, 1);
@@ -2095,6 +2263,89 @@ int uv_browse(const rd_file *files, size_t n, const char *section, const char *p
     gj_buf_puts(out, "]}");
     scan_free(&s);
     return rc;
+}
+
+/* ---------------------------------------------------------------- searching the Save Data */
+#define UV_FIND_MAX 100
+static int has_text_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nl = strlen(needle);
+    for (const char *h = hay; *h; h++) {
+        size_t k = 0;
+        while (k < nl && h[k] && lower((unsigned char)h[k]) == lower((unsigned char)needle[k])) k++;
+        if (k == nl) return 1;
+    }
+    return 0;
+}
+typedef struct { gj_buf *out; const char *text; size_t fi; const char *file; int n, more; size_t seen; } ufind;
+static void find_walk(ufind *F, const unode *n, int depth) {
+    if (depth > 64 || F->more) return;
+    for (uint32_t i = 0; i < n->nkids && !F->more; i++) {
+        const unode *c = n->kids[i];
+        if (++F->seen > 2000000) { F->more = 1; return; }
+        char l[96];
+        node_label(c, l, sizeof l);
+        int hit = has_text_ci(l, F->text) || has_text_ci(c->key, F->text);
+        gj_buf vb;
+        gj_buf_init(&vb);
+        if (c->kind == UN_BOOL) gj_buf_puts(&vb, c->num != 0 ? "true" : "false");
+        else if (c->kind == UN_INT || c->kind == UN_FLOAT) num_text(&vb, c);
+        else if ((c->kind == UN_STR || c->kind == UN_OPAQUE) && c->str) {
+            char cut[68];
+            snprintf(cut, sizeof cut, "%s", c->str);
+            if (strlen(c->str) > 64) { size_t q = 61; while (q > 0 && ((unsigned char)cut[q] & 0xC0) == 0x80) q--; memcpy(cut + q, "...", 4); }
+            gj_buf_puts(&vb, cut);
+            if (!hit) hit = has_text_ci(c->str, F->text);
+        }
+        if (!hit && vb.data && c->kind != UN_STR && c->kind != UN_OPAQUE) hit = has_text_ci(vb.data, F->text);
+        if (hit) {
+            if (F->n >= UV_FIND_MAX) { F->more = 1; gj_buf_free(&vb); return; }
+            /* the parent's steps from the file's top, and where it is in words (the two levels above) */
+            const unode *chain[66];
+            int nc = 0;
+            for (const unode *p = n; p && p->parent && nc < 66; p = p->parent) chain[nc++] = p;
+            gj_buf_printf(F->out, "%s{\"section\":\"%zu\",\"file\":\"", F->n ? "," : "", F->fi);
+            gj_buf_esc(F->out, F->file);
+            gj_buf_puts(F->out, "\",\"path\":[");
+            for (int k = nc - 1; k >= 0; k--) { if (k != nc - 1) gj_buf_putc(F->out, ','); step_json(F->out, chain[k]); }
+            gj_buf_printf(F->out, "],\"index\":%u,\"label\":\"", i);
+            gj_buf_esc(F->out, l);
+            char w[200] = "";
+            for (int k = nc < 2 ? nc - 1 : 1; k >= 0; k--) {
+                char pl[96];
+                node_label(chain[k], pl, sizeof pl);
+                size_t wl = strlen(w);
+                snprintf(w + wl, sizeof w - wl, "%s%s", wl ? " \xE2\x80\xBA " : "", pl);
+            }
+            gj_buf_puts(F->out, "\",\"where\":\"");
+            gj_buf_esc(F->out, w);
+            static const char *const K[] = {"object", "array", "int", "float", "bool", "text", "null", "text"};
+            gj_buf_printf(F->out, "\",\"kind\":\"%s\"", K[c->kind]);
+            if (c->kind == UN_OBJ || c->kind == UN_ARR) gj_buf_printf(F->out, ",\"count\":%u", c->nkids);
+            else { gj_buf_puts(F->out, ",\"raw\":\""); gj_buf_esc(F->out, vb.data ? vb.data : ""); gj_buf_putc(F->out, '"'); }
+            gj_buf_putc(F->out, '}');
+            F->n++;
+        }
+        gj_buf_free(&vb);
+        if (c->kind == UN_OBJ || c->kind == UN_ARR) find_walk(F, c, depth + 1);
+    }
+}
+
+int uv_find(const rd_file *files, size_t n, const char *text, gj_buf *out, char *err, size_t err_sz) {
+    if (!text || !text[0] || strlen(text) > 64) return rd_fail(err, err_sz, "bad_request: search text");
+    uscan s;
+    if (scan(files, n, &s) < 0) return rd_fail(err, err_sz, "out_of_memory");
+    ufind F = {out, text, 0, "", 0, 0, 0};
+    gj_buf_puts(out, "{\"found\":[");
+    for (size_t i = 0; i < s.nf && !F.more; i++) {
+        if (!s.f[i].fmt || !s.f[i].tree.root) continue;
+        F.fi = i;
+        F.file = s.f[i].src->key;
+        find_walk(&F, s.f[i].tree.root, 0);
+    }
+    gj_buf_printf(out, "],\"more\":%s}", F.more ? "true" : "false");
+    scan_free(&s);
+    return 0;
 }
 
 /* ---------------------------------------------------------------- applying */
@@ -2596,7 +2847,19 @@ int uv_apply(const rd_file *files, size_t n, const char *body, size_t len, rd_fi
         gj_buf_puts(changed, "\"");
         gj_buf_esc(changed, lab);
         if (nd->kind == UN_BOOL || is_intbool) gj_buf_printf(changed, ": %s -> %s\"", nd->num != 0 ? "On" : "Off", nb ? "On" : "Off");
-        else if (nd->kind == UN_STR) { gj_buf_puts(changed, " -> "); gj_buf_esc(changed, ns); gj_buf_puts(changed, "\""); }
+        else if (nd->kind == UN_STR) {
+            /* a state picked from a tag's choices reads as its choice: "Cp 070 -> Completed" */
+            size_t pl = 0;
+            char word[128];
+            const char *say = ns;
+            if (tag_text(ns, &pl) && nd->str && strlen(nd->str) > pl && !strncmp(ns, nd->str, pl) && nd->str[pl] == '.') {
+                humanize(ns + pl + 1, word, sizeof word);
+                if (word[0]) say = word;
+            }
+            gj_buf_puts(changed, " -> ");
+            gj_buf_esc(changed, say);
+            gj_buf_puts(changed, "\"");
+        }
         else if (nd->kind == UN_FLOAT) gj_buf_printf(changed, " %.6g -> %.6g\"", nd->num, stored);
         else gj_buf_printf(changed, " %.0f -> %.0f\"", nd->num, stored);
     }
@@ -2981,12 +3244,13 @@ int uv_unwrap_file(const rd_file *f, uint8_t **plain, size_t *plen) {
     ufile lone;
     const ufile *u;
     int rc = fv_open(f, &s, &lone, &u);
+    const int opened = rc >= 0;
     if (rc == 1) {
         uint8_t *d = malloc(u->len);
         if (!d) rc = -1;
         else { memcpy(d, u->data, u->len); *plain = d; *plen = u->len; }
     }
-    if (rc >= 0) fv_close(&s, &lone);
+    if (opened) fv_close(&s, &lone);
     return rc;
 }
 

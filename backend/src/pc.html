@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flan Saves: Your PS5 Saves on This Computer</title>
+<style>
+  :root { --bg:#0b0d14; --panel:#151a26; --line:#262d3d; --tx:#eef1f7; --dm:#9aa3b5; --ac:#3d7bff; --ok:#3ecf8e; --bad:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:radial-gradient(1200px 600px at 20% -10%, #1b2440 0%, var(--bg) 60%); color:var(--tx);
+         font:16px/1.5 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; min-height:100vh; }
+  main { max-width:720px; margin:0 auto; padding:48px 24px 64px; }
+  h1 { font-weight:300; font-size:32px; margin:0 0 6px; letter-spacing:.2px; }
+  .sub { color:var(--dm); margin:0 0 28px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:24px; margin-bottom:18px; }
+  .card h2 { font-size:18px; font-weight:600; margin:0 0 12px; }
+  ol { margin:0; padding-left:22px; } li { margin:6px 0; }
+  label { display:block; color:var(--dm); font-size:14px; margin-bottom:6px; }
+  input[type=text] { width:100%; padding:12px 14px; border-radius:10px; border:1px solid var(--line); background:#0f131d; color:var(--tx); font-size:17px; }
+  input[type=text]:focus { outline:2px solid var(--ac); border-color:transparent; }
+  button { appearance:none; border:0; border-radius:999px; padding:12px 26px; font-size:16px; font-weight:600; cursor:pointer; background:var(--ac); color:#fff; }
+  button.quiet { background:transparent; color:var(--dm); border:1px solid var(--line); font-weight:500; padding:8px 16px; font-size:14px; }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-top:16px; }
+  .status { display:flex; gap:14px; align-items:flex-start; }
+  .dot { width:14px; height:14px; border-radius:50%; margin-top:6px; flex:none; background:var(--dm); }
+  .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); } .dot.busy { background:var(--ac); }
+  .big { font-size:20px; font-weight:500; }
+  .dm { color:var(--dm); } .small { font-size:14px; }
+  .bar { height:8px; background:#0f131d; border-radius:99px; overflow:hidden; margin-top:14px; display:none; }
+  .bar > div { height:100%; width:0; background:var(--ac); transition:width .4s ease; }
+  .hidden { display:none; }
+  b { font-weight:600; }
+  code { background:#0f131d; border:1px solid var(--line); border-radius:6px; padding:1px 6px; font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Your PS5 Saves on This Computer</h1>
+  <p class="sub">Flan Saves __VERSION__ · Back up every save on your PS5 to this computer, and put them back.</p>
+
+  <section class="card" id="setup">
+    <h2>Connect this computer</h2>
+    <label for="name">Name this computer (the PS5 shows this name)</label>
+    <input id="name" type="text" maxlength="40" autocomplete="off">
+    <div class="row"><button id="connect">Connect</button></div>
+  </section>
+
+  <section class="card hidden" id="live">
+    <div class="status">
+      <div class="dot" id="dot"></div>
+      <div style="flex:1">
+        <div class="big" id="headline">Connecting…</div>
+        <div class="dm" id="detail"></div>
+        <div class="bar" id="bar"><div id="fill"></div></div>
+      </div>
+    </div>
+    <div class="row hidden" id="pickrow">
+      <button id="pick">Choose Backup</button>
+      <input type="file" id="file" accept=".zip,application/zip" class="hidden">
+    </div>
+    <div class="row">
+      <button id="now">Back Up Now</button>
+      <button class="quiet hidden" id="stop">Stop</button>
+      <button class="quiet" id="rename">Rename</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Back up from the PS5</h2>
+    <ol>
+      <li>Keep this page open.</li>
+      <li>On the PS5, open Flan Saves and press <b>Options</b> on the home screen.</li>
+      <li>Choose <b>Back Up Everything</b>, then <b>To a Computer</b>, then <b id="who">this computer</b>.</li>
+    </ol>
+    <p class="dm small">The backup arrives here as one .zip file, the way your browser saves any download (usually the Downloads folder). If the browser says the file can't be downloaded securely, choose <b>Keep</b>: it comes straight from your PS5 on your home network. If it asks to download multiple files, choose <b>Allow</b>.</p>
+  </section>
+
+  <section class="card">
+    <h2>Put saves from this computer on the PS5</h2>
+    <ol>
+      <li>Keep this page open.</li>
+      <li>On the PS5, open Flan Saves, press <b>Options</b> on the home screen and choose <b>Install Everything from a Computer</b>.</li>
+      <li>Pick the user to install the saves for, then <b id="who2">this computer</b>.</li>
+      <li>Here, choose <b>Choose Backup</b> and pick a backup .zip Flan Saves made.</li>
+    </ol>
+    <p class="dm small">Every save in the backup is installed for that user. A save already on the PS5 with the same name is kept as a backup first, so it can be brought back.</p>
+  </section>
+
+  <section class="card">
+    <h2>Keep it in the cloud too</h2>
+    <p class="dm small" style="margin:0">Put the .zip in your Google Drive, OneDrive, Dropbox or iCloud Drive folder. To have every backup go there, set your browser to ask where to save each file (Chrome and Edge: Settings, then Downloads) and pick a folder in it.</p>
+  </section>
+
+  <section class="card">
+    <h2>Put saves back on a PS5</h2>
+    <ol class="small">
+      <li>Unzip the backup onto a USB drive formatted exFAT, so the drive has a <code>PS5</code> folder with <code>FLAN-SAVES</code> in it.</li>
+      <li>Connect the drive to the PS5 and open Flan Saves.</li>
+      <li>Press <b>Options</b> on the home screen, choose <b>Install Everything from USB</b>, and pick the user. Or open one game's save from the USB drive and choose <b>Install on This Console</b>.</li>
+    </ol>
+  </section>
+</main>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var store = { get: function (k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } },
+                set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
+  function guessName() {
+    var p = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '') + ' ' + navigator.userAgent;
+    if (/CrOS/i.test(p)) return 'Chromebook';
+    if (/Win/i.test(p)) return 'Windows PC';
+    if (/iPhone/i.test(p)) return 'iPhone';
+    if (/iPad/i.test(p)) return 'iPad';
+    if (/Mac/i.test(p)) return 'Mac';
+    if (/Android/i.test(p)) return 'Android';
+    if (/Linux/i.test(p)) return 'Linux PC';
+    return 'Computer';
+  }
+  var id = store.get('flan_pc_id');
+  if (!/^[A-Za-z0-9]{6,20}$/.test(id)) {
+    var abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789', a = new Uint8Array(16);
+    (window.crypto || window.msCrypto).getRandomValues(a);
+    id = ''; for (var i = 0; i < 16; i++) id += abc[a[i] % abc.length];
+    store.set('flan_pc_id', id);
+  }
+  var name = store.get('flan_pc_name');
+  var lastJob = '', running = false, reachable = true, polling = false, uploading = false, importToken = '';
+
+  function show(setup) {
+    $('setup').classList.toggle('hidden', !setup);
+    $('live').classList.toggle('hidden', setup);
+    $('who').textContent = name || 'this computer';
+    $('who2').textContent = name || 'this computer';
+    if (setup) { $('name').value = name || guessName(); $('name').focus(); $('name').select(); }
+  }
+  function mb(n) { return n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : (n / 1048576).toFixed(n >= 104857600 ? 0 : 1) + ' MB'; }
+  function paint(st) {
+    var dot = $('dot'), head = $('headline'), det = $('detail'), bar = $('bar');
+    dot.className = 'dot';
+    bar.style.display = 'none';
+    $('stop').classList.add('hidden');
+    $('pickrow').classList.add('hidden');
+    $('now').disabled = false;
+    if (!reachable) {
+      dot.classList.add('bad');
+      head.textContent = 'Can\u2019t reach the PS5';
+      det.textContent = 'Check that the PS5 is on and Flan Saves is running. This page connects again by itself.';
+      return;
+    }
+    var mine = st && st.computer_id === id;
+    if (st && mine && st.kind === 'import') {
+      if (st.state === 'asked' || st.state === 'running' || st.state === 'unpacking') {
+        dot.classList.add('busy');
+        $('now').disabled = true;
+        $('stop').classList.remove('hidden');
+        if (st.state === 'asked') {
+          head.textContent = 'Your PS5 is ready for a backup';
+          det.textContent = uploading ? 'Sending\u2026' : 'Choose the backup .zip to put on the PS5.';
+          if (!uploading) $('pickrow').classList.remove('hidden');
+          return;
+        }
+        head.textContent = st.state === 'running' ? 'Sending the backup to the PS5' : 'The PS5 is unpacking the backup';
+        det.textContent = (st.file ? st.file + '  \u00b7  ' : '') + (st.size ? mb(st.sent) + ' of ' + mb(st.size) : '');
+        bar.style.display = 'block';
+        $('fill').style.width = (st.size ? Math.min(100, 100 * st.sent / st.size) : 0) + '%';
+        return;
+      }
+      dot.classList.add(st.state === 'done' ? 'ok' : 'bad');
+      head.textContent = st.state === 'done' ? 'The PS5 got the backup' : 'Connected to your PS5 as \u201c' + name + '\u201d';
+      det.textContent = st.state === 'done' ? st.total + ' saves came in. The PS5 is installing them: it shows the result when it\u2019s done.'
+                      : st.state === 'stopped' ? 'Putting saves on the PS5 was stopped.' : st.why;
+      return;
+    }
+    if (st && mine && (st.state === 'asked' || st.state === 'running')) {
+      dot.classList.add('busy');
+      $('now').disabled = true;
+      $('stop').classList.remove('hidden');
+      if (st.state === 'asked') { head.textContent = 'Starting the backup\u2026'; det.textContent = ''; return; }
+      head.textContent = 'Backing up ' + Math.min(st.done + 1, st.total) + ' of ' + st.total + ' saves';
+      det.textContent = (st.current || '') + (st.size ? '  \u00b7  ' + mb(st.sent) + ' of ' + mb(st.size) : '');
+      bar.style.display = 'block';
+      $('fill').style.width = (st.size ? Math.min(100, 100 * st.sent / st.size) : 0) + '%';
+      return;
+    }
+    dot.classList.add('ok');
+    head.textContent = 'Connected to your PS5 as \u201c' + name + '\u201d';
+    if (st && mine && st.state === 'done') {
+      det.textContent = 'Backed up ' + st.total + ' saves to \u201c' + st.file + '\u201d in your downloads.' +
+        (st.skipped ? ' ' + st.skipped + ' left out because the game was running.' : '') +
+        (st.changed ? ' ' + st.changed + ' changed while being copied: back up again to get them whole.' : '');
+    } else if (st && mine && (st.state === 'failed' || st.state === 'stopped')) {
+      det.textContent = st.state === 'stopped' ? 'The backup was stopped.' : st.why;
+    } else det.textContent = 'Keep this page open. Start a backup here or on the PS5.';
+  }
+  function download(token) {
+    var f = document.createElement('iframe');
+    f.style.display = 'none';
+    f.src = '/api/pc/zip?token=' + encodeURIComponent(token);
+    document.body.appendChild(f);
+    setTimeout(function () { f.remove(); }, 6 * 3600 * 1000);
+    watch();
+  }
+  function getJSON(url, ms) {
+    var ctl = window.AbortController ? new AbortController() : null;
+    var t = ctl ? setTimeout(function () { ctl.abort(); }, ms) : 0;
+    return fetch(url, { cache: 'no-store', signal: ctl ? ctl.signal : undefined })
+      .then(function (r) { return r.json(); })
+      .finally(function () { if (t) clearTimeout(t); });
+  }
+  function watch() {
+    if (running) return;
+    running = true;
+    (function tick() {
+      getJSON('/api/pc/status', 8000).then(function (d) {
+        reachable = true;
+        paint(d.status);
+        if (d.status && /^(asked|running|unpacking)$/.test(d.status.state)) setTimeout(tick, 1000);
+        else running = false;
+      }).catch(function () { setTimeout(tick, 2000); });
+    })();
+  }
+  function poll() {
+    if (polling || !name) return;
+    polling = true;
+    getJSON('/api/pc/poll?id=' + id + '&name=' + encodeURIComponent(name) + '&wait=1', 30000).then(function (d) {
+      reachable = true;
+      if (d.job && d.job !== lastJob) {
+        lastJob = d.job;
+        if (d.status && d.status.kind === 'import') { importToken = d.job; watch(); try { window.focus(); } catch (e) {} }
+        else download(d.job);
+      }
+      if (!running) paint(d.status);
+      polling = false;
+      poll();
+    }).catch(function () {
+      reachable = false;
+      if (!running) paint(null);
+      polling = false;
+      setTimeout(poll, 3000);
+    });
+  }
+  $('connect').onclick = function () {
+    var v = $('name').value.replace(/[\u0000-\u001f"\\<>`]/g, '').trim().slice(0, 40);
+    if (!v) { $('name').focus(); return; }
+    name = v; store.set('flan_pc_name', name);
+    show(false); paint({}); poll();
+  };
+  $('name').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('connect').click(); });
+  $('rename').onclick = function () { show(true); };
+  $('now').onclick = function () {
+    $('now').disabled = true;
+    getJSON('/api/pc/start?id=' + id, 10000).then(function (d) {
+      if (d.error) { $('detail').textContent = d.error; $('now').disabled = false; return; }
+      watch();
+    }).catch(function () { reachable = false; paint(null); });
+  };
+  $('pick').onclick = function () { $('file').value = ''; $('file').click(); };
+  $('file').onchange = function () {
+    var f = $('file').files[0];
+    if (!f || !importToken) return;
+    uploading = true;
+    $('pickrow').classList.add('hidden');
+    $('detail').textContent = 'Sending\u2026';
+    var x = new XMLHttpRequest();
+    x.open('POST', '/api/pc/upload?token=' + encodeURIComponent(importToken) + '&name=' + encodeURIComponent(f.name.slice(0, 100)));
+    x.onloadend = function () {
+      uploading = false;
+      var d = null;
+      try { d = JSON.parse(x.responseText); } catch (e) {}
+      if (!d || d.error) $('detail').textContent = (d && d.error) || 'The backup didn\u2019t reach the PS5. Try again.';
+      watch();
+    };
+    x.send(f);
+    watch();
+  };
+  $('stop').onclick = function () { getJSON('/api/pc/cancel', 8000).then(watch, function () {}); };
+  if (name) { show(false); paint({}); poll(); } else show(true);
+})();
+</script>
+</body>
+</html>

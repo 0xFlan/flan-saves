@@ -53,7 +53,11 @@
 #include "CMP/uv_hash.h"
 #include "CMP/ue_catalog.h"
 #include "CMP/ac6_save.h"
+#include "CMP/pc_import.h"
+#include <strings.h>
 #include "app_install.h"
+#include "CMP/flanlog.h"
+#include "miniz_tinfl.h"
 #include <dirent.h>
 #ifndef GARLIC_VERSION
 #define GARLIC_VERSION "unversioned"
@@ -81,6 +85,8 @@
  /* Registry manager — for reading account ID */
  int sceRegMgrGetBin(int, void*, size_t);
  int sceRegMgrGetStr(int, char*, size_t);
+ int sceRegMgrGetInt(int, int*);
+ int sceUserServiceGetUserName(int, char*, size_t);
 
  typedef struct { char unused[45]; char message[3075]; } notify_request_t;
  int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
@@ -102,6 +108,10 @@
  #define MAX_PATH_LEN    1024
  #define CLOUD_CONFIG_PATH "/data/flan-saves/cloud.json"
  #define CLOUD_QUEUE_DIR "/data/flan-saves/cloud_queue"
+ /* Install Everything from a Computer: the backup the computer sent (.zip while it comes in), unpacked into save
+  * folders the save list reads like a USB drive's PS5/FLAN-SAVES; cleared once installed */
+ #define PC_IMPORT_DIR   "/data/flan-saves/from-computer"
+ #define PC_IMPORT_ZIP   "/data/flan-saves/from-computer.zip"
  #define BACKUP_TMP_DIR "/data/flan-saves/tmp"
  #define BACKUP_DEFAULT_LOCAL_DIR "/data/flan-saves/backups"
  #define BACKUP_DEFAULT_USB_DIR "/mnt/usb0/flan-saves-backups"
@@ -112,30 +122,23 @@
  garlic_transfer_control_t g_transfer = GARLIC_TRANSFER_INITIALIZER;
  /* CMP shutdown state and pause helpers: CMP/lifecycle.c. */
 
- /* Separate mutex for log buffer */
- static pthread_mutex_t g_log_mtx = PTHREAD_MUTEX_INITIALIZER;
  /* Separate mutex for cloud job/status state */
  static pthread_mutex_t g_cloud_mtx = PTHREAD_MUTEX_INITIALIZER;
 
- /* Ring log buffer for remote debug */
- #define LOG_BUF_SIZE (32 * 1024)
- static char g_logbuf[LOG_BUF_SIZE];
- static int g_logpos = 0;
+ /* The log (CMP/flanlog.c): the newest lines in memory and a capped file in /data/flan-saves/logs. Every printf in
+  * this file goes to it too. */
  void logprintf(const char *fmt, ...) {
-     char tmp[1024] = {0};
+     char tmp[2048] = {0};
      va_list ap;
      va_start(ap, fmt);
      int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
      va_end(ap);
-     printf("%s", tmp);
-     if (n > 0) {
-         if ((size_t)n >= sizeof(tmp)) n = (int)sizeof(tmp) - 1;
-         pthread_mutex_lock(&g_log_mtx);
-         for (int i = 0; i < n && g_logpos < LOG_BUF_SIZE - 1; i++)
-             g_logbuf[g_logpos++] = tmp[i];
-         pthread_mutex_unlock(&g_log_mtx);
-     }
+     if (n <= 0) return;
+     if ((size_t)n >= sizeof(tmp)) { n = (int)sizeof(tmp) - 1; tmp[n - 1] = '\n'; }   /* cut lines still end their line */
+     fputs(tmp, stdout);
+     flanlog_write(tmp, (size_t)n);
  }
+ #define printf(...) logprintf(__VA_ARGS__)
 
  /* ── Save entry ─────────────────────────────────────────────────── */
  typedef struct {
@@ -147,6 +150,7 @@
      int is_ps4;                  /* 1 if PS4 save (byte 0x0 == 0x01) */
      int is_backup;               /* 1 if backup save (sdimg_sce_bu_) */
      int is_usb;                  /* 1 if save is on USB */
+     char owner[16];              /* a USB export: the user it was exported from (its info.txt), "" when not known */
  } save_entry_t;
 
  static save_entry_t *g_saves = NULL;
@@ -161,7 +165,9 @@
          g_saves = p;
          g_save_cap = newcap;
      }
-     return &g_saves[g_save_count++];
+     save_entry_t *s = &g_saves[g_save_count++];
+     memset(s, 0, sizeof *s);
+     return s;
  }
  char g_mounted_path[MAX_PATH_LEN] = {0};
  char g_mount_point[MAX_PATH_LEN] = {0};
@@ -446,38 +452,77 @@
      }
  }
 
- /* ── Account ID lookup via registry ─────────────────────────────── */
- static int get_account_id_for_user(const char *uid_hex, uint64_t *account_id) {
-     /* Read username from /user/home/<uid>/username.dat */
+ /* ── Users: name and Account ID ─────────────────────────────────── */
+ /* The registry keeps up to 16 profiles: each one's user ID, name and PSN Account ID. */
+ #define REG_USER_ID(i)   (125829376 + (i) * 65536)
+ #define REG_USER_NAME(i) (125829632 + (i) * 65536)
+ #define REG_USER_AID(i)  (125830400 + (i) * 65536)
+
+ /* A user's name and PSN Account ID: username.dat (written once the user has signed in on the console), the user
+  * service, and the registry's profile with that user ID (or, when the registry has no user IDs, that name).
+  * *aid is 0 for a user not signed in to PSN. 0 = the user's profile was found, 2 = found but its Account ID couldn't
+  * be read, 1 = only a name, -1 = nothing. */
+ static int user_profile(const char *uid_hex, char name[17], uint64_t *aid) {
      char upath[MAX_PATH_LEN];
+     memset(name, 0, 17);
+     *aid = 0;
      snprintf(upath, sizeof(upath), "/user/home/%s/username.dat", uid_hex);
-     char username[17] = {0};
      int fd = open(upath, O_RDONLY);
      if (fd >= 0) {
-         read(fd, username, 16);
-         username[16] = 0;
+         if (read(fd, name, 16) < 0) name[0] = 0;
+         name[16] = 0;
          close(fd);
      }
-     if (!username[0]) return -1;
-
-     /* Iterate registry accounts 1-16, match by name */
-     for (int i = 1; i <= 16; i++) {
-         int key_name = (i - 1) * 65536 + 125829632;
-         char reg_name[32] = {0};
-         if (sceRegMgrGetStr(key_name, reg_name, sizeof(reg_name)) < 0) continue;
-         if (!reg_name[0]) continue;
-         if (strcmp(username, reg_name) == 0) {
-             int key_aid = (i - 1) * 65536 + 125830400;
-             uint64_t aid = 0;
-             if (sceRegMgrGetBin(key_aid, &aid, sizeof(aid)) < 0) return -1;
-             printf("[Flan Saves] Registry: user '%s' = account %d, aid=%llx\n",
-                    username, i, (unsigned long long)aid);
-             *account_id = aid;
-             return 0;
-         }
+     char *endp = NULL;
+     unsigned long uid = strtoul(uid_hex, &endp, 16);
+     if (!name[0] && endp && !*endp && uid) {
+         char un[32] = {0};
+         if (sceUserServiceGetUserName((int)uid, un, sizeof un) == 0 && un[0]) snprintf(name, 17, "%s", un);
      }
-     printf("[Flan Saves] Registry: no account found for user '%s'\n", username);
-     return -1;
+     int slot = -1, by_name = -1, names = 0, ids = 0;
+     for (int i = 0; i < 16; i++) {
+         int v = 0;
+         if (sceRegMgrGetInt(REG_USER_ID(i), &v) == 0 && v) {
+             ids++;
+             if (slot < 0 && uid && (unsigned long)(uint32_t)v == uid) slot = i;
+         }
+         char reg_name[32] = {0};
+         if (name[0] && sceRegMgrGetStr(REG_USER_NAME(i), reg_name, sizeof(reg_name)) == 0 && reg_name[0] &&
+             !strcmp(name, reg_name)) { if (by_name < 0) by_name = i; names++; }
+     }
+     /* by name only when the registry keeps no user IDs: otherwise a same-named profile could be someone else's */
+     if (slot < 0 && names == 1 && !ids) slot = by_name;
+     if (slot < 0) return name[0] ? 1 : -1;
+     if (!name[0]) {
+         char reg_name[32] = {0};
+         if (sceRegMgrGetStr(REG_USER_NAME(slot), reg_name, sizeof(reg_name)) == 0) snprintf(name, 17, "%s", reg_name);
+     }
+     uint64_t a = 0;
+     int aid_read = sceRegMgrGetBin(REG_USER_AID(slot), &a, sizeof(a)) == 0;
+     if (aid_read) *aid = a;
+     /* once per user and Account ID: this runs for every list */
+     static char logged[16][48];
+     char key[48];
+     snprintf(key, sizeof key, "%s=%d/%llx", uid_hex, slot, (unsigned long long)*aid);
+     int seen = 0, free_slot = -1;
+     for (int k = 0; k < 16; k++) {
+         if (!strcmp(logged[k], key)) seen = 1;
+         if (!logged[k][0] && free_slot < 0) free_slot = k;
+     }
+     if (!seen) {
+         printf("[Flan Saves] Registry: user '%s' = account %d, aid=%llx\n", name, slot + 1, (unsigned long long)*aid);
+         if (free_slot >= 0) snprintf(logged[free_slot], sizeof logged[free_slot], "%s", key);
+     }
+     return aid_read ? 0 : 2;
+ }
+
+ /* the user's PSN Account ID: -1 when the user isn't signed in to PSN or isn't found */
+ static int get_account_id_for_user(const char *uid_hex, uint64_t *account_id) {
+     char name[17];
+     uint64_t aid = 0;
+     if (user_profile(uid_hex, name, &aid) != 0 || !aid) return -1;
+     *account_id = aid;
+     return 0;
  }
 
  /* CMP Encrypt/Resign account selection lives in CMP/accounts.c. */
@@ -1486,9 +1531,21 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
  }
 
  /* ── Save discovery ─────────────────────────────────────────────── */
+ /* What the save list couldn't read, written to the log when it differs from the last list: a save that doesn't show
+  * up then has its reason in /api/log. */
+ static char g_scan_notes[2048];
+ static size_t g_scan_notes_len;
+ static uint32_t g_scan_notes_last;
+ static void scan_note(const char *fmt, const char *path, int err) {
+     if (g_scan_notes_len >= sizeof(g_scan_notes) - 1) return;
+     int n = snprintf(g_scan_notes + g_scan_notes_len, sizeof(g_scan_notes) - g_scan_notes_len, fmt, path, err ? strerror(err) : "");
+     if (n > 0) g_scan_notes_len = g_scan_notes_len + (size_t)n < sizeof(g_scan_notes) ? g_scan_notes_len + (size_t)n
+                                                                                      : sizeof(g_scan_notes) - 1;
+ }
+
  static void scan_title_dir(const char *title_path, const char *title_id, const char *uid) {
      DIR *d = opendir(title_path);
-     if (!d) return;
+     if (!d) { scan_note("[Flan Saves] save list: can't open %s (%s)\n", title_path, errno); return; }
 
      /* Check if this is a PS4 savedata dir (contains sdimg_ files) */
      int is_ps4 = (strstr(title_path, "/savedata/") != NULL &&
@@ -1498,9 +1555,10 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      while ((ent = readdir(d))) {
          if (ent->d_name[0] == '.') continue;
 
-         /* Skip .bin sealed key companions */
+         /* Skip .bin sealed key companions, and a .flan-new a copy that never finished left */
          int len = strlen(ent->d_name);
          if (len > 4 && strcmp(ent->d_name + len - 4, ".bin") == 0) continue;
+         if (len > 9 && strcmp(ent->d_name + len - 9, ".flan-new") == 0) continue;
 
          /* For PS4 dirs, only pick up sdimg_ files */
          if (is_ps4 && strncmp(ent->d_name, "sdimg_", 6) != 0) continue;
@@ -1509,7 +1567,9 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          snprintf(filepath, sizeof(filepath), "%s/%s", title_path, ent->d_name);
 
          struct stat st;
-         if (stat(filepath, &st) == 0 && S_ISREG(st.st_mode)) {
+         if (stat(filepath, &st) != 0) { scan_note("[Flan Saves] save list: can't read %s (%s)\n", filepath, errno); continue; }
+         if (S_ISDIR(st.st_mode)) { scan_note("[Flan Saves] save list: %s is a folder, not a save image%s\n", filepath, 0); continue; }
+         if (S_ISREG(st.st_mode)) {
              save_entry_t *s = save_alloc();
              if (!s) break;
              snprintf(s->path, sizeof(s->path), "%s", filepath);
@@ -1554,7 +1614,10 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
 
  static void scan_savedata_prospero(const char *prospero_path, const char *uid) {
      DIR *d = opendir(prospero_path);
-     if (!d) return;
+     if (!d) {
+         if (errno != ENOENT) scan_note("[Flan Saves] save list: can't open %s (%s)\n", prospero_path, errno);
+         return;
+     }
 
      struct dirent *ent;
      while ((ent = readdir(d))) {
@@ -1656,6 +1719,52 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      closedir(d);
  }
 
+ /* expect=<hex> in a request names the save the caller listed at idx: "TITLE/save" (the app) or the save's path (the
+  * web UI). A game making a save, an import, or a USB drive connected or removed moves the list. A path finds the save
+  * where it is now; a TITLE/save that isn't at idx any more is refused, so a request never reaches another save.
+  * 1 = refused (the reply is sent), 0 = go on with *idx. */
+ void http_json(int sock, const char *json);
+ static int expect_refused(int sock, const char *url, int *idx) {
+     const char *ex = strstr(url, "expect=");
+     if (!ex || *idx < 0 || *idx >= g_save_count) return 0;
+     char want[MAX_PATH_LEN] = {0}, have[320];
+     int wn = 0;
+     for (const char *h = ex + 7; wn < (int)sizeof(want) - 1 && isxdigit((unsigned char)h[0]) && isxdigit((unsigned char)h[1]); h += 2) {
+         char hx[3] = {h[0], h[1], 0};
+         want[wn++] = (char)strtol(hx, NULL, 16);
+     }
+     if (want[0] == '/') {
+         if (!strcmp(g_saves[*idx].path, want)) return 0;
+         for (int i = 0; i < g_save_count; i++)
+             if (!strcmp(g_saves[i].path, want)) { *idx = i; return 0; }
+     } else {
+         const save_entry_t *s = &g_saves[*idx];
+         snprintf(have, sizeof(have), "%s/%s", s->title_id, s->save_name);
+         /* the app keeps 95 bytes of a save name: a longer name is checked as far as it goes */
+         size_t wl = strlen(want);
+         if (strncmp(want, have, wl) == 0 && (strlen(have) == wl || wl >= 100)) return 0;
+     }
+     http_json(sock, "{\"error\":\"The list of saves changed (a game saved, or a USB drive was connected or removed). Go back to the list, refresh it and try again.\"}");
+     return 1;
+ }
+
+ /* An edit carries expect= for the save the caller opened. The app and the web UI share one open save: when the
+  * other one opened another save in between, the edit is refused instead of going into that save. */
+ static int mounted_refused(int sock, const char *url) {
+     if (!strstr(url, "expect=")) return 0;
+     int i = g_mounted_idx;
+     if (!g_mounted || i < 0 || i >= g_save_count) {
+         http_json(sock, "{\"error\":\"The save isn't open any more. Open it again and make the change again.\"}");
+         return 1;
+     }
+     if (expect_refused(sock, url, &i)) return 1;
+     if (i != g_mounted_idx) {
+         http_json(sock, "{\"error\":\"Another save was opened in the meantime (from the web UI or the app). Open this save again and make the change again.\"}");
+         return 1;
+     }
+     return 0;
+ }
+
  /* 4 capital letters and 5 digits, like PPSA01547 */
  static int is_title_id_text(const char *t) {
      for (int i = 0; i < 9; i++) {
@@ -1671,8 +1780,27 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      if (!d) return;
      struct dirent *ent;
      while ((ent = readdir(d))) {
-         if (ent->d_name[0] == '.' || strlen(ent->d_name) < 10 || !is_title_id_text(ent->d_name) || ent->d_name[9] != '_')
+         size_t el = strlen(ent->d_name);
+         if (ent->d_name[0] == '.' || el < 10 || !is_title_id_text(ent->d_name) || ent->d_name[9] != '_' ||
+             (el > 9 && !strcmp(ent->d_name + el - 9, ".flan-new")))
              continue;
+         /* the user it was exported from: info.txt's "Owner user:   name (10000000)" */
+         char owner[16] = {0}, ipath[MAX_PATH_LEN];
+         if (snprintf(ipath, sizeof ipath, "%s/%s/info.txt", base, ent->d_name) < (int)sizeof ipath) {
+             FILE *inf = fopen(ipath, "r");
+             char line[256];
+             while (inf && fgets(line, sizeof line, inf)) {
+                 if (strncmp(line, "Owner user:", 11)) continue;
+                 char *open_p = strrchr(line, '('), *close_p = open_p ? strchr(open_p, ')') : NULL;
+                 if (open_p && close_p && close_p - open_p - 1 > 0 && close_p - open_p - 1 < (long)sizeof owner) {
+                     int good = 1;
+                     for (char *c = open_p + 1; c < close_p; c++) good &= isxdigit((unsigned char)*c) != 0;
+                     if (good) snprintf(owner, sizeof owner, "%.*s", (int)(close_p - open_p - 1), open_p + 1);
+                 }
+                 break;
+             }
+             if (inf) fclose(inf);
+         }
          for (int sub = 0; sub < 2; sub++) {
              char folder[MAX_PATH_LEN];
              if (snprintf(folder, sizeof(folder), "%s/%s%s", base, ent->d_name, sub ? "/encrypted" : "") >= (int)sizeof(folder))
@@ -1696,6 +1824,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
                  s->user_id[0] = 0;
                  s->is_usb = 1;
                  s->is_ps4 = 0;
+                 snprintf(s->owner, sizeof s->owner, "%s", owner);
                  int hfd = open(filepath, O_RDONLY);
                  if (hfd >= 0) {
                      uint8_t hdr;
@@ -1709,8 +1838,309 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      closedir(d);
  }
 
+ static void delete_recursive(const char *path);
+ /* ── One-file sharing: an Export to USB folder as one .zip, and a .zip put in PS5/FLAN-SAVES unpacked into a folder ──
+  * The .zip holds <folder>/encrypted/..., <folder>/decrypted/... and <folder>/info.txt, stored (not compressed: a save
+  * image doesn't compress). Any zip tool's .zip of such a folder is read too (stored or deflated). */
+ static uint32_t sz_crc_update(uint32_t crc, const uint8_t *p, size_t n) {
+     static uint32_t table[256];
+     if (!table[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1))); table[i] = c; }
+     crc = ~crc;
+     while (n--) crc = table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
+     return ~crc;
+ }
+
+ typedef struct { char path[MAX_PATH_LEN]; char name[400]; uint32_t crc, size, off; } sz_entry;
+
+ static int sz_collect(const char *dir, const char *rel, sz_entry *e, int n, int cap, int depth, int *dropped) {
+     if (depth > 12) { ++*dropped; return n; }
+     DIR *d = opendir(dir);
+     if (!d) { ++*dropped; return n; }
+     struct dirent *de;
+     while ((de = readdir(d))) {
+         if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
+         char full[MAX_PATH_LEN], r[400];
+         if (snprintf(full, sizeof full, "%s/%s", dir, de->d_name) >= (int)sizeof full) { ++*dropped; continue; }
+         if (snprintf(r, sizeof r, "%s/%s", rel, de->d_name) >= (int)sizeof r) { ++*dropped; continue; }
+         struct stat st;
+         if (stat(full, &st) < 0) { ++*dropped; continue; }
+         if (S_ISDIR(st.st_mode)) n = sz_collect(full, r, e, n, cap, depth + 1, dropped);
+         else if (!S_ISREG(st.st_mode)) continue;
+         else if (n >= cap || st.st_size >= 0xFFFFFFFFLL) ++*dropped;
+         else {
+             snprintf(e[n].path, sizeof e[n].path, "%s", full);
+             snprintf(e[n].name, sizeof e[n].name, "%s", r);
+             e[n].size = (uint32_t)st.st_size;
+             n++;
+         }
+     }
+     closedir(d);
+     return n;
+ }
+
+ static int sz_put(int fd, const void *p, size_t n) {
+     const uint8_t *b = p;
+     while (n) { ssize_t w = write(fd, b, n); if (w < 0 && errno == EINTR) continue; if (w <= 0) return -1; b += w; n -= (size_t)w; }
+     return 0;
+ }
+ static void sz_le16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+ static void sz_le32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+
+ /* dir (an export folder) as zip_path, entries named <leaf of dir>/... */
+ static int share_zip_write(const char *dir, const char *zip_path) {
+     const char *leaf = strrchr(dir, '/');
+     leaf = leaf ? leaf + 1 : dir;
+     enum { CAP = 512 };
+     sz_entry *e = calloc(CAP, sizeof *e);
+     uint8_t *buf = malloc(BUF_SIZE);
+     if (!e || !buf) { free(e); free(buf); return -1; }
+     int dropped = 0;
+     int n = sz_collect(dir, leaf, e, 0, CAP, 0, &dropped);
+     /* every file goes in, and the save itself is one of them: the folder is deleted after */
+     char want[400];
+     snprintf(want, sizeof want, "%s/encrypted/sdimg_", leaf);
+     int has_image = 0;
+     for (int i = 0; i < n; i++) has_image |= !strncmp(e[i].name, want, strlen(want));
+     if (dropped || !has_image) {
+         logprintf("[Flan Saves] share: %d file(s) can't go in one file%s\n", dropped, has_image ? "" : ", and the save isn't in the folder");
+         free(e); free(buf);
+         errno = dropped ? EFBIG : ENOENT;
+         return -1;
+     }
+     char tmp[MAX_PATH_LEN];
+     snprintf(tmp, sizeof tmp, "%s.flan-new", zip_path);
+     int out = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+     int ok = out >= 0 && n > 0;
+     uint64_t off = 0;
+     for (int i = 0; ok && i < n; i++) {
+         /* the CRC first, so the header holds it (no data descriptor: every reader takes that) */
+         int in = open(e[i].path, O_RDONLY);
+         if (in < 0) { ok = 0; break; }
+         uint32_t crc = 0;
+         ssize_t r;
+         while ((r = read(in, buf, BUF_SIZE)) > 0) crc = sz_crc_update(crc, buf, (size_t)r);
+         e[i].crc = crc;
+         if (off > 0xFFFFFFF0ULL) { close(in); ok = 0; break; }
+         e[i].off = (uint32_t)off;
+         uint8_t h[30] = {0};
+         size_t nl = strlen(e[i].name);
+         sz_le32(h, 0x04034b50); sz_le16(h + 4, 20); sz_le32(h + 14, crc); sz_le32(h + 18, e[i].size); sz_le32(h + 22, e[i].size);
+         sz_le16(h + 26, (uint32_t)nl);
+         ok = sz_put(out, h, 30) == 0 && sz_put(out, e[i].name, nl) == 0 && lseek(in, 0, SEEK_SET) == 0;
+         uint64_t copied = 0;
+         while (ok && (r = read(in, buf, BUF_SIZE)) > 0) { ok = sz_put(out, buf, (size_t)r) == 0; copied += (uint64_t)r; }
+         close(in);
+         ok = ok && copied == e[i].size;
+         off += 30 + nl + e[i].size;
+     }
+     uint64_t cd_off = off;
+     for (int i = 0; ok && i < n; i++) {
+         uint8_t c[46] = {0};
+         size_t nl = strlen(e[i].name);
+         sz_le32(c, 0x02014b50); sz_le16(c + 4, 20); sz_le16(c + 6, 20); sz_le32(c + 16, e[i].crc);
+         sz_le32(c + 20, e[i].size); sz_le32(c + 24, e[i].size); sz_le16(c + 28, (uint32_t)nl); sz_le32(c + 42, e[i].off);
+         ok = sz_put(out, c, 46) == 0 && sz_put(out, e[i].name, nl) == 0;
+         off += 46 + nl;
+     }
+     if (ok) {
+         uint8_t z[22] = {0};
+         sz_le32(z, 0x06054b50); sz_le16(z + 8, (uint32_t)n); sz_le16(z + 10, (uint32_t)n);
+         sz_le32(z + 12, (uint32_t)(off - cd_off)); sz_le32(z + 16, (uint32_t)cd_off);
+         ok = off <= 0xFFFFFFFFULL && sz_put(out, z, 22) == 0;
+     }
+     if (out >= 0 && close(out) < 0) ok = 0;
+     if (ok && rename(tmp, zip_path) != 0 && !(unlink(zip_path) == 0 && rename(tmp, zip_path) == 0)) ok = 0;
+     if (!ok) unlink(tmp);
+     free(e);
+     free(buf);
+     return ok ? n : -1;
+ }
+
+ typedef struct { int fd; uint32_t crc; uint64_t n, cap; } sz_sink;
+ static int sz_inflate_out(const void *p, int len, void *user) {
+     sz_sink *k = user;
+     if (len < 0 || k->n + (uint64_t)len > k->cap) return 0;      /* more than the entry says it holds */
+     k->crc = sz_crc_update(k->crc, p, (size_t)len);
+     k->n += (uint64_t)len;
+     return sz_put(k->fd, p, (size_t)len) == 0;
+ }
+
+ /* a name in a zip that stays inside the folder it is unpacked into */
+ static int sz_name_safe(const char *s) {
+     if (!s[0] || s[0] == '/' || strchr(s, '\\') || strchr(s, ':')) return 0;
+     for (const char *p = s; *p; ) {
+         const char *q = strchr(p, '/');
+         size_t l = q ? (size_t)(q - p) : strlen(p);
+         if ((l == 1 && p[0] == '.') || (l == 2 && p[0] == '.' && p[1] == '.')) return 0;
+         if (!q) break;
+         p = q + 1;
+     }
+     return 1;
+ }
+
+ /* zip_path unpacked into base/<folder> (made as <folder>.flan-new, then renamed). The folder is the zip's name without
+  * .zip, or the one folder inside it; it must start with a Title ID and an underscore, as Export to USB names them.
+  * 1 unpacked, 0 already there or not an export, -1 broken */
+ static int share_zip_unpack(const char *base, const char *zip_path, const char *zip_leaf) {
+     char folder[256] = {0};
+     size_t zl = strlen(zip_leaf);
+     if (zl > 4 && zl - 4 < sizeof folder) { memcpy(folder, zip_leaf, zl - 4); folder[zl - 4] = 0; }
+     char dest[MAX_PATH_LEN];
+     struct stat st;
+     if (folder[0] && is_title_id_text(folder) && folder[9] == '_') {
+         snprintf(dest, sizeof dest, "%s/%s", base, folder);
+         if (stat(dest, &st) == 0) return 0;
+     }
+     int fd = open(zip_path, O_RDONLY);
+     if (fd < 0) return -1;
+     off_t zsize = lseek(fd, 0, SEEK_END);
+     /* the end of central directory record, within the last 64 KB */
+     size_t tail = zsize < 65558 ? (size_t)zsize : 65558;
+     uint8_t *t = malloc(tail ? tail : 1);
+     int rc = -1;
+     if (!t || pread(fd, t, tail, zsize - (off_t)tail) != (ssize_t)tail) goto out;
+     long eo = -1;
+     for (long i = (long)tail - 22; i >= 0 && eo < 0; i--) if (t[i] == 0x50 && t[i + 1] == 0x4b && t[i + 2] == 5 && t[i + 3] == 6) eo = i;
+     if (eo < 0) goto out;
+     uint32_t count = (uint32_t)(t[eo + 10] | t[eo + 11] << 8);
+     uint32_t cd_size = (uint32_t)t[eo + 12] | (uint32_t)t[eo + 13] << 8 | (uint32_t)t[eo + 14] << 16 | (uint32_t)t[eo + 15] << 24;
+     uint32_t cd_off = (uint32_t)t[eo + 16] | (uint32_t)t[eo + 17] << 8 | (uint32_t)t[eo + 18] << 16 | (uint32_t)t[eo + 19] << 24;
+     if (!count || cd_size > 64u * 1024 * 1024 || (off_t)cd_off + cd_size > zsize) goto out;
+     uint8_t *cd = malloc(cd_size);
+     if (!cd || pread(fd, cd, cd_size, cd_off) != (ssize_t)cd_size) { free(cd); goto out; }
+     /* the one top folder, when every name is under it */
+     char top[256] = {0};
+     int one_top = 1;
+     for (uint32_t i = 0, p = 0; i < count && p + 46 <= cd_size; i++) {
+         uint32_t nl = (uint32_t)(cd[p + 28] | cd[p + 29] << 8), xl = (uint32_t)(cd[p + 30] | cd[p + 31] << 8), cl = (uint32_t)(cd[p + 32] | cd[p + 33] << 8);
+         if (p + 46 + nl > cd_size) break;
+         const char *nm = (const char *)cd + p + 46;
+         const char *sl = memchr(nm, '/', nl);
+         size_t tl = sl ? (size_t)(sl - nm) : 0;
+         if (!sl || tl >= sizeof top) one_top = 0;
+         else if (!top[0]) { memcpy(top, nm, tl); top[tl] = 0; }
+         else if (strlen(top) != tl || memcmp(top, nm, tl)) one_top = 0;
+         p += 46 + nl + xl + cl;
+     }
+     if (!(folder[0] && is_title_id_text(folder) && folder[9] == '_')) {
+         if (!one_top || !is_title_id_text(top) || top[9] != '_') { free(cd); rc = 0; goto out; }
+         snprintf(folder, sizeof folder, "%s", top);
+         snprintf(dest, sizeof dest, "%s/%s", base, folder);
+         if (stat(dest, &st) == 0) { free(cd); rc = 0; goto out; }
+     }
+     char tmpdir[MAX_PATH_LEN];
+     snprintf(tmpdir, sizeof tmpdir, "%s.flan-new", dest);
+     delete_recursive(tmpdir);
+     rmdir(tmpdir);
+     if (mkdir(tmpdir, 0777) < 0 && errno != EEXIST) { free(cd); goto out; }
+     uint8_t *buf = malloc(BUF_SIZE);
+     int ok = buf != NULL, files = 0, has_image = 0;
+     for (uint32_t i = 0, p = 0; ok && i < count; i++) {
+         if (p + 46 > cd_size) { ok = 0; break; }
+         uint32_t method = (uint32_t)(cd[p + 10] | cd[p + 11] << 8);
+         uint32_t crc = (uint32_t)cd[p + 16] | (uint32_t)cd[p + 17] << 8 | (uint32_t)cd[p + 18] << 16 | (uint32_t)cd[p + 19] << 24;
+         uint32_t csz = (uint32_t)cd[p + 20] | (uint32_t)cd[p + 21] << 8 | (uint32_t)cd[p + 22] << 16 | (uint32_t)cd[p + 23] << 24;
+         uint32_t usz = (uint32_t)cd[p + 24] | (uint32_t)cd[p + 25] << 8 | (uint32_t)cd[p + 26] << 16 | (uint32_t)cd[p + 27] << 24;
+         uint32_t nl = (uint32_t)(cd[p + 28] | cd[p + 29] << 8), xl = (uint32_t)(cd[p + 30] | cd[p + 31] << 8), cl = (uint32_t)(cd[p + 32] | cd[p + 33] << 8);
+         uint32_t lho = (uint32_t)cd[p + 42] | (uint32_t)cd[p + 43] << 8 | (uint32_t)cd[p + 44] << 16 | (uint32_t)cd[p + 45] << 24;
+         if (p + 46 + nl > cd_size || nl >= 400) { ok = 0; break; }
+         char name[400];
+         memcpy(name, cd + p + 46, nl);
+         name[nl] = 0;
+         p += 46 + nl + xl + cl;
+         const char *rel = name;
+         if (one_top && top[0]) rel = name + strlen(top) + 1;
+         if (!rel[0] || rel[strlen(rel) - 1] == '/') continue;                     /* a folder entry */
+         if (!sz_name_safe(rel) || (method != 0 && method != 8)) { ok = 0; break; }
+         uint8_t lh[30];
+         if (pread(fd, lh, 30, lho) != 30 || lh[0] != 0x50 || lh[1] != 0x4b || lh[2] != 3 || lh[3] != 4) { ok = 0; break; }
+         off_t data = (off_t)lho + 30 + (lh[26] | lh[27] << 8) + (lh[28] | lh[29] << 8);
+         if (data + (off_t)csz > zsize) { ok = 0; break; }
+         char out_path[MAX_PATH_LEN];
+         if (snprintf(out_path, sizeof out_path, "%s/%s", tmpdir, rel) >= (int)sizeof out_path) { ok = 0; break; }
+         /* its folders */
+         for (char *c = out_path + strlen(tmpdir) + 1; *c; c++) if (*c == '/') { *c = 0; mkdir(out_path, 0777); *c = '/'; }
+         int of = open(out_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+         if (of < 0) { ok = 0; break; }
+         if (method == 0) {
+             uint32_t left = csz, c2 = 0;
+             off_t at = data;
+             while (ok && left) {
+                 size_t k = left < BUF_SIZE ? left : BUF_SIZE;
+                 if (pread(fd, buf, k, at) != (ssize_t)k) ok = 0;
+                 else { c2 = sz_crc_update(c2, buf, k); ok = sz_put(of, buf, k) == 0; at += (off_t)k; left -= (uint32_t)k; }
+             }
+             ok = ok && csz == usz && c2 == crc;
+         } else {
+             uint8_t *z = csz <= 512u * 1024 * 1024 ? malloc(csz ? csz : 1) : NULL;
+             size_t consumed = csz;
+             sz_sink sink = { of, 0, 0, usz };
+             ok = z && pread(fd, z, csz, data) == (ssize_t)csz && tinfl_decompress_mem_to_callback(z, &consumed, sz_inflate_out, &sink, 0) &&
+                  consumed == csz && sink.n == usz && sink.crc == crc;
+             free(z);
+         }
+         if (close(of) < 0) ok = 0;
+         files++;
+         if (!strncmp(rel, "encrypted/sdimg_", 16)) has_image = 1;
+     }
+     free(buf);
+     free(cd);
+     if (ok && files && has_image && rename(tmpdir, dest) == 0) {
+         rc = 1;
+         logprintf("[Flan Saves] unpacked %s (%d files) into %s\n", zip_leaf, files, folder);
+     } else {
+         delete_recursive(tmpdir);
+         rmdir(tmpdir);
+         logprintf("[Flan Saves] couldn't unpack %s: %s\n", zip_leaf, !has_image && ok ? "no encrypted/sdimg_ save in it" : "a damaged or unsupported .zip");
+         rc = !has_image && ok ? 0 : -1;
+     }
+ out:
+     free(t);
+     close(fd);
+     return rc;
+ }
+
+ /* the .zip files put in PS5/FLAN-SAVES: each unpacked once (a broken one is tried once per run) */
+ static void share_unpack_all(const char *base) {
+     static char tried[32][128];
+     static int ntried;
+     DIR *d = opendir(base);
+     if (!d) return;
+     struct dirent *e;
+     while ((e = readdir(d))) {
+         size_t l = strlen(e->d_name);
+         if (e->d_name[0] == '.' || l < 5 || strcasecmp(e->d_name + l - 4, ".zip")) continue;
+         char zp[MAX_PATH_LEN], key[MAX_PATH_LEN + 24];
+         snprintf(zp, sizeof zp, "%s/%s", base, e->d_name);
+         struct stat zst;
+         snprintf(key, sizeof key, "%lld:%s", stat(zp, &zst) == 0 ? (long long)zst.st_size : -1LL, zp);
+         const char *k = key + (strlen(key) > 127 ? strlen(key) - 127 : 0);
+         int seen = 0;
+         for (int i = 0; i < ntried && !seen; i++) seen = !strcmp(tried[i], k);
+         if (seen) continue;
+         if (share_zip_unpack(base, zp, e->d_name) <= 0 && ntried < 32) {
+             char folder[256];
+             snprintf(folder, sizeof folder, "%.*s", (int)(l - 4), e->d_name);
+             char fp[MAX_PATH_LEN];
+             struct stat st;
+             snprintf(fp, sizeof fp, "%s/%s", base, folder);
+             if (stat(fp, &st) != 0) snprintf(tried[ntried++], sizeof tried[0], "%s", k);   /* not there: don't read it again */
+         }
+     }
+     closedir(d);
+ }
+
  static void scan_saves(void) {
+     /* the open save keeps its place in the new list (the list can change order while it is open) */
+     char was_open[MAX_PATH_LEN] = {0};
+     static save_entry_t open_entry;
+     if (g_mounted && g_mounted_idx >= 0 && g_mounted_idx < g_save_count) {
+         snprintf(was_open, sizeof(was_open), "%s", g_saves[g_mounted_idx].path);
+         open_entry = g_saves[g_mounted_idx];
+     }
      g_save_count = 0;
+     g_scan_notes_len = 0;
+     g_scan_notes[0] = 0;
 
      /* /user/home/<userid>/savedata_prospero/<TitleId>/<savefile> (PS5) */
      /* /user/home/<userid>/savedata/<TitleId>/sdimg_* (PS4) */
@@ -1735,9 +2165,31 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          snprintf(usb_path, sizeof(usb_path), "/mnt/usb%d/PS5/SAVEDATA/GARLIC", u);
          scan_usb_saves(usb_path);
          snprintf(usb_path, sizeof(usb_path), "/mnt/usb%d/PS5/FLAN-SAVES", u);
+         share_unpack_all(usb_path);
          scan_flan_usb(usb_path);
      }
+     scan_flan_usb(PC_IMPORT_DIR);
 
+     if (was_open[0]) {
+         int found = -1;
+         for (int i = 0; i < g_save_count && found < 0; i++) if (!strcmp(g_saves[i].path, was_open)) found = i;
+         if (found >= 0) g_mounted_idx = found;
+         else {
+             /* gone from its place (a game deleted it, a USB drive was pulled): it stays in the list while it is open, so
+              * what the open save is never points at another save */
+             logprintf("[Flan Saves] the open save %s is no longer in the save list; kept in it until it is closed\n", was_open);
+             save_entry_t *s = save_alloc();
+             if (!s && g_save_count > 0) s = &g_saves[g_save_count - 1];   /* the list is full: it takes the last place */
+             if (s) { *s = open_entry; g_mounted_idx = (int)(s - g_saves); }
+         }
+     }
+
+     uint32_t h = 2166136261u;
+     for (size_t i = 0; i < g_scan_notes_len; i++) h = (h ^ (uint8_t)g_scan_notes[i]) * 16777619u;
+     if (h != g_scan_notes_last) {
+         g_scan_notes_last = h;
+         if (g_scan_notes_len) logprintf("%s", g_scan_notes);
+     }
  }
 
  /* ── Recursive delete helper ────────────────────────────────────── */
@@ -1798,6 +2250,38 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      if (close(dfd) < 0 && result == 0) { result = -5; saved_errno = errno; }
      if (result < 0) errno = saved_errno;
      return result;
+ }
+
+ /* Puts src in place of dst in one step: src is copied next to dst as dst.flan-new, given dst's mode and owner, then
+  * renamed over it. A copy that stops halfway (a full disk, a removed drive, the console turned off) leaves dst as it
+  * was, never half written. */
+ static void recursive_mkdir(const char *path);
+ static int replace_file(const char *src, const char *dst) {
+     char tmp[MAX_PATH_LEN];
+     if (snprintf(tmp, sizeof(tmp), "%s.flan-new", dst) >= (int)sizeof(tmp)) { errno = ENAMETOOLONG; return -1; }
+     struct stat old;
+     int had = stat(dst, &old) == 0;
+     if (copy_file(src, tmp) < 0) { int e = errno; unlink(tmp); errno = e; return -1; }
+     if (had) {
+         chmod(tmp, old.st_mode & 07777);
+         chown(tmp, old.st_uid, old.st_gid);
+     }
+     if (rename(tmp, dst) < 0) {
+         /* some USB file systems won't rename over a file: remove it, then rename. The copy is kept if dst is gone.
+          * Not when the failure says the file is in use, the disk is full or read-only, or the folder is gone. */
+         int e = errno;
+         int gone = 0;
+         if (had && e != EBUSY && e != ENOSPC && e != EROFS && e != ENOENT && e != ENAMETOOLONG && e != EIO && unlink(dst) == 0) {
+             gone = 1;
+             if (rename(tmp, dst) == 0 || copy_file(tmp, dst) == 0) { unlink(tmp); sync(); return 0; }
+         }
+         if (!gone) unlink(tmp);
+         else logprintf("[Flan Saves] replace_file: %s couldn't be put in place; the copy is kept as %s\n", dst, tmp);
+         errno = e;
+         return -2;
+     }
+     sync();
+     return 0;
  }
 
  /* ── Recursive directory copy ───────────────────────────────────── */
@@ -2098,6 +2582,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      return ret;
  }
 
+ static char g_unsaved_copy[MAX_PATH_LEN];   /* where the last changes that couldn't be written back are */
  int unmount_save(void) {
      if (!g_mounted) return -1;
 
@@ -2112,12 +2597,29 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      sync();
 
      /* Read-only backup mounts discard the temporary image instead of copying it back. */
+     int copy_back_failed = 0;
      if (g_local_copy[0] && g_mounted_path[0]) {
          if (!g_mount_discard_changes) {
              printf("[Flan Saves] Copying back %s -> %s\n", g_local_copy, g_mounted_path);
-             copy_file(g_local_copy, g_mounted_path);
+             if (replace_file(g_local_copy, g_mounted_path) < 0) {
+                 /* the save is left as it was before; the changed copy is kept where it can be found */
+                 char keep[MAX_PATH_LEN];
+                 recursive_mkdir("/data/flan-saves/unsaved");
+                 const char *leaf = strrchr(g_mounted_path, '/');
+                 snprintf(keep, sizeof(keep), "/data/flan-saves/unsaved/%s.%ld", leaf ? leaf + 1 : "save", (long)time(NULL));
+                 int e = errno;
+                 int kept = rename(g_local_copy, keep) == 0 || copy_file(g_local_copy, keep) == 0;
+                 if (!kept) snprintf(keep, sizeof(keep), "%s", g_local_copy);   /* left where it is rather than lost */
+                 logprintf("[Flan Saves] Could not write the changes back to %s (errno %d); the save is as it was, the changed copy is %s\n",
+                           g_mounted_path, e, keep);
+                 snprintf(g_unsaved_copy, sizeof(g_unsaved_copy), "%s", keep);
+                 snprintf(g_mount_error, sizeof(g_mount_error), "The changes to the save that was open couldn't be written back, "
+                          "so that save is as it was before. The changed copy is %s.", keep);
+                 copy_back_failed = 1;
+                 if (!kept) g_local_copy[0] = 0;
+             }
          }
-         unlink(g_local_copy);
+         if (g_local_copy[0]) unlink(g_local_copy);
      }
 
      g_mounted = 0;
@@ -2127,7 +2629,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      g_mount_point[0] = 0;
      g_local_copy[0] = 0;
      ps5param_clear_cache(); g_image_fresh = 0;
-     return 0;
+     return copy_back_failed ? -20 : 0;
  }
 
  /* ── Mount by path (for uploaded files already on /data/) ──────── */
@@ -2623,6 +3125,13 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
                                    const char *uid_hex, uint32_t uid, int is_ps4,
                                    uint64_t *local_aid) {
      if (get_account_id_for_user(uid_hex, local_aid) < 0) {
+         char name[17];
+         uint64_t none = 0;
+         /* a user not signed in to PSN: the copy is that user's, with no Account ID, as the user's own saves are */
+         if (user_profile(uid_hex, name, &none) == 0 && !none) {
+             *local_aid = 0;
+             if (patch_sfo_account(path, (const uint8_t *)local_aid, &uid) == 0) return 5;
+         }
          *local_aid = original_aid;
          return 4;
      }
@@ -2643,6 +3152,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          case 2: return "Full ownership metadata unavailable. Imported with basic account/user changes only; the game may report corrupt data.";
          case 3: return "Ownership changes could not be verified. Imported anyway; the game may report corrupt data.";
          case 4: return "Selected user Account ID could not be read. Imported with original ownership; the game may report corrupt data.";
+         case 5: return "That user isn't signed in to PSN, so the copy has no Account ID, like that user's own saves. If the game says it's corrupted, sign the user in to PSN and copy it again.";
          default: return "";
      }
  }
@@ -2652,10 +3162,29 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
   * for the same user — we cache it from any valid param.sfo we encounter. */
  static uint8_t g_params_hmac[32] = {0};
  static int g_params_hmac_valid = 0;
+ /* the HMAC belongs to one user: each user's own, so a save made for another user never gets this user's */
+ static struct { uint32_t uid; uint8_t hmac[32]; } g_user_hmacs[16];
+ static int g_user_hmac_count = 0;
+ static void params_hmac_store(uint32_t uid, const uint8_t hmac[32]) {
+     if (!uid) return;
+     for (int i = 0; i < g_user_hmac_count; i++)
+         if (g_user_hmacs[i].uid == uid) { memcpy(g_user_hmacs[i].hmac, hmac, 32); return; }
+     if (g_user_hmac_count >= 16) return;
+     g_user_hmacs[g_user_hmac_count].uid = uid;
+     memcpy(g_user_hmacs[g_user_hmac_count++].hmac, hmac, 32);
+ }
+ static const uint8_t *params_hmac_for(uint32_t uid) {
+     for (int i = 0; i < g_user_hmac_count; i++)
+         if (g_user_hmacs[i].uid == uid) return g_user_hmacs[i].hmac;
+     return NULL;
+ }
+ static int parse_sfo_mem(const uint8_t *buf, size_t size, sfo_info_t *info);
 
  /* Try to extract and cache the PARAMS HMAC from a mounted save's param.sfo */
  static void cache_params_hmac(const char *sfo_path) {
-     if (g_params_hmac_valid) return;
+     sfo_info_t owner;
+     uint32_t owner_uid = parse_sfo(sfo_path, &owner) == 0 ? owner.user_id : 0;
+     if (g_params_hmac_valid && (!owner_uid || params_hmac_for(owner_uid))) return;
      int fd = open(sfo_path, O_RDONLY);
      if (fd < 0) return;
      uint8_t hdr[20];
@@ -2680,8 +3209,9 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              for (int b = 0; b < 32; b++)
                  if (candidate[b]) { valid = 1; break; }
              if (valid) {
-                 memcpy(g_params_hmac, candidate, 32);
+                 if (!g_params_hmac_valid) memcpy(g_params_hmac, candidate, 32);
                  g_params_hmac_valid = 1;
+                 params_hmac_store(owner_uid, candidate);
                  logprintf("[Flan Saves] Cached PARAMS HMAC: %02x%02x%02x%02x...\n",
                            candidate[0], candidate[1], candidate[2], candidate[3]);
              }
@@ -2693,7 +3223,10 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
 
  /* In-memory variant: PS5PARAM blobs are parsed without touching the PFS. */
  static void cache_params_hmac_mem(const uint8_t *buf, size_t size) {
-     if (g_params_hmac_valid || !buf || size < 20) return;
+     if (!buf || size < 20) return;
+     sfo_info_t owner;
+     uint32_t owner_uid = parse_sfo_mem(buf, size, &owner) == 0 ? owner.user_id : 0;
+     if (g_params_hmac_valid && (!owner_uid || params_hmac_for(owner_uid))) return;
      if (buf[0] != 0 || buf[1] != 'P' || buf[2] != 'S' || buf[3] != 'F') return;
      uint32_t koff, doff, nent;
      memcpy(&koff, buf + 8, 4);
@@ -2719,8 +3252,9 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          for (int b = 0; b < 32; b++)
              if (candidate[b]) { valid = 1; break; }
          if (valid) {
-             memcpy(g_params_hmac, candidate, 32);
+             if (!g_params_hmac_valid) memcpy(g_params_hmac, candidate, 32);
              g_params_hmac_valid = 1;
+             params_hmac_store(owner_uid, candidate);
              logprintf("[Flan Saves] Cached PARAMS HMAC from blob: %02x%02x%02x%02x...\n",
                        candidate[0], candidate[1], candidate[2], candidate[3]);
          }
@@ -4016,7 +4550,17 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      return 1;
  }
 
- static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
+ /* 1 when the game whose saves have this Title ID is running (its own Title ID, or the one it shares saves under):
+ * it can write its save at any time, over changes made here */
+static int save_title_running(const char *tid) {
+    char running[32] = {0}, shared[32] = {0};
+    if (!auto_get_running_title(running, sizeof(running), NULL)) return 0;
+    if (!strcmp(running, tid)) return 1;
+    auto_save_title_id(running, shared, sizeof(shared));
+    return shared[0] && !strcmp(shared, tid);
+}
+
+static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
      for (int i = 0; i < g_auto_snap_count; i++)
          if (strcmp(g_auto_snaps[i].title_id, title_id) == 0) return &g_auto_snaps[i];
      if (g_auto_snap_count >= CLOUD_MAX_TITLES) return NULL;
@@ -4791,9 +5335,702 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      return out;
  }
 
+ /* ── Support log ──────────────────────────────────────────────────────────────────────────────────────────────────────
+  * GET /api/diag is everything needed to find why a save doesn't show up or an action fails, as plain text: the
+  * console, its storage and users, every file in every save folder (also what the save list skips, and why), the save
+  * databases, the other places saves can be, what is open now, and this run's and the last run's log. Personal data
+  * (user IDs, Account IDs, user names, IP and e-mail addresses) is replaced before it leaves the console. It is built
+  * when asked and never kept on the console; Save a Log in the app writes it to a USB drive as flan-saves-log.txt, over
+  * the last one. */
+ #define DIAG_MAX (3 * 1024 * 1024)
+ typedef struct { char *p; size_t n, cap; int full, last; } dbuf;   /* last: the closing note, which may use the reserve */
+ static void db_raw(dbuf *b, const char *s, size_t n) {
+     if ((b->full && !b->last) || !n) return;
+     size_t limit = b->last ? DIAG_MAX : DIAG_MAX - 4096;
+     if (b->n + n + 1 > limit) { b->full = 1; return; }
+     if (b->n + n + 1 > b->cap) {
+         size_t nc = b->cap ? b->cap * 2 : 262144;
+         while (nc < b->n + n + 1) nc *= 2;
+         if (nc > DIAG_MAX) nc = DIAG_MAX;
+         if (b->n + n + 1 > nc) {
+             b->full = 1;
+             return;
+         }
+         char *q = realloc(b->p, nc);
+         if (!q) { b->full = 1; return; }
+         b->p = q;
+         b->cap = nc;
+     }
+     memcpy(b->p + b->n, s, n);
+     b->n += n;
+     b->p[b->n] = 0;
+ }
+ static void db_add(dbuf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+ static void db_add(dbuf *b, const char *fmt, ...) {
+     char tmp[2048];
+     va_list ap;
+     va_start(ap, fmt);
+     int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+     va_end(ap);
+     if (n <= 0) return;
+     if ((size_t)n >= sizeof tmp) n = (int)sizeof tmp - 1;
+     db_raw(b, tmp, (size_t)n);
+ }
+
+ static const char *diag_size(char *out, size_t cap, unsigned long long v) {
+     if (v >= 1024ULL * 1024 * 1024) snprintf(out, cap, "%.1f GB", v / 1073741824.0);
+     else if (v >= 1024ULL * 1024) snprintf(out, cap, "%.1f MB", v / 1048576.0);
+     else if (v >= 1024) snprintf(out, cap, "%.1f KB", v / 1024.0);
+     else snprintf(out, cap, "%llu B", v);
+     return out;
+ }
+
+ static const char *diag_mode(char *out, mode_t m) {
+     out[0] = S_ISDIR(m) ? 'd' : S_ISREG(m) ? '-' : S_ISLNK(m) ? 'l' : '?';
+     const char *rwx = "rwxrwxrwx";
+     for (int i = 0; i < 9; i++) out[1 + i] = (m & (0400 >> i)) ? rwx[i] : '-';
+     out[10] = 0;
+     return out;
+ }
+
+ static const char *diag_time(char *out, size_t cap, time_t t) {
+     struct tm tm;
+     gmtime_r(&t, &tm);
+     strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm);
+     return out;
+ }
+
+ /* a drive or partition: free and total space, file system, read-only */
+ static void diag_fs(dbuf *b, const char *path, int only_mounted) {
+     struct statfs fs;
+     if (statfs(path, &fs) != 0) {
+         if (!only_mounted && errno != ENOENT) db_add(b, "  %-16s can't read (%s)\n", path, strerror(errno));
+         return;
+     }
+     if (only_mounted && strcmp(fs.f_mntonname, path)) return;
+     char fr[24], to[24];
+     db_add(b, "  %-16s %s free of %s, %s%s%s\n", path,
+            diag_size(fr, sizeof fr, (unsigned long long)fs.f_bavail * fs.f_bsize),
+            diag_size(to, sizeof to, (unsigned long long)fs.f_blocks * fs.f_bsize), fs.f_fstypename,
+            (fs.f_flags & MNT_RDONLY) ? ", read-only" : "",
+            strcmp(fs.f_mntonname, path) ? "" : ", its own drive");
+ }
+
+ /* the files under a folder: how many and their size (depth and count capped) */
+ static void diag_du(const char *path, int depth, unsigned long long *files, unsigned long long *bytes) {
+     DIR *d = opendir(path);
+     if (!d) return;
+     struct dirent *e;
+     while ((e = readdir(d)) && *files < 20000) {
+         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+         char p[MAX_PATH_LEN];
+         if (snprintf(p, sizeof p, "%s/%s", path, e->d_name) >= (int)sizeof p) continue;
+         struct stat st;
+         if (lstat(p, &st) != 0) continue;
+         if (S_ISDIR(st.st_mode)) { if (depth < 6) diag_du(p, depth + 1, files, bytes); }
+         else { (*files)++; *bytes += (unsigned long long)st.st_size; }
+     }
+     closedir(d);
+ }
+
+ /* a folder: whether it's there, how much it holds, and its first names */
+ static void diag_place(dbuf *b, const char *path, int names) {
+     struct stat st;
+     if (stat(path, &st) != 0) {
+         if (errno != ENOENT) db_add(b, "  %s: can't read (%s)\n", path, strerror(errno));
+         return;
+     }
+     unsigned long long files = 0, bytes = 0;
+     diag_du(path, 0, &files, &bytes);
+     char sz[24];
+     db_add(b, "  %s: %llu file(s), %s\n", path, files, diag_size(sz, sizeof sz, bytes));
+     if (!names) return;
+     DIR *d = opendir(path);
+     if (!d) { db_add(b, "    can't open (%s)\n", strerror(errno)); return; }
+     struct dirent *e;
+     int shown = 0, more = 0;
+     while ((e = readdir(d))) {
+         if (e->d_name[0] == '.') continue;
+         if (shown >= names) { more++; continue; }
+         char p[MAX_PATH_LEN];
+         snprintf(p, sizeof p, "%s/%s", path, e->d_name);
+         struct stat es;
+         int ok = stat(p, &es) == 0;
+         char sz2[24];
+         db_add(b, "    %s%s%s\n", e->d_name, ok && S_ISDIR(es.st_mode) ? "/" : "",
+                ok && S_ISREG(es.st_mode) ? (snprintf(sz2, sizeof sz2, "  %s", diag_size(sz, sizeof sz, (unsigned long long)es.st_size)), sz2) : "");
+         shown++;
+     }
+     closedir(d);
+     if (more) db_add(b, "    ... and %d more\n", more);
+ }
+
+ static int diag_listed(const char *path) {
+     for (int i = 0; i < g_save_count; i++)
+         if (!strcmp(g_saves[i].path, path)) return i;
+     return -1;
+ }
+
+ static int diag_db_has(sqlite3 *db, const char *tid, const char *dir) {
+     if (!db) return -1;
+     sqlite3_stmt *st = NULL;
+     if (sqlite3_prepare_v2(db, "SELECT 1 FROM savedata WHERE title_id=? AND dir_name=? LIMIT 1", -1, &st, NULL) != SQLITE_OK) return -1;
+     sqlite3_bind_text(st, 1, tid, -1, SQLITE_STATIC);
+     sqlite3_bind_text(st, 2, dir, -1, SQLITE_STATIC);
+     int r = sqlite3_step(st) == SQLITE_ROW;
+     sqlite3_finalize(st);
+     return r;
+ }
+
+ /* one title's save folder: every entry with what the list made of it */
+ static void diag_title(dbuf *b, const char *tpath, const char *tid, int ps4_dir, sqlite3 *db) {
+     struct stat ts;
+     char mode[12];
+     if (stat(tpath, &ts) != 0) { db_add(b, "    %s: can't read (%s)\n", tid, strerror(errno)); return; }
+     const char *name = !strncmp(tid, "sce_backup", 10) ? "the console's own backup folder" : title_name_for(tid);
+     db_add(b, "    %s%s%s%s  [%s %u:%u]\n", tid, name ? " (" : "", name ? name : "", name ? ")" : "",
+            diag_mode(mode, ts.st_mode), (unsigned)ts.st_uid, (unsigned)ts.st_gid);
+     DIR *d = opendir(tpath);
+     if (!d) { db_add(b, "      can't open the folder (%s): the save list skips it\n", strerror(errno)); return; }
+     struct dirent *e;
+     int shown = 0, more = 0;
+     while ((e = readdir(d))) {
+         if (e->d_name[0] == '.') continue;
+         if (shown >= 80) { more++; continue; }
+         shown++;
+         char p[MAX_PATH_LEN];
+         snprintf(p, sizeof p, "%s/%s", tpath, e->d_name);
+         struct stat st;
+         if (stat(p, &st) != 0) { db_add(b, "      %s: can't read (%s)\n", e->d_name, strerror(errno)); continue; }
+         char sz[24], when[32], magic[24] = "";
+         if (S_ISREG(st.st_mode)) {
+             int fd = open(p, O_RDONLY);
+             uint8_t h[4];
+             if (fd >= 0) {
+                 if (pread(fd, h, 4, 0) == 4) snprintf(magic, sizeof magic, " head %02x%02x%02x%02x", h[0], h[1], h[2], h[3]);
+                 close(fd);
+             } else snprintf(magic, sizeof magic, " (no read: %d)", errno);
+         }
+         const char *what;
+         size_t l = strlen(e->d_name);
+         if (S_ISDIR(st.st_mode)) what = "folder: not listed (a save is one image file)";
+         else if (!S_ISREG(st.st_mode)) what = "not a file: not listed";
+         else if (l > 4 && !strcmp(e->d_name + l - 4, ".bin")) what = "PS4 key file";
+         else if (l > 9 && !strcmp(e->d_name + l - 9, ".flan-new")) what = "unfinished copy: not listed";
+         else if (ps4_dir && strncmp(e->d_name, "sdimg_", 6)) what = "not sdimg_: not listed";
+         else if (!strncmp(e->d_name, "sdimg_sce_bu_", 13)) what = diag_listed(p) >= 0 ? "the console's own backup, listed" : "the console's own backup, NOT LISTED";
+         else what = diag_listed(p) >= 0 ? "listed" : "NOT LISTED";
+         char dbs[40] = "";
+         if (S_ISREG(st.st_mode) && !strncmp(e->d_name, "sdimg_", 6) && strncmp(e->d_name, "sdimg_sce_bu_", 13)) {
+             int has = diag_db_has(db, tid, e->d_name + 6);
+             snprintf(dbs, sizeof dbs, has < 0 ? ", no database" : has ? ", in database" : ", NOT IN DATABASE");
+             if (ps4_dir) {
+                 char key[MAX_PATH_LEN];
+                 struct stat ks;
+                 snprintf(key, sizeof key, "%s/%s.bin", tpath, e->d_name + 6);
+                 if (stat(key, &ks) != 0) snprintf(dbs + strlen(dbs), sizeof dbs - strlen(dbs), ", NO KEY");
+             }
+         }
+         db_add(b, "      %s  %s %s %u:%u %s%s  %s%s\n", e->d_name, diag_mode(mode, st.st_mode),
+                diag_size(sz, sizeof sz, (unsigned long long)st.st_size), (unsigned)st.st_uid, (unsigned)st.st_gid,
+                diag_time(when, sizeof when, st.st_mtime), magic, what, dbs);
+     }
+     closedir(d);
+     if (more) db_add(b, "      ... and %d more\n", more);
+     /* rows the console has without the file: the system lists them, Flan Saves can't open them */
+     if (db) {
+         sqlite3_stmt *st = NULL;
+         if (sqlite3_prepare_v2(db, "SELECT dir_name FROM savedata WHERE title_id=?", -1, &st, NULL) == SQLITE_OK) {
+             sqlite3_bind_text(st, 1, tid, -1, SQLITE_STATIC);
+             while (sqlite3_step(st) == SQLITE_ROW) {
+                 const char *dn = (const char *)sqlite3_column_text(st, 0);
+                 if (!dn) continue;
+                 char p[MAX_PATH_LEN];
+                 struct stat fs;
+                 snprintf(p, sizeof p, "%s/sdimg_%s", tpath, dn);
+                 if (stat(p, &fs) != 0) db_add(b, "      database row %s has NO FILE\n", dn);
+             }
+             sqlite3_finalize(st);
+         }
+     }
+ }
+
+ /* one user's PS5 or PS4 saves: the folder, the database, every title */
+ static void diag_user_saves(dbuf *b, const char *uid, int ps4) {
+     const char *kind = ps4 ? "savedata" : "savedata_prospero";
+     char base[MAX_PATH_LEN], dbp[MAX_PATH_LEN];
+     snprintf(base, sizeof base, "/user/home/%s/%s", uid, kind);
+     snprintf(dbp, sizeof dbp, "/system_data/%s/%s/db/user/savedata.db", kind, uid);
+     sqlite3 *db = NULL;
+     struct stat st;
+     int have_db = stat(dbp, &st) == 0;
+     if (have_db && sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+         db_add(b, "  %s database: can't open (%s)\n", ps4 ? "PS4" : "PS5", db ? sqlite3_errmsg(db) : "no memory");
+         if (db) sqlite3_close(db);
+         db = NULL;
+     }
+     if (db) {
+         int rows = -1, ver = -1, titles = -1;
+         sqlite3_stmt *q = NULL;
+         if (sqlite3_prepare_v2(db, "SELECT COUNT(*), COUNT(DISTINCT title_id) FROM savedata", -1, &q, NULL) == SQLITE_OK &&
+             sqlite3_step(q) == SQLITE_ROW) { rows = sqlite3_column_int(q, 0); titles = sqlite3_column_int(q, 1); }
+         if (q) sqlite3_finalize(q);
+         q = NULL;
+         if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW)
+             ver = sqlite3_column_int(q, 0);
+         if (q) sqlite3_finalize(q);
+         db_add(b, "  %s database: %d row(s), %d title(s), version %d%s\n", ps4 ? "PS4" : "PS5", rows, titles, ver,
+                rows < 0 ? " (no savedata table)" : "");
+     } else if (!have_db) {
+         db_add(b, "  %s database: none\n", ps4 ? "PS4" : "PS5");
+     }
+     if (stat(base, &st) != 0) {
+         db_add(b, "  %s save folder: %s\n", ps4 ? "PS4" : "PS5", errno == ENOENT ? "none" : strerror(errno));
+     } else {
+         char mode[12];
+         db_add(b, "  %s save folder %s [%s %u:%u]\n", ps4 ? "PS4" : "PS5", base, diag_mode(mode, st.st_mode),
+                (unsigned)st.st_uid, (unsigned)st.st_gid);
+         DIR *d = opendir(base);
+         if (!d) db_add(b, "    can't open (%s): none of these saves can be listed\n", strerror(errno));
+         else {
+             struct dirent *e;
+             while ((e = readdir(d))) {
+                 if (e->d_name[0] == '.') continue;
+                 char tp[MAX_PATH_LEN];
+                 snprintf(tp, sizeof tp, "%s/%s", base, e->d_name);
+                 struct stat ts;
+                 if (stat(tp, &ts) == 0 && !S_ISDIR(ts.st_mode)) { db_add(b, "    %s: a file where a title folder should be\n", e->d_name); continue; }
+                 diag_title(b, tp, e->d_name, ps4, db);
+             }
+             closedir(d);
+         }
+     }
+     /* titles in the database with no folder at all */
+     if (db) {
+         sqlite3_stmt *q = NULL;
+         if (sqlite3_prepare_v2(db, "SELECT title_id, COUNT(*) FROM savedata GROUP BY title_id", -1, &q, NULL) == SQLITE_OK) {
+             while (sqlite3_step(q) == SQLITE_ROW) {
+                 const char *t = (const char *)sqlite3_column_text(q, 0);
+                 if (!t) continue;
+                 char tp[MAX_PATH_LEN];
+                 snprintf(tp, sizeof tp, "%s/%s", base, t);
+                 if (stat(tp, &st) != 0) db_add(b, "    %s: %d database row(s), NO FOLDER\n", t, sqlite3_column_int(q, 1));
+             }
+             sqlite3_finalize(q);
+         }
+         sqlite3_close(db);
+     }
+ }
+
+ /* what's replaced in everything that leaves the console: user folders, Account IDs, user names */
+ #define DIAG_SUBS 128   /* up to 7 per user, 16 users, and the server's two */
+ static int diag_subs(flanlog_sub *subs, char store[][48]) {
+     int n = 0, s = 0, user = 0;
+     DIR *home = opendir("/user/home");
+     if (!home) return 0;
+     struct dirent *e;
+     /* the cloud backup server and login, which connection errors and server replies can name */
+     static cloud_config_t cc;
+     static char cc_host[sizeof cc.ftp.host], cc_user[sizeof cc.ftp.user];
+     char cerr[128];
+     cc_host[0] = cc_user[0] = 0;
+     if (cloud_load_config(&cc, cerr, sizeof cerr) == 0) {
+         snprintf(cc_host, sizeof cc_host, "%s", cc.ftp.host);
+         snprintf(cc_user, sizeof cc_user, "%s", cc.ftp.user);
+         if (strlen(cc_host) >= 2) { subs[n].from = cc_host; subs[n].to = "<server>"; n++; }
+         if (strlen(cc_user) >= 2) { subs[n].from = cc_user; subs[n].to = "<server login>"; n++; }
+     }
+     memset(&cc, 0, sizeof cc);
+     while ((e = readdir(home)) && n + 8 <= DIAG_SUBS && s + 11 <= DIAG_SUBS * 2) {
+         if (e->d_name[0] == '.') continue;
+         user++;
+         char *from = store[s++], *to = store[s++];
+         snprintf(from, 48, "%s", e->d_name);
+         snprintf(to, 48, "user%d", user);
+         subs[n].from = from; subs[n].to = to; n++;
+         /* the same user id in decimal, as uid= lines print it */
+         char *endp = NULL;
+         unsigned long uid_num = strtoul(e->d_name, &endp, 16);
+         if (endp && !*endp && uid_num) {
+             char *dec = store[s++];
+             snprintf(dec, 48, "%lu", uid_num);
+             subs[n].from = dec; subs[n].to = to; n++;
+             /* and in hex without its leading zeros, as 0x%x prints it */
+             char *bare = store[s++];
+             snprintf(bare, 48, "%lx", uid_num);
+             if (strcasecmp(bare, e->d_name) && strlen(bare) >= 4) { subs[n].from = bare; subs[n].to = to; n++; }
+         }
+         uint64_t aid = 0;
+         if (get_account_id_for_user(e->d_name, &aid) == 0 && aid) {
+             char *acct = store[s++];
+             snprintf(acct, 48, "acct%d", user);
+             const char *fmts[3] = {"%016llX", "%llx", "%llu"};
+             for (int k = 0; k < 3; k++) {
+                 char *f = store[s++];
+                 snprintf(f, 48, fmts[k], (unsigned long long)aid);
+                 subs[n].from = f; subs[n].to = acct; n++;
+             }
+         }
+         char name[17] = {0};
+         uint64_t paid = 0;
+         user_profile(e->d_name, name, &paid);
+         if (strlen(name) >= 2) {
+             char *f = store[s++], *t = store[s++];
+             snprintf(f, 48, "%s", name);
+             snprintf(t, 48, "<name of user%d>", user);
+             subs[n].from = f; subs[n].to = t; n++;
+         }
+     }
+     closedir(home);
+     return n;
+ }
+
+ static time_t g_started;
+
+ static char *diag_build(size_t *out_len) {
+     dbuf b = {0};
+     char t[64], when[32];
+     scan_saves();
+     uint32_t fw = kernel_get_fw_version();
+     db_add(&b, "Flan Saves support log\n======================\n");
+     db_add(&b, "Flan Saves %s", GARLIC_VERSION);
+     {
+         char v[64] = {0};
+         int fd = open("/data/homebrew/PPSA99801/assets/flan-saves.version", O_RDONLY);
+         if (fd >= 0) { ssize_t r = read(fd, v, sizeof v - 1); close(fd); if (r > 0) v[r] = 0; }
+         for (char *c = v; *c; c++) if (*c == '\n' || *c == '\r') *c = 0;
+         db_add(&b, ", app %s\n", v[0] ? v : "not installed");
+     }
+     db_add(&b, "Firmware %x.%02x (0x%08x), %s\n", (fw >> 24) & 0xff, (fw >> 16) & 0xff, fw,
+            KERNEL_ADDRESS_ALLPROC ? "known to the payload SDK" : "NOT known to the payload SDK");
+     db_add(&b, "Made %s, running since %s\n", diag_time(t, sizeof t, time(NULL)), diag_time(when, sizeof when, g_started));
+     {
+         uint64_t au = kernel_get_ucred_authid(getpid());
+         db_add(&b, "Process uid %u (kernel %u), authid 0x%08x_%08x\n", (unsigned)getuid(), (unsigned)kernel_get_ucred_uid(getpid()),
+                (unsigned)(au >> 32), (unsigned)au);
+     }
+     int pc = flanlog_prev_clean();
+     db_add(&b, "Last run: %s\n", pc < 0 ? "no log" : pc ? "stopped normally" : "ENDED WITHOUT STOPPING (a crash, the console turned off, or the payload killed)");
+
+     db_add(&b, "\nStorage\n-------\n");
+     diag_fs(&b, "/data", 0);
+     diag_fs(&b, "/user", 0);
+     diag_fs(&b, "/system_data", 0);
+     for (int u = 0; u < 8; u++) { char p[32]; snprintf(p, sizeof p, "/mnt/usb%d", u); diag_fs(&b, p, 1); }
+     for (int u = 0; u < 2; u++) { char p[32]; snprintf(p, sizeof p, "/mnt/ext%d", u); diag_fs(&b, p, 1); }
+
+     db_add(&b, "\nUsers and their saves\n---------------------\n");
+     DIR *home = opendir("/user/home");
+     if (!home) db_add(&b, "/user/home can't be opened (%s): no saves can be listed\n", strerror(errno));
+     else {
+         struct dirent *e;
+         while ((e = readdir(home))) {
+             if (e->d_name[0] == '.') continue;
+             char p[MAX_PATH_LEN];
+             struct stat st;
+             snprintf(p, sizeof p, "/user/home/%s", e->d_name);
+             if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+             uint64_t aid = 0;
+             char uname[17];
+             int prof = user_profile(e->d_name, uname, &aid);
+             snprintf(p, sizeof p, "/user/home/%s/username.dat", e->d_name);
+             int has_file = stat(p, &st) == 0;
+             char aid_txt[40];
+             if (aid) snprintf(aid_txt, sizeof aid_txt, "%016llX", (unsigned long long)aid);
+             else snprintf(aid_txt, sizeof aid_txt, "none (a user not signed in to PSN)");
+             db_add(&b, "%s: %s, %s, Account ID %s\n", e->d_name,
+                    uname[0] ? (has_file ? "has a user name" : "has a user name (not in username.dat)") : "NO USER NAME",
+                    prof == 0 ? "in the registry" : prof == 2 ? "in the registry (ACCOUNT ID UNREADABLE)" : "NOT FOUND IN THE REGISTRY", aid_txt);
+             /* every folder in the user's home: saves kept somewhere unusual show up here */
+             snprintf(p, sizeof p, "/user/home/%s", e->d_name);
+             DIR *hd = opendir(p);
+             if (hd) {
+                 char names[1024] = "";
+                 size_t at = 0;
+                 struct dirent *he;
+                 while ((he = readdir(hd)))
+                     if (he->d_name[0] != '.' && at + strlen(he->d_name) + 3 < sizeof names)
+                         at += (size_t)snprintf(names + at, sizeof names - at, "%s%s", at ? ", " : "", he->d_name);
+                 closedir(hd);
+                 db_add(&b, "  home folders: %s\n", names[0] ? names : "(none)");
+             } else db_add(&b, "  home folder can't be opened (%s)\n", strerror(errno));
+             diag_user_saves(&b, e->d_name, 0);
+             diag_user_saves(&b, e->d_name, 1);
+         }
+         closedir(home);
+     }
+
+     db_add(&b, "\nThe save list\n-------------\n%d save(s):", g_save_count);
+     {
+         int shown = 0;
+         for (int i = 0; i < g_save_count; i++) {
+             int seen = 0;
+             for (int k = 0; k < i && !seen; k++) seen = !strcmp(g_saves[k].title_id, g_saves[i].title_id) && !strcmp(g_saves[k].user_id, g_saves[i].user_id) && g_saves[k].is_usb == g_saves[i].is_usb;
+             if (seen) continue;
+             int c = 0;
+             for (int k = i; k < g_save_count; k++) c += !strcmp(g_saves[k].title_id, g_saves[i].title_id) && !strcmp(g_saves[k].user_id, g_saves[i].user_id) && g_saves[k].is_usb == g_saves[i].is_usb;
+             db_add(&b, "%s %s x%d (%s%s)", shown++ ? "," : "", g_saves[i].title_id, c, g_saves[i].is_usb ? "USB" : g_saves[i].user_id, g_saves[i].is_ps4 ? ", PS4" : "");
+         }
+         db_add(&b, "\n");
+     }
+
+     db_add(&b, "\nUSB drives\n----------\n");
+     int any_usb = 0;
+     for (int u = 0; u < 8; u++) {
+         char p[64];
+         snprintf(p, sizeof p, "/mnt/usb%d", u);
+         struct statfs fs;
+         if (statfs(p, &fs) != 0 || strcmp(fs.f_mntonname, p)) continue;
+         any_usb = 1;
+         db_add(&b, "%s (%s)\n", p, fs.f_fstypename);
+         snprintf(p, sizeof p, "/mnt/usb%d/PS5", u); diag_place(&b, p, 20);
+         snprintf(p, sizeof p, "/mnt/usb%d/PS5/SAVEDATA", u); diag_place(&b, p, 20);
+         snprintf(p, sizeof p, "/mnt/usb%d/PS5/SAVEDATA/GARLIC", u); diag_place(&b, p, 40);
+         snprintf(p, sizeof p, "/mnt/usb%d/PS5/FLAN-SAVES", u); diag_place(&b, p, 40);
+     }
+     if (!any_usb) db_add(&b, "none connected\n");
+
+     db_add(&b, "\nFlan Saves' own folders\n-----------------------\n");
+     diag_place(&b, "/data/save_files", 20);
+     diag_place(&b, "/data/flan-saves/unsaved", 20);
+     diag_place(&b, "/data/flan-saves/replaced", 0);
+     diag_place(&b, "/data/flan-saves/game_backups", 20);
+     diag_place(&b, "/data/flan-saves/backups", 0);
+     diag_place(&b, "/data/flan-saves/logs", 5);
+     diag_place(&b, "/data/flan-saves/catalogs", 10);
+     {
+         /* in /data: the folders with saves in their name (a loader that keeps saves of its own), and which known
+          * loaders are there; nothing else by name */
+         static const char *loaders[] = {"etaHEN", "kstuff", "shadowmount", "itemzflow", "pldmgr", "websrv", "elfldr",
+                                         "elnino", "ps5-payload", "goldhen", "homebrew", NULL};
+         DIR *d = opendir("/data");
+         if (d) {
+             char saves[800] = "", found[400] = "";
+             size_t sa = 0, fa = 0;
+             int others = 0;
+             struct dirent *e;
+             while ((e = readdir(d))) {
+                 if (e->d_name[0] == '.') continue;
+                 int shown = 0;
+                 if (strcasestr(e->d_name, "save") && strcmp(e->d_name, "save_files") && strncmp(e->d_name, "flan-saves", 10) &&
+                     strncmp(e->d_name, "garlic", 6) && sa + strlen(e->d_name) + 3 < sizeof saves) {
+                     sa += (size_t)snprintf(saves + sa, sizeof saves - sa, "%s%s", sa ? ", " : "", e->d_name);
+                     shown = 1;
+                 }
+                 for (int k = 0; loaders[k]; k++)
+                     if (strcasestr(e->d_name, loaders[k]) && !strcasestr(found, loaders[k]) && fa + strlen(loaders[k]) + 3 < sizeof found) {
+                         fa += (size_t)snprintf(found + fa, sizeof found - fa, "%s%s", fa ? ", " : "", loaders[k]);
+                         shown = 1;
+                     }
+                 others += !shown;
+             }
+             closedir(d);
+             db_add(&b, "  /data: loaders found: %s; folders with saves in the name: %s; %d other entries\n",
+                    found[0] ? found : "none", saves[0] ? saves : "none", others);
+         }
+     }
+
+     db_add(&b, "\nNow\n---\n");
+     if (g_mounted) {
+         const char *tid = g_mounted_idx >= 0 && g_mounted_idx < g_save_count ? g_saves[g_mounted_idx].title_id : "?";
+         const char *sn = g_mounted_idx >= 0 && g_mounted_idx < g_save_count ? g_saves[g_mounted_idx].save_name : "?";
+         db_add(&b, "Open save: %s/%s (list %d), image %s, mounted at %s%s%s\n", tid, sn, g_mounted_idx, g_mounted_path,
+                g_mount_point, g_local_copy[0] ? ", working copy " : "", g_local_copy);
+     } else db_add(&b, "No save open\n");
+     if (g_mount_error[0]) db_add(&b, "Last mount error: %s\n", g_mount_error);
+     {
+         char running[32] = {0};
+         int app_id = 0;
+         db_add(&b, "Game running: %s\n", auto_get_running_title(running, sizeof running, &app_id) ? running : "none");
+     }
+     db_add(&b, "Encrypt/Decrypt job: %s\n", garlic_transfer_busy(&g_transfer) ? "active" : "none");
+
+     static char logs[FLANLOG_RING + 1];
+     size_t ln = flanlog_ring(logs, sizeof logs);
+     db_add(&b, "\nLog of this run (newest last)\n-----------------------------\n");
+     db_raw(&b, logs, ln);
+     ln = flanlog_prev(logs, sizeof logs);
+     db_add(&b, "\nLog of the last run (its end)\n-----------------------------\n");
+     if (ln) db_raw(&b, logs, ln); else db_add(&b, "(none)\n");
+     ln = flanlog_crashed(logs, sizeof logs);
+     if (ln) {
+         db_add(&b, "\nLog of the newest earlier run that ended without stopping (its end)\n"
+                    "--------------------------------------------------------------------\n");
+         db_raw(&b, logs, ln);
+     }
+     if (b.full) { b.last = 1; db_add(&b, "\n(cut: the log reached its size limit)\n"); }
+
+     if (!b.p) return NULL;
+     flanlog_sub subs[DIAG_SUBS];
+     static char store[DIAG_SUBS * 2][48];
+     int ns = diag_subs(subs, store);
+     size_t oc = b.n * 3 + 65536;           /* room for the longer stand-ins (a short name becomes <name of userN>) */
+     char *out = malloc(oc);
+     if (!out) { free(b.p); return NULL; }
+     *out_len = flanlog_redact(b.p, b.n, out, oc, subs, ns);
+     free(b.p);
+     return out;
+ }
+
+ /* the console's address on the home network, for "open http://<it>:8082/api/diag" (shown, never logged) */
+ static int diag_lan_ip(char *out, size_t cap) {
+     int s = socket(AF_INET, SOCK_DGRAM, 0);
+     if (s < 0) return -1;
+     struct sockaddr_in to = {0};
+     to.sin_family = AF_INET;
+     to.sin_port = htons(53);
+     to.sin_addr.s_addr = htonl(0x08080808);
+     struct sockaddr_in me = {0};
+     socklen_t ml = sizeof me;
+     int ok = connect(s, (struct sockaddr *)&to, sizeof to) == 0 && getsockname(s, (struct sockaddr *)&me, &ml) == 0 &&
+              me.sin_addr.s_addr != 0;
+     close(s);
+     if (!ok) return -1;
+     inet_ntop(AF_INET, &me.sin_addr, out, (socklen_t)cap);
+     return 0;
+ }
+
+ /* the log sent out: redacted the same way */
+ static char *diag_log_text(size_t *out_len) {
+     static char ring[FLANLOG_RING + 1];
+     size_t n = flanlog_ring(ring, sizeof ring);
+     flanlog_sub subs[DIAG_SUBS];
+     static char store[DIAG_SUBS * 2][48];
+     int ns = diag_subs(subs, store);
+     size_t oc = n * 3 + 65536;
+     char *out = malloc(oc);
+     if (!out) return NULL;
+     *out_len = flanlog_redact(ring, n, out, oc, subs, ns);
+     return out;
+ }
+
+ /* ── Requests in the log ──────────────────────────────────────────────────────────────────────────────────────────────
+  * Each request the handler runs is written to the log when it's done: what was asked (an expect= decoded), the answer
+  * (ok, or the error the user saw with errno), how long it took and which save was open. Polling requests only when
+  * they fail. */
+ typedef struct {
+     int active;
+     pthread_t thread;
+     char line[640];
+     char error[360];
+     char status[48];
+     int err_no;
+     long bytes;
+     struct timespec t0;
+ } req_log_t;
+ static req_log_t g_req;
+
+ static int req_quiet(const char *method, const char *url) {
+     static const char *quiet[] = {"/api/status", "/api/log", "/api/diag", "/api/icon", "/api/gta6/status", "/api/cloud/",
+                                   "/api/users", "/api/save_meta", "/api/db_titles", "/api/file_exists", "/api/editor/status",
+                                   "/api/captures", "/api/usb_list", "/api/saves", "/api/files", "/api/gta6/snapshots", "/api/log/",
+                                   NULL};
+     if (strcmp(method, "GET") && strcmp(method, "POST")) return 1;
+     if (strncmp(url, "/api/", 5)) return 1;   /* the web page and its files */
+     for (int i = 0; quiet[i]; i++) {
+         size_t l = strlen(quiet[i]);
+         if (!strncmp(url, quiet[i], l) && (quiet[i][l - 1] == '/' || url[l] == 0 || url[l] == '?')) return 1;
+     }
+     return 0;
+ }
+
+ static long g_edit_time, g_edit_last;   /* one time for every backup a request makes, so its files stay one edit */
+ static void req_begin(const char *method, const char *url) {
+     memset(&g_req, 0, sizeof g_req);
+     g_edit_time = 0;
+     g_req.thread = pthread_self();
+     clock_gettime(CLOCK_MONOTONIC, &g_req.t0);
+     /* the request as text, with expect= turned back into the save it names */
+     size_t at = (size_t)snprintf(g_req.line, sizeof g_req.line, "%s ", method);
+     const char *u = url;
+     while (*u && at < sizeof g_req.line - 1) {
+         if (!strncmp(u, "expect=", 7)) {
+             at += (size_t)snprintf(g_req.line + at, sizeof g_req.line - at, "expect=");
+             u += 7;
+             const char *h = u;
+             while (isxdigit((unsigned char)h[0]) && isxdigit((unsigned char)h[1]) && at < sizeof g_req.line - 1) {
+                 char c = (char)strtol((char[3]){h[0], h[1], 0}, NULL, 16);
+                 g_req.line[at++] = (c >= 0x20 && c < 0x7f) ? c : '?';
+                 h += 2;
+             }
+             u = h;
+             continue;
+         }
+         g_req.line[at++] = *u++;
+     }
+     if (at >= sizeof g_req.line) at = sizeof g_req.line - 1;
+     g_req.line[at] = 0;
+     g_req.active = req_quiet(method, url) ? 1 : 2;
+     flanlog_context(g_req.line);
+     errno = 0;
+ }
+
+ /* http_send: the answer of the request this thread runs */
+ static void req_answer(const char *status_line, const char *body, int body_len) {
+     if (!g_req.active || !pthread_equal(g_req.thread, pthread_self())) return;
+     g_req.bytes += body_len > 0 ? body_len : 0;
+     if (strncmp(status_line, "2", 1) && !g_req.status[0]) snprintf(g_req.status, sizeof g_req.status, "%s", status_line);
+     if (body && body_len > 10 && !g_req.error[0]) {
+         const char *e = NULL;
+         if (!strncmp(body, "{\"error\":\"", 10)) e = body + 10;
+         else if (body_len < 4096) {
+             /* the body may not end in a NUL: searched within its length */
+             for (int i = 0; i + 9 <= body_len && !e; i++) if (!memcmp(body + i, "\"error\":\"", 9)) e = body + i + 9;
+         }
+         if (e) {
+             size_t i = 0;
+             while (e < body + body_len && *e != '"' && i < sizeof g_req.error - 1) {
+                 if (*e == '\\' && e + 1 < body + body_len) e++;
+                 g_req.error[i++] = *e++;
+             }
+             g_req.error[i] = 0;
+             g_req.err_no = errno;
+         }
+     }
+ }
+
+ static void req_end(void) {
+     if (!g_req.active) return;
+     int loud = g_req.active == 2 || g_req.error[0] || g_req.status[0];
+     if (loud) {
+         struct timespec t1;
+         clock_gettime(CLOCK_MONOTONIC, &t1);
+         long ms = (long)((t1.tv_sec - g_req.t0.tv_sec) * 1000 + (t1.tv_nsec - g_req.t0.tv_nsec) / 1000000);
+         char open_save[400] = "";
+         if (g_mounted && g_mounted_idx >= 0 && g_mounted_idx < g_save_count)
+             snprintf(open_save, sizeof open_save, " [open: %s %s/%s]", g_saves[g_mounted_idx].is_usb ? "USB" : g_saves[g_mounted_idx].user_id,
+                      g_saves[g_mounted_idx].title_id, g_saves[g_mounted_idx].save_name);
+         char sz[24];
+         if (g_req.error[0] || g_req.status[0]) {
+             char en[96] = "";
+             /* errno is only a hint (a call before the error may have set it): the ones about storage and access */
+             static const int telling[] = {ENOSPC, EACCES, EPERM, EROFS, EIO, ENOENT, EEXIST, EBUSY, ENAMETOOLONG, EFBIG,
+                                           ENOMEM, EDQUOT, EXDEV, ENOTDIR, EISDIR, ENXIO, ENODEV, 0};
+             for (int k = 0; telling[k]; k++)
+                 if (g_req.err_no == telling[k])
+                     snprintf(en, sizeof en, " (last system error: %s)", strerror(g_req.err_no));
+             logprintf("[req] %s -> FAILED %s\"%s\"%s, %ld ms%s\n", g_req.line, g_req.status, g_req.error, en, ms, open_save);
+         } else {
+             logprintf("[req] %s -> ok, %ld ms, %s%s\n", g_req.line, ms, diag_size(sz, sizeof sz, (unsigned long long)g_req.bytes), open_save);
+         }
+     }
+     g_req.active = 0;
+     flanlog_context("");
+ }
+
+ /* an edit's request body, to see what was asked when an edit goes wrong (the start of it) */
+ static void req_body(const char *body, size_t len) {
+     char tmp[700];
+     size_t n = len < sizeof tmp - 1 ? len : sizeof tmp - 1;
+     for (size_t i = 0; i < n; i++) tmp[i] = (body[i] == '\n' || body[i] == '\r') ? ' ' : body[i];
+     tmp[n] = 0;
+     logprintf("[req] body (%zu bytes): %s%s\n", len, tmp, len > n ? " ..." : "");
+ }
+
  /* ── HTTP helpers ───────────────────────────────────────────────── */
  static void http_send(int sock, const char *status_line, const char *content_type,
                        const char *body, int body_len) {
+     req_answer(status_line, body, body_len);
      char hdr[1024];
      int hlen = snprintf(hdr, sizeof(hdr),
          "HTTP/1.1 %s\r\n"
@@ -5191,6 +6428,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
  /* ── Embedded Web UI (generated from src/ui.html via xxd -i) ──── */
  #include "ui.h"
+ #include "pc.h"
 
  /* ── Request handler ────────────────────────────────────────────── */
  static void handle_request_inner(int sock, char *iobuf, char *req, int n);
@@ -5316,6 +6554,531 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      return 0;
  }
 
+ /* ── Back Up Everything to a Computer ─────────────────────────────────────────────────────────────────────────────────
+  * A computer opens http://<console>:8082/pc, names itself and keeps the page open: the page asks /api/pc/poll (a long
+  * wait each time, so a hidden browser tab still asks). The app (or the page) starts a backup for one computer; the
+  * page then downloads /api/pc/zip: every save on the console, each as Export to USB lays one out (PS5/FLAN-SAVES/
+  * <TITLE>_<save>_<user>_<time>/encrypted/... and info.txt), so the .zip unzipped onto a USB drive installs again with
+  * Install Everything from USB. These routes run without the request lock: the app asks how far it got while the
+  * .zip is sent. */
+ #include "CMP/pc_backup.h"
+ #define PC_MAX 8
+ typedef struct { char id[24]; char name[48]; time_t seen; int waiting; } pc_comp;
+ enum { PC_IDLE, PC_ASKED, PC_RUNNING, PC_DONE, PC_FAILED, PC_STOPPED, PC_UNPACKING };
+ static const char *const PC_STATE[] = {"idle", "asked", "running", "done", "failed", "stopped", "unpacking"};
+ static struct {
+     pc_comp c[PC_MAX];
+     int state, total, done, skipped, changed, cancel;
+     int kind;                                   /* 0 a backup to the computer, 1 a backup from it (install) */
+     char job_for[24], job_name[48], token[24], current[160], file[128], error[200];
+     time_t asked_at;
+     uint64_t sent, size;
+ } g_pc;
+ static pthread_mutex_t g_pc_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+ static int pc_id_ok(const char *id) {
+     size_t l = strlen(id);
+     if (l < 6 || l > 20) return 0;
+     for (const char *c = id; *c; c++) if (!isalnum((unsigned char)*c)) return 0;
+     return 1;
+ }
+ /* a name the page sent: printable, no quotes or markup, at most 40 bytes (cut at a whole character) */
+ static void pc_clean_name(const char *in, char *out, size_t cap) {
+     size_t k = 0;
+     for (const char *c = in; *c && k + 1 < cap && k < 40; c++) {
+         unsigned char u = (unsigned char)*c;
+         if (u < 0x20 || u == 0x7f || strchr("\"\\<>`", u)) continue;
+         out[k++] = (char)u;
+     }
+     while (k > 0 && ((unsigned char)out[k - 1] & 0xC0) == 0x80) k--;      /* a cut character */
+     if (k > 0 && ((unsigned char)out[k - 1] & 0xC0) == 0xC0) k--;
+     while (k > 0 && out[k - 1] == ' ') k--;
+     out[k] = 0;
+     if (!out[0]) snprintf(out, cap, "Computer");
+ }
+ static pc_comp *pc_find(const char *id, int add) {
+     pc_comp *old = NULL;
+     for (int i = 0; i < PC_MAX; i++) {
+         if (!strcmp(g_pc.c[i].id, id)) return &g_pc.c[i];
+         if (!old || g_pc.c[i].seen < old->seen) old = &g_pc.c[i];
+     }
+     if (!add || !old || old->waiting) return NULL;
+     memset(old, 0, sizeof *old);
+     snprintf(old->id, sizeof old->id, "%s", id);
+     return old;
+ }
+ static int pc_connected(const pc_comp *c, time_t now) { return c->id[0] && (c->waiting > 0 || now - c->seen < 20); }
+ /* a backup asked for that the computer never started */
+ static void pc_expire(time_t now) {
+     /* a backup from the computer waits for someone to pick the file */
+     if (g_pc.state == PC_ASKED && now - g_pc.asked_at > (g_pc.kind ? 300 : 60)) {
+         g_pc.state = PC_FAILED;
+         snprintf(g_pc.error, sizeof g_pc.error, g_pc.kind ? "No backup came from the computer. Choose the backup on the Flan Saves page there, then try again."
+                                                           : "The computer didn't start the download. Check that the Flan Saves page is open on it, then try again.");
+     }
+ }
+ static void pc_status_json(gj_buf *o) {
+     char e1[200], e2[320], e3[260], e4[420];
+     json_escape(g_pc.job_name, e1, sizeof e1);
+     json_escape(g_pc.current, e2, sizeof e2);
+     json_escape(g_pc.file, e3, sizeof e3);
+     json_escape(g_pc.error, e4, sizeof e4);
+     gj_buf_printf(o, "{\"kind\":\"%s\",\"state\":\"%s\",\"computer\":\"%s\",\"computer_id\":\"%s\",\"total\":%d,\"done\":%d,\"skipped\":%d,\"changed\":%d,"
+                   "\"sent\":%llu,\"size\":%llu,\"current\":\"%s\",\"file\":\"%s\",\"why\":\"%s\"}",
+                   g_pc.kind ? "import" : "backup", PC_STATE[g_pc.state], e1, g_pc.job_for, g_pc.total, g_pc.done, g_pc.skipped, g_pc.changed,
+                   (unsigned long long)g_pc.sent, (unsigned long long)g_pc.size, e2, e3, e4);
+ }
+ static void pc_param(const char *url, const char *key, char *out, size_t cap) {
+     out[0] = 0;
+     const char *q = strchr(url, '?');
+     for (const char *p = q; p && *p; p = strchr(p + 1, '&')) {
+         size_t kl = strlen(key);
+         if (!strncmp(p + 1, key, kl) && p[1 + kl] == '=') { url_param_decode(p + 2 + kl, out, cap); return; }
+     }
+ }
+ static long pc_utc_offset(void) {
+     time_t now = time(NULL), local = 0;
+     int tzb[4] = {0}, dst = 0;
+     int (*conv)(time_t, time_t *, void *, int *) = (int (*)(time_t, time_t *, void *, int *))dlsym(RTLD_DEFAULT, "sceKernelConvertUtcToLocaltime");
+     if (conv && conv(now, &local, tzb, &dst) == 0) {
+         long d = (long)(local - now);
+         if (d >= -14 * 3600 && d <= 14 * 3600 && d % 900 == 0) return d;
+     }
+     return 0;
+ }
+
+ /* the .zip: what it holds, made under the request lock (the save list), sent without it */
+ typedef struct { pcz_entry *e; size_t n, cap; int *save_of; char **labels; int nsaves; } pc_plan;
+ static int pc_plan_add(pc_plan *P, char *name, char *path, char *text, uint64_t size, int save) {
+     if (P->n == P->cap) {
+         size_t nc = P->cap ? P->cap * 2 : 64;
+         pcz_entry *ne = realloc(P->e, nc * sizeof *ne);
+         if (!ne) return -1;
+         P->e = ne;
+         int *ns = realloc(P->save_of, nc * sizeof *ns);
+         if (!ns) return -1;
+         P->save_of = ns;
+         P->cap = nc;
+     }
+     P->e[P->n].name = name;
+     P->e[P->n].path = path;
+     P->e[P->n].text = text;
+     P->e[P->n].size = size;
+     P->save_of[P->n] = save;
+     P->n++;
+     return 0;
+ }
+ static void pc_plan_free(pc_plan *P) {
+     for (size_t i = 0; i < P->n; i++) { free((void *)P->e[i].name); free((void *)P->e[i].path); free((void *)P->e[i].text); }
+     for (int i = 0; i < P->nsaves; i++) free(P->labels[i]);
+     free(P->e);
+     free(P->save_of);
+     free(P->labels);
+     memset(P, 0, sizeof *P);
+ }
+ static int pc_make_plan(pc_plan *P, struct tm *lt, int *skipped) {
+     memset(P, 0, sizeof *P);
+     *skipped = 0;
+     char stamp[20], skipped_list[2048] = "";
+     snprintf(stamp, sizeof stamp, "%04d%02d%02d-%02d%02d%02d", lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday, lt->tm_hour, lt->tm_min, lt->tm_sec);
+     struct { char uid[16]; char name[17]; } users[16];
+     int nusers = 0;
+     P->labels = calloc((size_t)(g_save_count + 1), sizeof *P->labels);
+     if (!P->labels) return -1;
+     /* the read-me first: it is added at the end, then moved to the front */
+     for (int i = 0; i < g_save_count; i++) {
+         const save_entry_t *s = &g_saves[i];
+         if (s->is_usb || s->is_backup || strncmp(s->save_name, "sdimg_", 6) || !s->user_id[0]) continue;
+         const char *tname = title_name_for(s->title_id);
+         if (save_title_running(s->title_id)) {
+             size_t l = strlen(skipped_list);
+             snprintf(skipped_list + l, sizeof skipped_list - l, "  %s (%s), %s\n", tname ? tname : s->title_id, s->title_id, s->save_name + 6);
+             (*skipped)++;
+             continue;
+         }
+         struct stat st;
+         if (stat(s->path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+         const char *uname = "";
+         for (int u = 0; u < nusers; u++) if (!strcmp(users[u].uid, s->user_id)) uname = users[u].name;
+         if (!uname[0] && nusers < 16) {
+             uint64_t aid = 0;
+             snprintf(users[nusers].uid, sizeof users[nusers].uid, "%s", s->user_id);
+             users[nusers].name[0] = 0;
+             user_profile(s->user_id, users[nusers].name, &aid);
+             uname = users[nusers].name;
+             nusers++;
+         }
+         const char *sname = s->save_name + 6;
+         char folder[400];
+         snprintf(folder, sizeof folder, "PS5/FLAN-SAVES/%s_%s_%s_%s", s->title_id, sname, s->user_id, stamp);
+         for (char *c = folder + 15; *c; c++) if (strchr(":*?\"<>|\\", *c) || (unsigned char)*c < 0x20) *c = '_';
+         int si = P->nsaves;
+         char lab[200];
+         snprintf(lab, sizeof lab, "%s \xC2\xB7 %s", tname ? tname : s->title_id, sname);
+         P->labels[P->nsaves++] = strdup(lab);
+         char *nm = malloc(strlen(folder) + 300), *ph = strdup(s->path);
+         if (!nm || !ph) { free(nm); free(ph); return -1; }
+         const char *leaf = strrchr(s->path, '/');
+         snprintf(nm, strlen(folder) + 300, "%s/encrypted/%s", folder, leaf ? leaf + 1 : s->save_name);
+         if (pc_plan_add(P, nm, ph, NULL, (uint64_t)st.st_size, si) < 0) return -1;
+         if (s->is_ps4) {
+             char key[MAX_PATH_LEN];
+             struct stat kst;
+             snprintf(key, sizeof key, "%.*s/%s.bin", leaf ? (int)(leaf - s->path) : 0, s->path, sname);
+             if (stat(key, &kst) == 0 && S_ISREG(kst.st_mode)) {
+                 char *kn = malloc(strlen(folder) + 300), *kp = strdup(key);
+                 if (!kn || !kp) { free(kn); free(kp); return -1; }
+                 snprintf(kn, strlen(folder) + 300, "%s/encrypted/%s.bin", folder, sname);
+                 if (pc_plan_add(P, kn, kp, NULL, (uint64_t)kst.st_size, si) < 0) return -1;
+             }
+         }
+         /* info.txt as Export to USB writes it (the owner line is what Install Everything reads) */
+         char *info = malloc(1024), *in = malloc(strlen(folder) + 16);
+         if (!info || !in) { free(info); free(in); return -1; }
+         uint32_t fw = kernel_get_fw_version();
+         snprintf(info, 1024,
+                  "Flan Saves %s export\n\nTitle ID:         %s\nGame:             %s\nSave:             %s\nSave type:        %s\n"
+                  "Save size:        %lld bytes\nOwner user:       %s (%s)\nFirmware:         %x.%02x\n"
+                  "Exported:         %04d-%02d-%02d %02d:%02d:%02d (console time)\nEncrypted copy:   yes\nDecrypted files:  no\n",
+                  GARLIC_VERSION, s->title_id, tname ? tname : "", s->save_name, s->is_ps4 ? "PS4" : "PS5", (long long)st.st_size,
+                  uname, s->user_id, (fw >> 24) & 0xff, (fw >> 16) & 0xff, lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday,
+                  lt->tm_hour, lt->tm_min, lt->tm_sec);
+         snprintf(in, strlen(folder) + 16, "%s/info.txt", folder);
+         if (pc_plan_add(P, in, NULL, info, strlen(info), si) < 0) return -1;
+     }
+     char *readme = malloc(4096);
+     char *rn = strdup("Flan Saves backup - read me.txt");
+     if (!readme || !rn) { free(readme); free(rn); return -1; }
+     snprintf(readme, 4096,
+              "Flan Saves backup, %04d-%02d-%02d %02d:%02d (console time), %d saves.\r\n\r\n"
+              "Put saves back on a PS5:\r\n"
+              "1. Unzip this file onto a USB drive formatted exFAT, so the drive has a PS5 folder with FLAN-SAVES in it.\r\n"
+              "2. Connect the drive to the PS5 and open Flan Saves.\r\n"
+              "3. On the home screen, press Options and choose Install Everything from USB, then pick the user.\r\n"
+              "   Or open a game's save from the USB drive and choose Install on This Console.\r\n"
+              "%s%s",
+              lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday, lt->tm_hour, lt->tm_min, P->nsaves,
+              *skipped ? "\r\nLeft out because the game was running (close it and back up again):\r\n" : "", skipped_list);
+     if (pc_plan_add(P, rn, NULL, readme, strlen(readme), -1) < 0) return -1;
+     /* the read-me to the front */
+     pcz_entry last = P->e[P->n - 1];
+     int lso = P->save_of[P->n - 1];
+     memmove(P->e + 1, P->e, (P->n - 1) * sizeof *P->e);
+     memmove(P->save_of + 1, P->save_of, (P->n - 1) * sizeof *P->save_of);
+     P->e[0] = last;
+     P->save_of[0] = lso;
+     return 0;
+ }
+ typedef struct { int sock; pc_plan *P; } pc_send_ctx;
+ static int pc_send(void *ctx, const void *p, size_t len) { return send_all_fd(((pc_send_ctx *)ctx)->sock, p, len); }
+ static int pc_step(void *ctx, size_t index, uint64_t sent) {
+     pc_send_ctx *c = ctx;
+     pthread_mutex_lock(&g_pc_mtx);
+     g_pc.sent = sent;
+     if (index < c->P->n) {
+         int si = c->P->save_of[index];
+         if (si >= 0) {
+             g_pc.done = si;
+             snprintf(g_pc.current, sizeof g_pc.current, "%s", c->P->labels[si] ? c->P->labels[si] : "");
+         }
+     } else g_pc.done = c->P->nsaves;
+     int stop = g_pc.cancel;
+     pthread_mutex_unlock(&g_pc_mtx);
+     return stop;
+ }
+ static void pc_send_zip(int sock, const char *token) {
+     pthread_mutex_lock(&g_pc_mtx);
+     int ok = g_pc.state == PC_ASKED && !g_pc.kind && token[0] && !strcmp(token, g_pc.token);
+     if (ok) { g_pc.state = PC_RUNNING; g_pc.cancel = 0; g_pc.sent = 0; g_pc.done = 0; g_pc.current[0] = 0; }
+     pthread_mutex_unlock(&g_pc_mtx);
+     if (!ok) { { static const char m[] = "This backup isn't waiting to be downloaded. Start it again on the PS5."; http_send(sock, "404 Not Found", "text/plain", m, sizeof m - 1); } return; }
+     pid_t rpid = getpid();
+     kernel_set_ucred_uid(rpid, 0);
+     kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
+     time_t now = time(NULL) + pc_utc_offset();
+     struct tm lt;
+     gmtime_r(&now, &lt);
+     pc_plan P;
+     int skipped = 0;
+     pthread_mutex_lock(&g_mtx);
+     scan_saves();
+     int prc = pc_make_plan(&P, &lt, &skipped);
+     pthread_mutex_unlock(&g_mtx);
+     if (prc < 0 || !P.nsaves) {
+         pthread_mutex_lock(&g_pc_mtx);
+         g_pc.state = PC_FAILED;
+         snprintf(g_pc.error, sizeof g_pc.error, prc < 0 ? "Out of memory" : skipped ? "Every game with saves is running. Close the game, then back up again." : "There are no saves on this console to back up.");
+         pthread_mutex_unlock(&g_pc_mtx);
+         http_send(sock, "409 Conflict", "text/plain", "Nothing to back up.", 19);
+         pc_plan_free(&P);
+         return;
+     }
+     uint64_t total = pcz_total(P.e, P.n);
+     char fname[96];
+     snprintf(fname, sizeof fname, "Flan Saves Backup %04d-%02d-%02d %02d%02d.zip", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min);
+     pthread_mutex_lock(&g_pc_mtx);
+     g_pc.total = P.nsaves;
+     g_pc.skipped = skipped;
+     g_pc.size = total;
+     snprintf(g_pc.file, sizeof g_pc.file, "%s", fname);
+     pthread_mutex_unlock(&g_pc_mtx);
+     struct timeval tmo = {180, 0};   /* the browser may hold the download while it asks to keep the file */
+     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tmo, sizeof tmo);
+     char hdr[512];
+     int hl = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: %llu\r\n"
+                       "Content-Disposition: attachment; filename=\"%s\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                       (unsigned long long)total, fname);
+     pc_send_ctx ctx = {sock, &P};
+     int changed = 0;
+     int rc = send_all_fd(sock, hdr, (size_t)hl) == 0 ? pcz_stream(P.e, P.n, (uint16_t)((lt.tm_hour << 11) | (lt.tm_min << 5) | (lt.tm_sec / 2)),
+                                                                      (uint16_t)(((lt.tm_year - 80) << 9) | ((lt.tm_mon + 1) << 5) | lt.tm_mday),
+                                                                      pc_send, pc_step, &ctx, &changed)
+                                                         : -1;
+     pthread_mutex_lock(&g_pc_mtx);
+     g_pc.changed = changed;
+     g_pc.state = rc == 0 ? PC_DONE : rc == -2 ? PC_STOPPED : PC_FAILED;
+     if (rc == -1) snprintf(g_pc.error, sizeof g_pc.error, "The download stopped before it finished (the page was closed, or the network dropped). Try again.");
+     int nsaves = P.nsaves;
+     pthread_mutex_unlock(&g_pc_mtx);
+     logprintf("[Flan Saves] back up to a computer: %s, %d saves, %llu bytes, %d left out, %d changed while sent\n",
+               rc == 0 ? "done" : rc == -2 ? "stopped" : "failed", nsaves, (unsigned long long)total, skipped, changed);
+     pc_plan_free(&P);
+ }
+
+ static void pc_import_clear(void) {
+     delete_recursive(PC_IMPORT_DIR);
+     rmdir(PC_IMPORT_DIR);
+     unlink(PC_IMPORT_ZIP);
+ }
+ static int pc_unpack_step(void *ctx, uint64_t done, uint64_t total) {
+     (void)ctx;
+     pthread_mutex_lock(&g_pc_mtx);
+     g_pc.sent = done;
+     g_pc.size = total;
+     int stop = g_pc.cancel;
+     pthread_mutex_unlock(&g_pc_mtx);
+     return stop;
+ }
+ static void pc_import_fail(int sock, int state, const char *why) {
+     pc_import_clear();                          /* before the state says it's over, so a new import can't be cleared */
+     pthread_mutex_lock(&g_pc_mtx);
+     g_pc.state = state;
+     snprintf(g_pc.error, sizeof g_pc.error, "%s", why);
+     pthread_mutex_unlock(&g_pc_mtx);
+     char esc[600], json[700];
+     json_escape(state == PC_STOPPED ? "The PS5 stopped it." : why, esc, sizeof esc);
+     snprintf(json, sizeof json, "{\"error\":\"%s\"}", esc);
+     http_json(sock, json);
+     logprintf("[Flan Saves] install from a computer: %s: %s\n", state == PC_STOPPED ? "stopped" : "failed", why);
+ }
+ /* POST /api/pc/upload?token=&name=: the backup the page sends (raw body), saved, then unpacked into PC_IMPORT_DIR */
+ static void pc_receive_upload(int sock, const char *url, const char *req, int n) {
+     char token[32], fname[128];
+     pc_param(url, "token", token, sizeof token);
+     pc_param(url, "name", fname, sizeof fname);
+     pthread_mutex_lock(&g_pc_mtx);
+     int ok = g_pc.state == PC_ASKED && g_pc.kind && token[0] && !strcmp(token, g_pc.token);
+     if (ok) {
+         g_pc.state = PC_RUNNING; g_pc.cancel = 0; g_pc.sent = 0; g_pc.size = 0; g_pc.current[0] = 0;
+         pc_clean_name(fname, g_pc.file, sizeof g_pc.file);
+     }
+     pthread_mutex_unlock(&g_pc_mtx);
+     if (!ok) { http_json(sock, "{\"error\":\"The PS5 isn't waiting for a backup. Start Install Everything from a Computer on the PS5 again.\"}"); return; }
+     const char *cl = strcasestr(req, "Content-Length:");
+     long long len = cl ? strtoll(cl + 15, NULL, 10) : -1;
+     const char *body = strstr(req, "\r\n\r\n");
+     size_t initial = body ? (size_t)(n - (body + 4 - req)) : 0;
+     if (len <= 0 || len > (64LL << 30)) { pc_import_fail(sock, PC_FAILED, "The browser didn't send the file's size. Try another browser."); return; }
+     if (initial > (size_t)len) initial = (size_t)len;
+     pid_t rpid = getpid();
+     kernel_set_ucred_uid(rpid, 0);
+     kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
+     pc_import_clear();
+     mkdir("/data/flan-saves", 0777);
+     struct statfs sf;
+     if (statfs("/data", &sf) == 0) {
+         unsigned long long freeb = (unsigned long long)sf.f_bavail * (unsigned long long)sf.f_bsize;
+         if (freeb < (unsigned long long)len * 2 + (64ull << 20)) {
+             char why[200];
+             snprintf(why, sizeof why, "There isn't enough free space on the console for this backup: it needs %llu MB, and %llu MB are free.",
+                      ((unsigned long long)len * 2 + (64ull << 20)) >> 20, freeb >> 20);
+             pc_import_fail(sock, PC_FAILED, why);
+             return;
+         }
+     }
+     pthread_mutex_lock(&g_pc_mtx);
+     g_pc.size = (uint64_t)len;
+     pthread_mutex_unlock(&g_pc_mtx);
+     int fd = open(PC_IMPORT_ZIP, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+     uint8_t *buf = malloc(BUF_SIZE);
+     if (fd < 0 || !buf) { if (fd >= 0) close(fd); free(buf); pc_import_fail(sock, PC_FAILED, "Couldn't make room for the backup on the console."); return; }
+     struct timeval tmo = {60, 0};
+     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof tmo);
+     long long got = 0;
+     int werr = 0, stopped = 0;
+     if (initial) { werr = sz_put(fd, body + 4, initial) != 0; got = (long long)initial; }
+     while (!werr && got < len) {
+         size_t want = (size_t)(len - got < BUF_SIZE ? len - got : BUF_SIZE);
+         ssize_t r = recv(sock, buf, want, 0);
+         if (r < 0 && errno == EINTR) continue;
+         if (r <= 0) break;
+         if (sz_put(fd, buf, (size_t)r) != 0) { werr = 1; break; }
+         got += r;
+         pthread_mutex_lock(&g_pc_mtx);
+         g_pc.sent = (uint64_t)got;
+         stopped = g_pc.cancel;
+         pthread_mutex_unlock(&g_pc_mtx);
+         if (stopped) break;
+     }
+     free(buf);
+     if (close(fd) < 0) werr = 1;
+     if (stopped) { pc_import_fail(sock, PC_STOPPED, "The backup was stopped."); return; }
+     if (werr) { pc_import_fail(sock, PC_FAILED, "Couldn't save the backup on the console: its storage may be full."); return; }
+     if (got < len) { pc_import_fail(sock, PC_FAILED, "The backup stopped coming in before it finished (the page was closed, or the network dropped). Try again."); return; }
+     pthread_mutex_lock(&g_pc_mtx);
+     g_pc.state = PC_UNPACKING; g_pc.sent = 0; g_pc.size = 0;
+     pthread_mutex_unlock(&g_pc_mtx);
+     int folders = 0;
+     char err[300], why[400];
+     /* what it may unpack: the room left now (the .zip is still there), less some for everything else */
+     uint64_t room = UINT64_MAX;
+     if (statfs("/data", &sf) == 0) {
+         unsigned long long freeb = (unsigned long long)sf.f_bavail * (unsigned long long)sf.f_bsize;
+         room = freeb > (256ull << 20) ? freeb - (256ull << 20) : 0;
+     }
+     int rc = pcz_unpack(PC_IMPORT_ZIP, PC_IMPORT_DIR, room, pc_unpack_step, NULL, &folders, err, sizeof err);
+     unlink(PC_IMPORT_ZIP);
+     if (rc == -2) { pc_import_fail(sock, PC_STOPPED, "The backup was stopped."); return; }
+     if (rc < 0) { snprintf(why, sizeof why, "Couldn't read the backup: %s.", err); pc_import_fail(sock, PC_FAILED, why); return; }
+     pthread_mutex_lock(&g_pc_mtx);
+     g_pc.state = PC_DONE;
+     g_pc.total = folders;
+     pthread_mutex_unlock(&g_pc_mtx);
+     char json[96];
+     snprintf(json, sizeof json, "{\"ok\":true,\"saves\":%d}", folders);
+     http_json(sock, json);
+     logprintf("[Flan Saves] install from a computer: received %lld bytes, %d saves\n", len, folders);
+ }
+
+ /* the /api/pc/ routes: 1 = answered */
+ static int pc_route(int sock, const char *method, const char *url, const char *req, int req_len) {
+     if (!strcmp(method, "POST") && !strncmp(url, "/api/pc/upload?", 15)) {
+         pc_receive_upload(sock, url, req, req_len);
+         return 1;
+     }
+     if (strcmp(method, "GET")) return 0;
+     char id[32], name[128], token[32];
+     if (!strncmp(url, "/api/pc/zip?", 12)) {
+         pc_param(url, "token", token, sizeof token);
+         pc_send_zip(sock, token);
+         return 1;
+     }
+     gj_buf o;
+     gj_buf_init(&o);
+     time_t now = time(NULL);
+     if (!strncmp(url, "/api/pc/poll?", 13)) {
+         pc_param(url, "id", id, sizeof id);
+         pc_param(url, "name", name, sizeof name);
+         char clean[48];
+         pc_clean_name(name, clean, sizeof clean);
+         if (!pc_id_ok(id)) { http_json(sock, "{\"error\":\"bad id\"}"); gj_buf_free(&o); return 1; }
+         pthread_mutex_lock(&g_pc_mtx);
+         pc_comp *c = pc_find(id, 1);
+         if (c) { snprintf(c->name, sizeof c->name, "%s", clean); c->seen = now; c->waiting++; }
+         pthread_mutex_unlock(&g_pc_mtx);
+         if (!c) { http_json(sock, "{\"error\":\"Too many computers are connected\"}"); gj_buf_free(&o); return 1; }
+         /* wait up to 20 s for a backup for this computer */
+         int waited = 0, have = 0;
+         char tok[24] = "";
+         char wait[8];
+         pc_param(url, "wait", wait, sizeof wait);
+         for (;;) {
+             pthread_mutex_lock(&g_pc_mtx);
+             pc_expire(time(NULL));
+             have = g_pc.state == PC_ASKED && !strcmp(g_pc.job_for, id);
+             if (have) snprintf(tok, sizeof tok, "%s", g_pc.token);
+             pthread_mutex_unlock(&g_pc_mtx);
+             if (have || wait[0] != '1' || waited >= 80 || garlic_lifecycle_stopping()) break;
+             usleep(250000);
+             waited++;
+         }
+         pthread_mutex_lock(&g_pc_mtx);
+         c = pc_find(id, 0);
+         if (c) { c->waiting--; c->seen = time(NULL); }
+         gj_buf_printf(&o, "{\"ok\":true,\"job\":%s%s%s,\"status\":", have ? "\"" : "", have ? tok : "null", have ? "\"" : "");
+         pc_status_json(&o);
+         gj_buf_puts(&o, "}");
+         pthread_mutex_unlock(&g_pc_mtx);
+     } else if (!strcmp(url, "/api/pc/computers") || !strncmp(url, "/api/pc/computers?", 18)) {
+         char ip[64] = "";
+         if (diag_lan_ip(ip, sizeof ip) < 0) ip[0] = 0;
+         pthread_mutex_lock(&g_pc_mtx);
+         pc_expire(now);
+         gj_buf_printf(&o, "{\"ok\":true,\"address\":\"%s%s%s\",\"computers\":[", ip[0] ? "http://" : "", ip, ip[0] ? ":8082/pc" : "");
+         int k = 0;
+         for (int i = 0; i < PC_MAX; i++) {
+             if (!pc_connected(&g_pc.c[i], now)) continue;
+             char en[120];
+             json_escape(g_pc.c[i].name, en, sizeof en);
+             gj_buf_printf(&o, "%s{\"id\":\"%s\",\"name\":\"%s\"}", k++ ? "," : "", g_pc.c[i].id, en);
+         }
+         gj_buf_puts(&o, "],\"status\":");
+         pc_status_json(&o);
+         gj_buf_puts(&o, "}");
+         pthread_mutex_unlock(&g_pc_mtx);
+     } else if (!strncmp(url, "/api/pc/start?", 14)) {
+         pc_param(url, "id", id, sizeof id);
+         char kind[16];
+         pc_param(url, "kind", kind, sizeof kind);
+         const int import = !strcmp(kind, "import");
+         pthread_mutex_lock(&g_pc_mtx);
+         pc_expire(now);
+         pc_comp *c = pc_id_ok(id) ? pc_find(id, 0) : NULL;
+         if (g_pc.state == PC_ASKED || g_pc.state == PC_RUNNING || g_pc.state == PC_UNPACKING) gj_buf_puts(&o, "{\"error\":\"A backup is running already.\"}");
+         else if (!c || !pc_connected(c, now)) gj_buf_puts(&o, "{\"error\":\"That computer isn't connected. Open the Flan Saves page on it again.\"}");
+         else {
+             uint8_t r[8];
+             arc4random_buf(r, sizeof r);
+             snprintf(g_pc.token, sizeof g_pc.token, "%02x%02x%02x%02x%02x%02x%02x%02x", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+             snprintf(g_pc.job_for, sizeof g_pc.job_for, "%s", c->id);
+             snprintf(g_pc.job_name, sizeof g_pc.job_name, "%s", c->name);
+             g_pc.state = PC_ASKED;
+             g_pc.kind = import;
+             g_pc.asked_at = now;
+             g_pc.total = g_pc.done = g_pc.skipped = g_pc.changed = g_pc.cancel = 0;
+             g_pc.sent = g_pc.size = 0;
+             g_pc.current[0] = g_pc.file[0] = g_pc.error[0] = 0;
+             gj_buf_puts(&o, "{\"ok\":true}");
+         }
+         pthread_mutex_unlock(&g_pc_mtx);
+     } else if (!strcmp(url, "/api/pc/status")) {
+         pthread_mutex_lock(&g_pc_mtx);
+         pc_expire(now);
+         gj_buf_puts(&o, "{\"ok\":true,\"status\":");
+         pc_status_json(&o);
+         gj_buf_puts(&o, "}");
+         pthread_mutex_unlock(&g_pc_mtx);
+     } else if (!strcmp(url, "/api/pc/import_clear")) {
+         pthread_mutex_lock(&g_pc_mtx);
+         int busy = g_pc.state == PC_RUNNING || g_pc.state == PC_UNPACKING || (g_pc.state == PC_ASKED && g_pc.kind);
+         pthread_mutex_unlock(&g_pc_mtx);
+         if (!busy) pc_import_clear();
+         gj_buf_puts(&o, busy ? "{\"error\":\"A backup is coming in.\"}" : "{\"ok\":true}");
+     } else if (!strcmp(url, "/api/pc/cancel")) {
+         pthread_mutex_lock(&g_pc_mtx);
+         g_pc.cancel = 1;
+         if (g_pc.state == PC_ASKED) g_pc.state = PC_STOPPED;
+         pthread_mutex_unlock(&g_pc_mtx);
+         gj_buf_puts(&o, "{\"ok\":true}");
+     } else {
+         gj_buf_free(&o);
+         return 0;
+     }
+     http_json(sock, o.data ? o.data : "{\"error\":\"Out of memory\"}");
+     gj_buf_free(&o);
+     return 1;
+ }
+
  void *request_thread(void *arg) {
      int sock = *(int *)arg;
      free(arg);
@@ -5355,6 +7118,13 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          close(sock);
          return NULL;
      }
+     /* Back Up Everything to a Computer: its page and its routes, without the request lock */
+     if (strcmp(method, "GET") == 0 && (strcmp(url, "/pc") == 0 || strcmp(url, "/pc/") == 0 || strncmp(url, "/pc?", 4) == 0)) {
+         http_send(sock, "200 OK", "text/html; charset=utf-8", (const char *)src_pc_html, src_pc_html_len);
+         close(sock);
+         return NULL;
+     }
+     if (!strncmp(url, "/api/pc/", 8) && pc_route(sock, method, url, req, n)) { close(sock); return NULL; }
      /* Favicon — return 404 immediately without lock */
      if (strcmp(method, "GET") == 0 && strcmp(url, "/favicon.ico") == 0) {
          http_send(sock, "404 Not Found", "text/plain", "", 0);
@@ -5661,13 +7431,15 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      char *iobuf = malloc(BUF_SIZE);
      if(!iobuf){garlic_transfer_detach(&g_transfer,job_slot,job_id,sock);close(sock);return NULL;}
      pthread_mutex_lock(&g_mtx);
+     req_begin(method,url);
      if(garlic_lifecycle_stopping())
          http_json(sock,"{\"error\":\"Flan Saves is shutting down\"}");
      else if(tagged==1&&!garlic_transfer_allowed(&g_transfer,job_id))
          http_json(sock,"{\"error\":\"Transfer was cancelled or replaced\"}");
-     else if(!tagged&&garlic_transfer_busy(&g_transfer)&&strcmp(url,"/api/log"))
+     else if(!tagged&&garlic_transfer_busy(&g_transfer)&&strcmp(url,"/api/log")&&strncmp(url,"/api/diag",9)&&strcmp(url,"/api/log/app"))
          http_json(sock,"{\"error\":\"Encrypt/Decrypt is active; use its Cancel button first\"}");
      else handle_request_inner(sock,iobuf,req,n);
+     req_end();
      pthread_mutex_unlock(&g_mtx);
      free(iobuf);
      garlic_transfer_detach(&g_transfer,job_slot,job_id,sock);
@@ -5757,14 +7529,178 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
  }
 
  /* the original of a component, before it is written: /data/flan-saves/game_backups/<title>/<save>-<time>.sav */
- static void game_backup(const char *title, const char *save, const uint8_t *data, size_t len) {
-     char dir[512], path[768];
+ /* Opens a user's savedata.db for writing. A user who has never saved has no database yet: it is made with the layout
+  * (tables, indexes, user_version) of another user's database on this console, so the system reads it as its own.
+  * Only when no other user has one is the layout written here used. */
+ static int savedata_db_open(const char *db_path, sqlite3 **db) {
+     struct stat st;
+     int existed = stat(db_path, &st) == 0 && st.st_size > 0;
+     int rc = sqlite3_open(db_path, db);
+     if (rc != SQLITE_OK || existed) return rc;
+     /* /system_data/<kind>/<uid>/db/user/savedata.db */
+     char kind[64] = {0}, uid[32] = {0};
+     if (sscanf(db_path, "/system_data/%63[^/]/%31[^/]/db/user/savedata.db", kind, uid) != 2) return rc;
+     char root[MAX_PATH_LEN];
+     snprintf(root, sizeof(root), "/system_data/%s", kind);
+     DIR *d = opendir(root);
+     if (!d) return rc;
+     struct dirent *ent;
+     int seeded = 0;
+     while (!seeded && (ent = readdir(d))) {
+         if (ent->d_name[0] == '.' || !strcmp(ent->d_name, uid)) continue;
+         char donor_path[MAX_PATH_LEN];
+         snprintf(donor_path, sizeof(donor_path), "%s/%s/db/user/savedata.db", root, ent->d_name);
+         sqlite3 *donor = NULL;
+         if (sqlite3_open_v2(donor_path, &donor, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) { if (donor) sqlite3_close(donor); continue; }
+         sqlite3_stmt *q = NULL;
+         int ok = 1, n = 0;
+         sqlite3_exec(*db, "BEGIN", NULL, NULL, NULL);
+         if (sqlite3_prepare_v2(donor, "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
+                                "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END", -1, &q, NULL) == SQLITE_OK) {
+             while (sqlite3_step(q) == SQLITE_ROW) {
+                 const char *sql = (const char *)sqlite3_column_text(q, 0);
+                 if (sql && sqlite3_exec(*db, sql, NULL, NULL, NULL) != SQLITE_OK) ok = 0;
+                 n++;
+             }
+         } else ok = 0;
+         if (q) sqlite3_finalize(q);
+         int version = 0;
+         if (ok && sqlite3_prepare_v2(donor, "PRAGMA user_version", -1, &q, NULL) == SQLITE_OK) {
+             if (sqlite3_step(q) == SQLITE_ROW) version = sqlite3_column_int(q, 0);
+             sqlite3_finalize(q);
+         }
+         sqlite3_close(donor);
+         if (ok && n > 0) {
+             char pragma[64];
+             snprintf(pragma, sizeof(pragma), "PRAGMA user_version=%d", version);
+             sqlite3_exec(*db, "COMMIT", NULL, NULL, NULL);
+             sqlite3_exec(*db, pragma, NULL, NULL, NULL);
+             logprintf("[Flan Saves] savedata.db for user %s made with the layout of user %s's (%d parts, version %d)\n",
+                       uid, ent->d_name, n, version);
+             seeded = 1;
+         } else {
+             sqlite3_exec(*db, "ROLLBACK", NULL, NULL, NULL);
+         }
+     }
+     closedir(d);
+     if (!seeded) logprintf("[Flan Saves] savedata.db for user %s: no other user's to copy the layout from\n", uid);
+     return rc;
+ }
+
+ /* Keeps the newest `keep` files in dir named <prefix><number><suffix> (the number a time) and deletes older ones, so
+  * backups don't fill /data over the years. */
+ static void prune_backups(const char *dir, const char *prefix, const char *suffix, int keep) {
+     DIR *d = opendir(dir);
+     if (!d) return;
+     long times[256];
+     int n = 0;
+     size_t pl = strlen(prefix), sl = strlen(suffix);
+     struct dirent *e;
+     while ((e = readdir(d)) && n < 256) {
+         size_t l = strlen(e->d_name);
+         if (l <= pl + sl || strncmp(e->d_name, prefix, pl) || strcmp(e->d_name + l - sl, suffix)) continue;
+         char *endp = NULL;
+         long t = strtol(e->d_name + pl, &endp, 10);
+         if (t <= 0 || endp != e->d_name + l - sl) continue;
+         times[n++] = t;
+     }
+     closedir(d);
+     if (n <= keep) return;
+     for (int i = 1; i < n; i++)
+         for (int j = i; j > 0 && times[j] > times[j - 1]; j--) { long x = times[j]; times[j] = times[j - 1]; times[j - 1] = x; }
+     for (int i = keep; i < n; i++) {
+         char path[MAX_PATH_LEN];
+         snprintf(path, sizeof(path), "%s/%s%ld%s", dir, prefix, times[i], suffix);
+         unlink(path);
+     }
+ }
+
+ /* the time at the end of a backup's name: <save>-<file>-<time>.sav */
+ static long gb_name_time(const char *nm, size_t pl) {
+     size_t l = strlen(nm);
+     if (l < pl + 6 || strcmp(nm + l - 4, ".sav")) return 0;
+     const char *dash = nm + l - 4;
+     while (dash > nm + pl && dash[-1] != '-') dash--;
+     if (dash <= nm + pl || dash == nm + l - 4) return 0;
+     char *endp = NULL;
+     long t = strtol(dash, &endp, 10);
+     return t > 0 && endp == nm + l - 4 ? t : 0;
+ }
+
+ /* Keeps the backups of the newest 10 edits of a save (all the files of each) and deletes the rest, so a restore never
+  * finds only some of an edit's files. */
+ /* a backup named <save>-... that is another save's: that save's name is <save>-<more> ("Save" and "Save-2") */
+ static int gb_other_save(const char *title, const char *save, const char *name) {
+     size_t sl = strlen(save);
+     for (int i = 0; i < g_save_count; i++) {
+         const char *t = g_saves[i].save_name;
+         size_t tl = strlen(t);
+         if (tl <= sl + 1 || strcmp(g_saves[i].title_id, title) || strncmp(t, save, sl) || t[sl] != '-') continue;
+         if (!strncmp(name, t, tl) && name[tl] == '-') return 1;
+     }
+     return 0;
+ }
+ static void prune_save_backups(const char *dir, const char *save) {
+     const char *title = strrchr(dir, '/');
+     title = title ? title + 1 : dir;
+     char prefix[300];
+     snprintf(prefix, sizeof(prefix), "%s-", save);
+     size_t pl = strlen(prefix);
+     long keep[10];
+     int nk = 0;
+     DIR *d = opendir(dir);
+     if (!d) return;
+     struct dirent *e;
+     while ((e = readdir(d))) {
+         if (strncmp(e->d_name, prefix, pl) || gb_other_save(title, save, e->d_name)) continue;
+         long t = gb_name_time(e->d_name, pl);
+         if (!t) continue;
+         int seen = 0;
+         for (int i = 0; i < nk; i++) seen |= keep[i] == t;
+         if (seen) continue;
+         if (nk < 10) keep[nk++] = t;
+         else {
+             int lo = 0;
+             for (int i = 1; i < nk; i++) if (keep[i] < keep[lo]) lo = i;
+             if (t > keep[lo]) keep[lo] = t;
+         }
+     }
+     if (nk < 10) { closedir(d); return; }
+     long oldest = keep[0];
+     for (int i = 1; i < nk; i++) if (keep[i] < oldest) oldest = keep[i];
+     rewinddir(d);
+     while ((e = readdir(d))) {
+         if (strncmp(e->d_name, prefix, pl) || gb_other_save(title, save, e->d_name)) continue;
+         long t = gb_name_time(e->d_name, pl);
+         if (!t || t >= oldest) continue;
+         char path[MAX_PATH_LEN];
+         snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+         unlink(path);
+     }
+     closedir(d);
+ }
+
+ /* the file `inner` of save `save`, as it is before an edit writes it:
+  * /data/flan-saves/game_backups/<title>/<save>-<inner with / as _>-<time>.sav. Every backup one request makes gets
+  * the same time, and no two requests get the same one. */
+ static void game_backup(const char *title, const char *save, const char *inner, const uint8_t *data, size_t len) {
+     char dir[512], path[MAX_PATH_LEN], name[300];
+     if (!g_edit_time) {
+         long now = (long)time(NULL);
+         g_edit_time = now > g_edit_last ? now : g_edit_last + 1;
+         g_edit_last = g_edit_time;
+     }
      mkdir("/data/flan-saves", 0777);
      mkdir("/data/flan-saves/game_backups", 0777);
      snprintf(dir, sizeof(dir), "/data/flan-saves/game_backups/%s", title);
      mkdir(dir, 0777);
-     snprintf(path, sizeof(path), "%s/%s-%ld.sav", dir, save, (long)time(NULL));
+     snprintf(name, sizeof(name), "%s", inner);
+     for (char *c = name; *c; c++) if (*c == '/') *c = '_';
+     snprintf(path, sizeof(path), "%s/%s-%s-%ld.sav", dir, save, name, g_edit_time);
+     struct stat st;
+     if (stat(path, &st) == 0) return;            /* this edit already keeps this file as it was first */
      if (game_write_file(path, data, len) == 0) logprintf("[Flan Saves] game backup %s\n", path);
+     prune_save_backups(dir, save);
  }
 
  /* The mounted save's title, read with every other save of the same title (mounted one at a time, read only), then the
@@ -5786,7 +7722,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      int others = 0;
      for (int i = 0; i < g_save_count; i++) others += i != cur && !strcmp(g_saves[i].title_id, title) && !g_saves[i].is_backup;
      if (!others) return 0;
-     g_mount_discard_changes = 1;                     /* read only so far: nothing to copy back */
+     /* closed the normal way: changes made since it was opened (an edit just before a re-read, or the Save Data edits
+      * written first in the same request) are written back, not dropped */
      if (unmount_save() != 0) { snprintf(err, err_sz, "Couldn't close the save to read its other parts"); return -1; }
      int rc = 0;
      for (int i = 0; i < g_save_count && *nf < cap; i++) {
@@ -6286,7 +8223,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      for (size_t k = 0; rc == 0 && k < no; k++) {
          for (size_t q = 0; q < nf; q++) {
              if (strcmp(files[q].key, outs[k].key) || idx_of[q] != cur) continue;
-             game_backup(RON_TITLE_ID, files[q].key, files[q].data, files[q].len);
+             game_backup(RON_TITLE_ID, files[q].key, RON_COMPONENT_FILE, files[q].data, files[q].len);
              snprintf(path, sizeof(path), "%s/%s", g_mount_point, RON_COMPONENT_FILE);
              if (game_write_checked(path, outs[k].data, outs[k].len, files[q].data, files[q].len) < 0) { snprintf(err, err_sz, "Couldn't write %s (left as it was)", files[q].key); rc = -1; }
          }
@@ -6300,7 +8237,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              for (size_t q = 0; q < nf && rc == 0; q++) {
                  if (strcmp(files[q].key, outs[k].key) || idx_of[q] == cur) continue;
                  if (mount_save(idx_of[q]) != 0) { snprintf(err, err_sz, "Couldn't open %s to write it", files[q].key); rc = -1; break; }
-                 game_backup(RON_TITLE_ID, files[q].key, files[q].data, files[q].len);
+                 game_backup(RON_TITLE_ID, files[q].key, RON_COMPONENT_FILE, files[q].data, files[q].len);
                  snprintf(path, sizeof(path), "%s/%s", g_mount_point, RON_COMPONENT_FILE);
                  if (game_write_checked(path, outs[k].data, outs[k].len, files[q].data, files[q].len) < 0) { snprintf(err, err_sz, "Couldn't write %s (left as it was)", files[q].key); rc = -1; }
                  unmount_save();
@@ -6316,11 +8253,17 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
  /* ── The value finder: every other game. Search the save's files for a number the game shows, search again after it
   *    changes in the game, then write a new value where it was found (a backup of each file first). ── */
- enum { VF_U8, VF_I16, VF_I32, VF_I64, VF_F32, VF_F64 };
- static const char *const VF_TYPES[6] = {"u8", "i16", "i32", "i64", "f32", "f64"};
- static const char *const VF_LABELS[6] = {"Byte (0 to 255)", "Small number (2 bytes)", "Whole number (4 bytes)",
-                                          "Large number (8 bytes)", "Decimal (4 bytes)", "Decimal (8 bytes)"};
- static const int VF_SIZE[6] = {1, 2, 4, 8, 4, 8};
+ /* the big-endian kinds (bytes the other way round: games ported from older consoles, Java and network formats) come
+  * after the others, so a kind's number in a saved list of found values stays the same */
+ enum { VF_U8, VF_I16, VF_I32, VF_I64, VF_F32, VF_F64, VF_I16BE, VF_I32BE, VF_F32BE, VF_NT };
+ static const char *const VF_TYPES[VF_NT] = {"u8", "i16", "i32", "i64", "f32", "f64", "i16be", "i32be", "f32be"};
+ static const char *const VF_LABELS[VF_NT] = {"Byte (0 to 255)", "Small number (2 bytes)", "Whole number (4 bytes)",
+                                              "Large number (8 bytes)", "Decimal (4 bytes)", "Decimal (8 bytes)",
+                                              "Small number (2 bytes, big-endian)", "Whole number (4 bytes, big-endian)",
+                                              "Decimal (4 bytes, big-endian)"};
+ static const int VF_SIZE[VF_NT] = {1, 2, 4, 8, 4, 8, 2, 4, 4};
+ #define VF_FLOAT(t) ((t) == VF_F32 || (t) == VF_F64 || (t) == VF_F32BE)
+ static int vf_le_of(int t) { return t == VF_I16BE ? VF_I16 : t == VF_I32BE ? VF_I32 : t == VF_F32BE ? VF_F32 : t; }
  #define VF_MAX_FILES 256
  #define VF_MAX_HITS 4000000
  #define VF_WRITE_MAX 16
@@ -6350,6 +8293,12 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
  /* the number of this type at p */
  static double vf_value(const uint8_t *p, int type) {
+     if (type >= VF_I16BE) {
+         uint8_t r[8];
+         int sz = VF_SIZE[type];
+         for (int i = 0; i < sz; i++) r[i] = p[sz - 1 - i];
+         return vf_value(r, vf_le_of(type));
+     }
      switch (type) {
      case VF_U8: return p[0];
      case VF_I16: return (double)(int16_t)(p[0] | p[1] << 8);
@@ -6361,6 +8310,12 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
  }
 
  static void vf_encode(int type, double v, uint8_t out[8]) {
+     if (type >= VF_I16BE) {
+         int sz = VF_SIZE[type];
+         vf_encode(vf_le_of(type), v, out);
+         for (int i = 0; i < sz / 2; i++) { uint8_t t = out[i]; out[i] = out[sz - 1 - i]; out[sz - 1 - i] = t; }
+         return;
+     }
      memset(out, 0, 8);
      if (type == VF_F32) { float f = (float)v; memcpy(out, &f, 4); return; }
      if (type == VF_F64) { memcpy(out, &v, 8); return; }
@@ -6442,6 +8397,50 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
  static void vf_snap_refresh(void);
 
+ /* the bytes at each place the last search left (when few enough to change): a change is written only where those
+  * bytes still are, so an edit that moved the file's bytes, or the game saving again, can't put the number elsewhere */
+ static uint8_t g_vf_seen[VF_WRITE_MAX][8];
+ static size_t g_vf_seen_n;
+ static void vf_note_hits(void) {
+     g_vf_seen_n = 0;
+     if (!g_vf.nhits || g_vf.nhits > VF_WRITE_MAX) return;
+     const size_t sz = (size_t)VF_SIZE[g_vf.type];
+     uint8_t *d = NULL;
+     size_t len = 0;
+     int cur = -1;
+     for (size_t i = 0; i < g_vf.nhits; i++) {
+         if (g_vf.hits[i].file != cur) {
+             free(d);
+             cur = g_vf.hits[i].file;
+             len = 0;
+             d = vf_load(g_vf.files[cur], &len, NULL, NULL, NULL);
+         }
+         if (!d || g_vf.hits[i].off + sz > len) { free(d); return; }
+         memcpy(g_vf_seen[i], d + g_vf.hits[i].off, sz);
+     }
+     free(d);
+     g_vf_seen_n = g_vf.nhits;
+ }
+ /* 0 when every place still holds the bytes the last search saw */
+ static int vf_hits_stale(void) {
+     if (g_vf_seen_n != g_vf.nhits) return 1;
+     const size_t sz = (size_t)VF_SIZE[g_vf.type];
+     uint8_t *d = NULL;
+     size_t len = 0;
+     int cur = -1, stale = 0;
+     for (size_t i = 0; i < g_vf.nhits && !stale; i++) {
+         if (g_vf.hits[i].file != cur) {
+             free(d);
+             cur = g_vf.hits[i].file;
+             len = 0;
+             d = vf_load(g_vf.files[cur], &len, NULL, NULL, NULL);
+         }
+         stale = !d || g_vf.hits[i].off + sz > len || memcmp(d + g_vf.hits[i].off, g_vf_seen[i], sz) != 0;
+     }
+     free(d);
+     return stale;
+ }
+
  /* places that overlap in a file can't all be the value: of each such run one is kept, the one on a multiple of the
   * number's size if there is one (where a game keeps it), else the first */
  static void vf_dedupe(void) {
@@ -6456,10 +8455,23 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          i = j;
      }
      g_vf.nhits = w;
+     vf_note_hits();
  }
 
- static int vf_search(int fresh, int type, double v, char *err, size_t err_sz) {
+ /* does the number at p match: exactly v, or between lo and hi for a range; a decimal the game rounds to 2 places */
+ static int vf_match(const uint8_t *p, int type, const uint8_t *pat, int sz, int range, double lo, double hi) {
+     if (!range) return !memcmp(p, pat, (size_t)sz);
+     double x = vf_value(p, type);
+     return x == x && x >= lo && x <= hi;
+ }
+
+ /* lo..hi: one number when lo == hi (a decimal: give or take 0.005, as a game shows it rounded) */
+ static int vf_search(int fresh, int type, double lo, double hi, char *err, size_t err_sz) {
      const char *save = g_saves[g_mounted_idx].path;
+     double v = lo;
+     if (hi < lo) hi = lo;
+     int range = hi > lo || VF_FLOAT(type);
+     if (VF_FLOAT(type) && hi == lo) { lo -= 0.005; hi += 0.005; }
      uint8_t pat[8];
      vf_encode(type, v, pat);
      int sz = VF_SIZE[type];
@@ -6469,13 +8481,14 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          g_vf.type = type;
          vf_walk("", g_vf.files, &g_vf.nfiles);
          g_vf.hits = malloc(sizeof(vf_hit) * 65536);
+         if (!g_vf.hits) { snprintf(err, err_sz, "out_of_memory"); return -1; }
          size_t cap = 65536;
          for (int f = 0; f < g_vf.nfiles; f++) {
              size_t len;
              uint8_t *d = vf_load(g_vf.files[f], &len, NULL, NULL, NULL);
              if (!d) continue;
              for (size_t o = 0; o + (size_t)sz <= len && g_vf.nhits < VF_MAX_HITS; o++) {
-                 if (memcmp(d + o, pat, (size_t)sz)) continue;
+                 if (!vf_match(d + o, type, pat, sz, range, lo, hi)) continue;
                  if (g_vf.nhits == cap) {
                      vf_hit *nh = realloc(g_vf.hits, sizeof(vf_hit) * cap * 2);
                      if (!nh) break;
@@ -6498,7 +8511,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  cur = g_vf.hits[i].file;
                  d = vf_load(g_vf.files[cur], &len, NULL, NULL, NULL);
              }
-             if (d && g_vf.hits[i].off + (size_t)sz <= len && !memcmp(d + g_vf.hits[i].off, pat, (size_t)sz)) g_vf.hits[w++] = g_vf.hits[i];
+             if (d && g_vf.hits[i].off + (size_t)sz <= len && vf_match(d + g_vf.hits[i].off, type, pat, sz, range, lo, hi)) g_vf.hits[w++] = g_vf.hits[i];
          }
          free(d);
          g_vf.nhits = w;
@@ -6557,7 +8570,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          while (!g_vf.all && i < g_vf.nhits && g_vf.hits[i].file < f) i++;
          if (!g_vf.snap[f]) continue;
          if (!g_vf.all && (i >= g_vf.nhits || g_vf.hits[i].file != f)) continue;
-         size_t len;
+         size_t len = 0;
          uint8_t *cur = vf_load(g_vf.files[f], &len, NULL, NULL, NULL);
          const uint8_t *was = g_vf.snap[f];
          size_t m = len < g_vf.snap_len[f] ? len : g_vf.snap_len[f];
@@ -6593,67 +8606,97 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      return 0;
  }
 
- static int vf_write(double v, char *err, size_t err_sz) {
-     if (!g_vf.nhits) { snprintf(err, err_sz, "bad_request: the last search found nothing to change"); return -1; }
-     if (g_vf.nhits > VF_WRITE_MAX) { snprintf(err, err_sz, "bad_request: search until %d places or fewer are left", VF_WRITE_MAX); return -1; }
+ /* writes v as a number of this type at each place (hits sorted by file), a backup of each file first, a checksum the
+  * file keeps over itself made again, a packed file packed again */
+ static int vf_write_at(int type, double v, char files[][256], const vf_hit *hits, size_t nhits, char *err, size_t err_sz) {
      {
          /* the number has to fit its kind, or other bytes would change with it */
-         static const double LO[6] = {0, -32768, -2147483648.0, -9007199254740992.0, -3.4e38, -1.7e308};
-         static const double HI[6] = {255, 65535, 4294967295.0, 9007199254740992.0, 3.4e38, 1.7e308};
-         if (v != v || v < LO[g_vf.type] || v > HI[g_vf.type] || (g_vf.type < VF_F32 && v != (double)(long long)v)) {
-             snprintf(err, err_sz, "bad_value: %.6g doesn't fit a %s", v, VF_LABELS[g_vf.type]);
+         static const double LO[VF_NT] = {0, -32768, -2147483648.0, -9007199254740992.0, -3.4e38, -1.7e308, -32768, -2147483648.0, -3.4e38};
+         static const double HI[VF_NT] = {255, 65535, 4294967295.0, 9007199254740992.0, 3.4e38, 1.7e308, 65535, 4294967295.0, 3.4e38};
+         if (v != v || v < LO[type] || v > HI[type] || (!VF_FLOAT(type) && v != (double)(long long)v)) {
+             snprintf(err, err_sz, "bad_value: %.6g doesn't fit a %s", v, VF_LABELS[type]);
              return -1;
          }
      }
      uint8_t pat[8];
-     vf_encode(g_vf.type, v, pat);
-     int sz = VF_SIZE[g_vf.type];
-     for (size_t i = 0; i < g_vf.nhits;) {
-         int f = g_vf.hits[i].file;
-         char path[MAX_PATH_LEN];
-         snprintf(path, sizeof(path), "%s/%s", g_mount_point, g_vf.files[f]);
-         size_t len, orig_len = 0;
-         uint8_t *orig = NULL;
-         int packed = 0;
-         uint8_t *d = vf_load(g_vf.files[f], &len, &orig, &orig_len, &packed);
-         if (!d || !orig) { free(d); free(orig); snprintf(err, err_sz, "Couldn't read %s", g_vf.files[f]); return -1; }
-         char bname[300];
-         snprintf(bname, sizeof(bname), "%s-%s", g_saves[g_mounted_idx].save_name, g_vf.files[f]);
-         for (char *c = bname; *c; c++) if (*c == '/') *c = '_';
-         game_backup(g_saves[g_mounted_idx].title_id, bname, orig, orig_len);
-         /* a checksum the file keeps over itself: found on the original, made again after the change */
-         uv_csum cs;
-         int has_cs = uv_checksum_find(d, len, &cs);
-         for (; i < g_vf.nhits && g_vf.hits[i].file == f; i++)
-             if (g_vf.hits[i].off + (size_t)sz <= len) memcpy(d + g_vf.hits[i].off, pat, (size_t)sz);
-         if (has_cs) {
-             char nm[48];
-             uv_checksum_fix(d, len, &cs);
-             logprintf("[Flan Saves] value finder: %s made again in %s\n", uv_checksum_name(&cs, nm, sizeof nm), g_vf.files[f]);
+     vf_encode(type, v, pat);
+     int sz = VF_SIZE[type];
+     /* every file changed in memory first, then written; a write that fails puts back the files written before it */
+     enum { VFW_MAX = 16 };
+     struct { int f, packed, has_cs; uint8_t *d, *orig, *out; size_t len, orig_len, out_len; uv_csum cs; } w[VFW_MAX];
+     int nw = 0, rc = 0;
+     memset(w, 0, sizeof w);
+     for (size_t i = 0; i < nhits && rc == 0; i++) {
+         int f = hits[i].file, k = 0;
+         while (k < nw && w[k].f != f) k++;
+         if (k == nw) {
+             if (nw == VFW_MAX) { snprintf(err, err_sz, "Too many files to change at once"); rc = -1; break; }
+             w[k].f = f;
+             w[k].d = vf_load(files[f], &w[k].len, &w[k].orig, &w[k].orig_len, &w[k].packed);
+             nw++;
+             if (!w[k].d || !w[k].orig) { snprintf(err, err_sz, "Couldn't read %s", files[f]); rc = -1; break; }
+             /* a checksum the file keeps over itself: found on the original, made again after the change */
+             w[k].has_cs = uv_checksum_find(w[k].d, w[k].len, &w[k].cs);
          }
-         int rc;
-         if (packed) {
-             /* packed again the way the game keeps it, and read back to check */
-             rd_file of = {g_vf.files[f], orig, orig_len};
-             uint8_t *out = NULL;
-             size_t out_len = 0;
-             rc = uv_rewrap_file(&of, d, len, &out, &out_len);
-             if (rc == 0) rc = game_write_checked(path, out, out_len, orig, orig_len);
-             else logprintf("[Flan Saves] value finder: %s couldn't be packed again; left as it was\n", g_vf.files[f]);
-             free(out);
-         } else rc = game_write_checked(path, d, len, orig, orig_len);
-         free(orig);
-         free(d);
-         if (rc < 0) { snprintf(err, err_sz, "Couldn't write %s", g_vf.files[f]); return -1; }
+         if (hits[i].off + (size_t)sz > w[k].len) { snprintf(err, err_sz, "stale_value: %s is shorter than it was. Search again.", files[f]); rc = -1; break; }
+         memcpy(w[k].d + hits[i].off, pat, (size_t)sz);
+     }
+     for (int k = 0; k < nw && rc == 0; k++) {
+         if (w[k].has_cs) {
+             char nm[48];
+             uv_checksum_fix(w[k].d, w[k].len, &w[k].cs);
+             logprintf("[Flan Saves] value finder: %s made again in %s\n", uv_checksum_name(&w[k].cs, nm, sizeof nm), files[w[k].f]);
+         }
+         if (w[k].packed) {
+             /* packed again the way the game keeps it */
+             rd_file of = {files[w[k].f], w[k].orig, w[k].orig_len};
+             if (uv_rewrap_file(&of, w[k].d, w[k].len, &w[k].out, &w[k].out_len) != 0) {
+                 logprintf("[Flan Saves] value finder: %s couldn't be packed again; left as it was\n", files[w[k].f]);
+                 snprintf(err, err_sz, "Couldn't write %s", files[w[k].f]);
+                 rc = -1;
+             }
+         }
+     }
+     int written = 0;
+     for (int k = 0; k < nw && rc == 0; k++, written++) {
+         char path[MAX_PATH_LEN];
+         snprintf(path, sizeof(path), "%s/%s", g_mount_point, files[w[k].f]);
+         game_backup(g_saves[g_mounted_idx].title_id, g_saves[g_mounted_idx].save_name, files[w[k].f], w[k].orig, w[k].orig_len);
+         const uint8_t *data = w[k].packed ? w[k].out : w[k].d;
+         size_t dlen = w[k].packed ? w[k].out_len : w[k].len;
+         if (game_write_checked(path, data, dlen, w[k].orig, w[k].orig_len) < 0) {
+             for (int q = 0; q < k; q++) {
+                 char pp[MAX_PATH_LEN];
+                 snprintf(pp, sizeof(pp), "%s/%s", g_mount_point, files[w[q].f]);
+                 game_write_file(pp, w[q].orig, w[q].orig_len);
+             }
+             snprintf(err, err_sz, written ? "Couldn't write %s. The save is as it was." : "Couldn't write %s", files[w[k].f]);
+             rc = -1;
+         }
+     }
+     for (int k = 0; k < nw; k++) { free(w[k].d); free(w[k].orig); free(w[k].out); }
+     if (rc < 0) return -1;
+     logprintf("[Flan Saves] value finder: %zu place(s) written\n", nhits);
+     return 0;
+ }
+
+ static int vf_write(double v, char *err, size_t err_sz) {
+     if (!g_vf.nhits) { snprintf(err, err_sz, "bad_request: the last search found nothing to change"); return -1; }
+     if (g_vf.nhits > VF_WRITE_MAX) { snprintf(err, err_sz, "bad_request: search until %d places or fewer are left", VF_WRITE_MAX); return -1; }
+     if (vf_hits_stale()) { snprintf(err, err_sz, "stale_value: the save changed since the last search. Search again, then change it."); return -1; }
+     if (vf_write_at(g_vf.type, v, g_vf.files, g_vf.hits, g_vf.nhits, err, err_sz) < 0) return -1;
+     {
+         uint8_t pat[8];
+         vf_encode(g_vf.type, v, pat);
+         for (size_t i = 0; i < g_vf.nhits && i < VF_WRITE_MAX; i++) memcpy(g_vf_seen[i], pat, (size_t)VF_SIZE[g_vf.type]);
      }
      g_vf.last = v;
-     logprintf("[Flan Saves] value finder: %zu place(s) written\n", g_vf.nhits);
      vf_snap_refresh();
      return 0;
  }
 
  static void vf_num(gj_buf *o, double v, int type) {
-     if (type >= VF_F32) gj_buf_printf(o, "%.6g", v);
+     if (VF_FLOAT(type)) gj_buf_printf(o, "%.6g", v);
      else gj_buf_printf(o, "%lld", (long long)v);
  }
 
@@ -6665,6 +8708,1173 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      int ok = rb && rl == len && !memcmp(rb, data, len);
      free(rb);
      if (!ok) { if (orig) game_write_file(path, orig, orig_len); logprintf("[Flan Saves] write of %s didn't read back; the original was put back\n", path); return -1; }
+     return 0;
+ }
+
+ /* ── Trash and replaced saves ─────────────────────────────────────────────────────────────────────────────────────────
+  * A deleted save on the console goes to /data/flan-saves/trash/<time>_<user>_<title>_<save>/ first: its image (and a PS4
+  * save's key file), its icon, its row of the user's savedata.db and info.txt. Put Back writes them where they were. A
+  * save an install replaced is in /data/flan-saves/replaced/<user>/<title>/sdimg_<save>.<time> (with .row, the database
+  * row, from now on); Bring Back swaps it with the save there now. Trash keeps 30 days and at most 40 saves. */
+ #define TRASH_DIR "/data/flan-saves/trash"
+ #define TRASH_DAYS 30
+ #define TRASH_MAX 40
+
+ static int tr_safe_name(const char *n) {
+     if (!n[0] || n[0] == '.' || strlen(n) > 200) return 0;
+     for (const char *c = n; *c; c++) if (*c == '/' || *c == '\\' || (unsigned char)*c < 0x20) return 0;
+     return 1;
+ }
+ static void tr_db_path(char *out, size_t cap, const char *uid, int ps4) {
+     snprintf(out, cap, "/system_data/%s/%s/db/user/savedata.db", ps4 ? "savedata" : "savedata_prospero", uid);
+ }
+ /* the save's database row: line 1 its column names, line 2 their values as SQL literals (quote()) */
+ static int db_row_save(const char *uid, int ps4, const char *title, const char *dir, const char *out_path) {
+     char dbp[MAX_PATH_LEN];
+     tr_db_path(dbp, sizeof dbp, uid, ps4);
+     sqlite3 *db = NULL;
+     if (sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) { if (db) sqlite3_close(db); return -1; }
+     char cols[2048] = "", sel[4096] = "SELECT ";
+     size_t cl = 0, sl = strlen(sel);
+     sqlite3_stmt *st = NULL;
+     int ncol = 0;
+     if (sqlite3_prepare_v2(db, "PRAGMA table_info(savedata)", -1, &st, NULL) == SQLITE_OK) {
+         while (sqlite3_step(st) == SQLITE_ROW) {
+             const char *c = (const char *)sqlite3_column_text(st, 1);
+             if (!c || !strcmp(c, "id") || strchr(c, '"') || cl + strlen(c) + 4 >= sizeof cols || sl + 2 * strlen(c) + 24 >= sizeof sel) continue;
+             cl += (size_t)snprintf(cols + cl, sizeof cols - cl, "%s\"%s\"", ncol ? "," : "", c);
+             sl += (size_t)snprintf(sel + sl, sizeof sel - sl, "%squote(\"%s\")", ncol ? "||','||" : "", c);
+             ncol++;
+         }
+     }
+     if (st) sqlite3_finalize(st);
+     st = NULL;
+     int rc = -1;
+     if (ncol && sl + 60 < sizeof sel) {
+         snprintf(sel + sl, sizeof sel - sl, " FROM savedata WHERE title_id=?1 AND dir_name=?2 LIMIT 1");
+         if (sqlite3_prepare_v2(db, sel, -1, &st, NULL) == SQLITE_OK) {
+             sqlite3_bind_text(st, 1, title, -1, SQLITE_STATIC);
+             sqlite3_bind_text(st, 2, dir, -1, SQLITE_STATIC);
+             if (sqlite3_step(st) == SQLITE_ROW) {
+                 const char *vals = (const char *)sqlite3_column_text(st, 0);
+                 int fd = vals ? open(out_path, O_CREAT | O_WRONLY | O_TRUNC, 0666) : -1;
+                 if (fd >= 0) {
+                     int ok = write(fd, cols, strlen(cols)) == (ssize_t)strlen(cols) && write(fd, "\n", 1) == 1 &&
+                              write(fd, vals, strlen(vals)) == (ssize_t)strlen(vals) && write(fd, "\n", 1) == 1;
+                     close(fd);
+                     rc = ok ? 0 : -1;
+                     if (!ok) unlink(out_path);
+                 }
+             }
+         }
+         if (st) sqlite3_finalize(st);
+     }
+     sqlite3_close(db);
+     return rc;
+ }
+ /* the row db_row_save kept, back in place of the save's row (made when missing). 0 = done. */
+ static int db_row_put(const char *uid, int ps4, const char *title, const char *dir, const char *row_path) {
+     size_t len = 0;
+     uint8_t *txt = game_read_file(row_path, &len);
+     if (!txt) return -1;
+     txt[len] = 0;
+     char *nl = strchr((char *)txt, '\n');
+     if (!nl) { free(txt); return -1; }
+     *nl = 0;
+     char *vals = nl + 1, *end = strrchr(vals, '\n');
+     if (end) *end = 0;
+     char dbp[MAX_PATH_LEN], dbdir[MAX_PATH_LEN];
+     tr_db_path(dbp, sizeof dbp, uid, ps4);
+     snprintf(dbdir, sizeof dbdir, "%s", dbp);
+     char *sl = strrchr(dbdir, '/');
+     if (sl) { *sl = 0; recursive_mkdir(dbdir); }
+     /* the kept row names this save (a row file swapped from another save would put a second entry in) */
+     {
+         char q1[64], q2[520];
+         size_t ql = 0;
+         snprintf(q1, sizeof q1, "'%s'", title);
+         q2[ql++] = '\'';
+         for (const char *c = dir; *c && ql + 4 < sizeof q2; c++) { if (*c == '\'') q2[ql++] = '\''; q2[ql++] = *c; }   /* quote() doubles a ' */
+         q2[ql++] = '\'';
+         q2[ql] = 0;
+         if (!strstr(vals, q1) || !strstr(vals, q2)) { logprintf("[Flan Saves] put back: the kept row isn't %s/%s's\n", title, dir); free(txt); return -1; }
+     }
+     sqlite3 *db = NULL;
+     if (savedata_db_open(dbp, &db) != SQLITE_OK) { if (db) sqlite3_close(db); free(txt); return -1; }
+     sqlite3_busy_timeout(db, 2000);
+     size_t need = strlen((char *)txt) + strlen(vals) + 64;
+     char *ins = malloc(need);
+     int rc = -1;
+     if (ins) {
+         snprintf(ins, need, "INSERT INTO savedata(%s) VALUES(%s)", (char *)txt, vals);
+         sqlite3_stmt *del = NULL;
+         sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+         int ok = sqlite3_prepare_v2(db, "DELETE FROM savedata WHERE title_id=?1 AND dir_name=?2", -1, &del, NULL) == SQLITE_OK;
+         if (ok) {
+             sqlite3_bind_text(del, 1, title, -1, SQLITE_STATIC);
+             sqlite3_bind_text(del, 2, dir, -1, SQLITE_STATIC);
+             ok = sqlite3_step(del) == SQLITE_DONE;
+         }
+         if (del) sqlite3_finalize(del);
+         char *em = NULL;
+         if (ok) {
+             /* the kept row is one INSERT: anything after it in the file is not run */
+             sqlite3_stmt *is = NULL;
+             const char *tail = NULL;
+             ok = sqlite3_prepare_v2(db, ins, -1, &is, &tail) == SQLITE_OK && is;
+             while (ok && tail && (*tail == ' ' || *tail == '\n' || *tail == '\r' || *tail == '\t' || *tail == ';')) tail++;
+             if (ok && tail && *tail) ok = 0;
+             if (ok) ok = sqlite3_step(is) == SQLITE_DONE;
+             if (!ok) em = sqlite3_mprintf("%s", sqlite3_errmsg(db));
+             if (is) sqlite3_finalize(is);
+         }
+         if (em) { logprintf("[Flan Saves] put back: database row: %s\n", em); sqlite3_free(em); }
+         sqlite3_exec(db, ok ? "COMMIT" : "ROLLBACK", NULL, NULL, NULL);
+         rc = ok ? 0 : -1;
+         free(ins);
+     }
+     sqlite3_close(db);
+     free(txt);
+     return rc;
+ }
+ static int db_row_exists(const char *uid, int ps4, const char *title, const char *dir) {
+     char dbp[MAX_PATH_LEN];
+     tr_db_path(dbp, sizeof dbp, uid, ps4);
+     sqlite3 *db = NULL;
+     int have = 0;
+     if (sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+         sqlite3_stmt *st = NULL;
+         if (sqlite3_prepare_v2(db, "SELECT 1 FROM savedata WHERE title_id=?1 AND dir_name=?2 LIMIT 1", -1, &st, NULL) == SQLITE_OK) {
+             sqlite3_bind_text(st, 1, title, -1, SQLITE_STATIC);
+             sqlite3_bind_text(st, 2, dir, -1, SQLITE_STATIC);
+             have = sqlite3_step(st) == SQLITE_ROW;
+         }
+         if (st) sqlite3_finalize(st);
+     }
+     if (db) sqlite3_close(db);
+     return have;
+ }
+ static void tr_icon_path(char *out, size_t cap, const char *uid, const char *title, const char *dir) {
+     snprintf(out, cap, "/user/home/%s/savedata_prospero_meta/user/%s/%s_icon0.png", uid, title, dir);
+ }
+
+ typedef struct { char uid[16], title[32], dir[200], path[MAX_PATH_LEN]; int ps4; long t; } trash_info;
+ static int trash_read_info(const char *entry, trash_info *ti) {
+     char p[MAX_PATH_LEN];
+     memset(ti, 0, sizeof *ti);
+     snprintf(p, sizeof p, "%s/info.txt", entry);
+     size_t len = 0;
+     uint8_t *txt = game_read_file(p, &len);
+     if (!txt) return -1;
+     txt[len] = 0;
+     for (char *line = (char *)txt, *next; line && *line; line = next) {
+         next = strchr(line, '\n');
+         if (next) *next++ = 0;
+         if (!strncmp(line, "uid=", 4)) snprintf(ti->uid, sizeof ti->uid, "%s", line + 4);
+         else if (!strncmp(line, "title=", 6)) snprintf(ti->title, sizeof ti->title, "%s", line + 6);
+         else if (!strncmp(line, "dir=", 4)) snprintf(ti->dir, sizeof ti->dir, "%s", line + 4);
+         else if (!strncmp(line, "ps4=", 4)) ti->ps4 = atoi(line + 4);
+         else if (!strncmp(line, "path=", 5)) snprintf(ti->path, sizeof ti->path, "%s", line + 5);
+         else if (!strncmp(line, "time=", 5)) ti->t = atol(line + 5);
+     }
+     free(txt);
+     /* the path must be that user's save of that title and name */
+     char want[MAX_PATH_LEN];
+     snprintf(want, sizeof want, "/user/home/%s/%s/%s/sdimg_%s", ti->uid, ti->ps4 ? "savedata" : "savedata_prospero", ti->title, ti->dir);
+     if (!ti->uid[0] || strlen(ti->title) != 9 || !is_title_id_text(ti->title) || !tr_safe_name(ti->dir) || !tr_safe_name(ti->uid) || strcmp(want, ti->path)) return -1;
+     return 0;
+ }
+
+ /* the oldest trashed saves beyond TRASH_MAX, and every one older than TRASH_DAYS, deleted; keep (an entry's name, or
+  * NULL) is never deleted: the one just made */
+ static long tr_entry_time(const char *name) { return atol(name); }
+ static int tr_newer_first(const void *a, const void *b) {
+     const char *x = *(const char *const *)a, *y = *(const char *const *)b;
+     long tx = tr_entry_time(x), ty = tr_entry_time(y);
+     if (tx != ty) return tx > ty ? -1 : 1;
+     return strcmp(y, x);
+ }
+ static void trash_prune(const char *keep) {
+     DIR *d = opendir(TRASH_DIR);
+     if (!d) return;
+     char **names = NULL;
+     size_t n = 0, cap = 0;
+     struct dirent *e;
+     while ((e = readdir(d))) {
+         if (e->d_name[0] == '.') continue;
+         if (n == cap) {
+             size_t nc = cap ? cap * 2 : 64;
+             char **nn = realloc(names, nc * sizeof *nn);
+             if (!nn) break;
+             names = nn;
+             cap = nc;
+         }
+         if (!(names[n] = strdup(e->d_name))) break;
+         n++;
+     }
+     closedir(d);
+     if (n > 1) qsort(names, n, sizeof *names, tr_newer_first);
+     /* a time before 2024 is a console clock that wasn't set: those aren't aged, and nothing is while the clock is wrong.
+      * Saves trashed in the last day stay past the 40 (deleting all of a game's saves keeps every one of them). */
+     long now = (long)time(NULL);
+     const long sane = 1704067200L;
+     for (size_t i = 0; i < n; i++) {
+         long t = tr_entry_time(names[i]);
+         int recent = t >= sane && now >= t && now - t < 86400;
+         int aged = now >= sane && t >= sane && now - t >= (long)TRASH_DAYS * 86400;
+         int is_keep = keep && !strcmp(keep, names[i]);
+         if (is_keep || ((i < TRASH_MAX || recent) && !aged)) continue;
+         char p[MAX_PATH_LEN];
+         snprintf(p, sizeof p, "%s/%s", TRASH_DIR, names[i]);
+         delete_recursive(p);
+         rmdir(p);
+         logprintf("[Flan Saves] trash: removed an old save (%s)\n", aged ? "older than 30 days" : "more than 40");
+     }
+     for (size_t i = 0; i < n; i++) free(names[i]);
+     free(names);
+ }
+
+ /* the save at s into the Trash before it is deleted. 0 = kept. */
+ static int trash_keep(const save_entry_t *s, char *made, size_t made_sz, char *err, size_t err_sz) {
+     if (strncmp(s->save_name, "sdimg_", 6) || !s->user_id[0]) { snprintf(err, err_sz, "This save can't be kept in the Trash."); return -1; }
+     const char *dir = s->save_name + 6;
+     char entry[MAX_PATH_LEN], p[MAX_PATH_LEN], src[MAX_PATH_LEN];
+     mkdir("/data/flan-saves", 0777);
+     mkdir(TRASH_DIR, 0777);
+     snprintf(entry, sizeof entry, "%s/%ld_%s_%s_%s", TRASH_DIR, (long)time(NULL), s->user_id, s->title_id, dir);
+     for (char *c = entry + strlen(TRASH_DIR) + 1; *c; c++) if (*c == '/' || *c == '\\') *c = '_';
+     if (mkdir(entry, 0777) != 0 && errno != EEXIST) { snprintf(err, err_sz, "Couldn't make a folder in the Trash."); return -1; }
+     snprintf(p, sizeof p, "%s/%s", entry, s->save_name);
+     int ok = copy_file(s->path, p) == 0;
+     if (ok && s->is_ps4) {
+         /* the PS4 save's key file next to its image */
+         snprintf(src, sizeof src, "%s", s->path);
+         char *sl = strrchr(src, '/');
+         if (sl) snprintf(sl + 1, sizeof src - (size_t)(sl + 1 - src), "%s.bin", dir);
+         snprintf(p, sizeof p, "%s/%s.bin", entry, dir);
+         ok = copy_file(src, p) == 0;
+     }
+     if (!ok) {
+         delete_recursive(entry);
+         rmdir(entry);
+         snprintf(err, err_sz, "Couldn't keep a copy in the Trash (is /data full?), so nothing was deleted.");
+         return -1;
+     }
+     tr_icon_path(src, sizeof src, s->user_id, s->title_id, dir);
+     snprintf(p, sizeof p, "%s/icon0.png", entry);
+     copy_file(src, p);
+     snprintf(p, sizeof p, "%s/row", entry);
+     if (db_row_save(s->user_id, s->is_ps4, s->title_id, dir, p) < 0) logprintf("[Flan Saves] trash: no database row for %s/%s\n", s->title_id, dir);
+     snprintf(p, sizeof p, "%s/info.txt", entry);
+     FILE *f = fopen(p, "w");
+     int info_ok = f && fprintf(f, "uid=%s\ntitle=%s\ndir=%s\nps4=%d\npath=%s\ntime=%ld\n", s->user_id, s->title_id, dir, s->is_ps4, s->path, (long)time(NULL)) > 0;
+     if (f && fclose(f) != 0) info_ok = 0;
+     trash_info chk;
+     if (!info_ok || trash_read_info(entry, &chk) < 0) {
+         /* without it the Trash can't list or put back the save: nothing is deleted */
+         delete_recursive(entry);
+         rmdir(entry);
+         snprintf(err, err_sz, "Couldn't keep a copy in the Trash (is /data full?), so nothing was deleted.");
+         return -1;
+     }
+     logprintf("[Flan Saves] trash: kept %s/%s\n", s->title_id, s->save_name);
+     if (made) snprintf(made, made_sz, "%s", entry);
+     trash_prune(entry + strlen(TRASH_DIR) + 1);
+     return 0;
+ }
+
+ /* the save at path (a user's save on the console) into replaced/, with its database row. 0 = kept or nothing there. */
+ static int keep_replaced(const char *uid, int ps4, const char *title, const char *dir, const char *path) {
+     struct stat st;
+     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+     char bdir[MAX_PATH_LEN], bdst[MAX_PATH_LEN], row[MAX_PATH_LEN + 8];
+     snprintf(bdir, sizeof bdir, "/data/flan-saves/replaced/%s/%s", uid, title);
+     recursive_mkdir(bdir);
+     snprintf(bdst, sizeof bdst, "%s/sdimg_%s.%ld", bdir, dir, (long)time(NULL));
+     if (copy_file(path, bdst) < 0) { unlink(bdst); return -1; }
+     snprintf(row, sizeof row, "%s.row", bdst);
+     db_row_save(uid, ps4, title, dir, row);
+     logprintf("[Flan Saves] kept the replaced save at %s\n", bdst);
+     char bprefix[300];
+     snprintf(bprefix, sizeof bprefix, "sdimg_%s.", dir);
+     prune_backups(bdir, bprefix, "", 5);
+     prune_backups(bdir, bprefix, ".row", 5);
+     return 0;
+ }
+
+ /* puts a kept image (and key, icon, database row) at the user's save path. 0 = done; err says why not. 1 = back, with
+ * a warning in err; 2 = back, but its database row couldn't be written, so the caller keeps what it put back. */
+ static int put_back_image(const char *img, const char *key, const char *icon, const char *row, const char *uid, int ps4,
+                           const char *title, const char *dir, char *err, size_t err_sz) {
+     char dst[MAX_PATH_LEN], sd[MAX_PATH_LEN];
+     snprintf(sd, sizeof sd, "/user/home/%s/%s/%s", uid, ps4 ? "savedata" : "savedata_prospero", title);
+     snprintf(dst, sizeof dst, "%s/sdimg_%s", sd, dir);
+     if (save_title_running(title)) { snprintf(err, err_sz, "The game is running. Close it first, then try again."); return -1; }
+     {
+         /* a PS4 save there now: a replaced copy keeps only the image, and the image can't be opened without its key
+          * file, so that save is deleted first (to the Trash, which keeps both) */
+         struct stat pst;
+         if (ps4 && stat(dst, &pst) == 0) {
+             snprintf(err, err_sz, "A save with this name is on the console now. Delete it first (it goes to the Trash), then put this one back.");
+             return -1;
+         }
+     }
+     if (g_mounted && unmount_save() != 0) { snprintf(err, err_sz, "Couldn't close the open save."); return -1; }
+     pid_t rpid = getpid();
+     kernel_set_ucred_uid(rpid, 0);
+     kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
+     if (keep_replaced(uid, ps4, title, dir, dst) < 0) {
+         snprintf(err, err_sz, "Couldn't keep the save that's there now, so nothing was changed.");
+         return -1;
+     }
+     recursive_mkdir(sd);
+     /* a PS4 save's key file is written with its image: the one there now is set aside until the image is in place,
+      * and put back when it can't be (an image with another save's key can't be opened) */
+     char kd[MAX_PATH_LEN] = "", kold[MAX_PATH_LEN + 16] = "";
+     if (ps4 && key) {
+         struct stat kst;
+         snprintf(kd, sizeof kd, "%s/%s.bin", sd, dir);
+         if (stat(kd, &kst) == 0) {
+             snprintf(kold, sizeof kold, "%s.flan-old", kd);
+             if (copy_file(kd, kold) < 0) { unlink(kold); snprintf(err, err_sz, "Couldn't keep the save's key file, so nothing was changed."); return -1; }
+         }
+         if (replace_file(key, kd) < 0) { if (kold[0]) unlink(kold); snprintf(err, err_sz, "Couldn't write the save's key file."); return -1; }
+         chmod(kd, 0644);
+     }
+     if (replace_file(img, dst) < 0) {
+         if (kold[0] && replace_file(kold, kd) < 0) logprintf("[Flan Saves] put back: the old key file is kept as %s\n", kold);
+         else if (kold[0]) unlink(kold);
+         snprintf(err, err_sz, "Couldn't write the save (is the console's storage full?).");
+         return -1;
+     }
+     if (kold[0]) unlink(kold);
+     chmod(dst, 0644);
+     if (icon) {
+         char id[MAX_PATH_LEN], ip[MAX_PATH_LEN];
+         snprintf(id, sizeof id, "/user/home/%s/savedata_prospero_meta/user/%s", uid, title);
+         recursive_mkdir(id);
+         tr_icon_path(ip, sizeof ip, uid, title, dir);
+         copy_file(icon, ip);
+     }
+     struct stat st;
+     if (row && stat(row, &st) == 0) {
+         if (db_row_put(uid, ps4, title, dir, row) < 0) { snprintf(err, err_sz, "The save is back, but its entry in the system's list couldn't be written. Its copy is kept, so Put Back can be tried again."); return 2; }
+     } else if (!db_row_exists(uid, ps4, title, dir)) {
+         snprintf(err, err_sz, "The save is back, but it has no entry in the system's list.");
+         return 1;
+     }
+     logprintf("[Flan Saves] put back %s/%s for a user\n", title, dir);
+     return 0;
+ }
+
+ /* the Trash as JSON */
+ static void trash_json(gj_buf *out) {
+     trash_prune(NULL);
+     gj_buf_puts(out, "{\"items\":[");
+     /* newest first (the names start with the time): the app shows the first ones */
+     static char names[256][224];
+     int nn = 0;
+     DIR *d = opendir(TRASH_DIR);
+     struct dirent *de;
+     while (d && (de = readdir(d)) && nn < 256)
+         if (de->d_name[0] != '.' && tr_safe_name(de->d_name) && strlen(de->d_name) < sizeof names[0]) snprintf(names[nn++], sizeof names[0], "%s", de->d_name);
+     if (d) closedir(d);
+     for (int i = 1; i < nn; i++)
+         for (int j = i; j > 0 && (atol(names[j]) > atol(names[j - 1]) || (atol(names[j]) == atol(names[j - 1]) && strcmp(names[j], names[j - 1]) > 0)); j--) {
+             char t[224];
+             memcpy(t, names[j], sizeof t); memcpy(names[j], names[j - 1], sizeof t); memcpy(names[j - 1], t, sizeof t);
+         }
+     int n = 0;
+     for (int ni = 0; ni < nn; ni++) {
+         char entry[MAX_PATH_LEN], img[MAX_PATH_LEN], esc[600], tn[300];
+         snprintf(entry, sizeof entry, "%s/%s", TRASH_DIR, names[ni]);
+         trash_info ti;
+         if (trash_read_info(entry, &ti) < 0) continue;
+         snprintf(img, sizeof img, "%s/sdimg_%s", entry, ti.dir);
+         struct stat st;
+         if (stat(img, &st) != 0) continue;
+         const char *name = title_name_for(ti.title);
+         json_escape(name ? name : ti.title, tn, sizeof tn);
+         json_escape(ti.dir, esc, sizeof esc);
+         char eid[500], euid[40];
+         json_escape(names[ni], eid, sizeof eid);
+         json_escape(ti.uid, euid, sizeof euid);
+         gj_buf_printf(out, "%s{\"id\":\"%s\",\"title_id\":\"%s\",\"title_name\":\"%s\",\"save\":\"%s\",\"uid\":\"%s\",\"ps4\":%s,\"time\":%ld,\"size\":%lld}",
+                       n++ ? "," : "", eid, ti.title, tn, esc, euid, ti.ps4 ? "true" : "false", ti.t, (long long)st.st_size);
+     }
+     gj_buf_puts(out, "]}");
+ }
+ /* the replaced saves (PS5 images: a PS4 save's key file wasn't kept with them) as JSON */
+ static void replaced_json(gj_buf *out) {
+     gj_buf_puts(out, "{\"items\":[");
+     int n = 0;
+     /* gathered, then written newest first: the app shows the first ones */
+     typedef struct { long when; char *js; } rp_item;
+     rp_item *items = calloc(200, sizeof *items);
+     if (!items) { gj_buf_puts(out, "]}"); return; }
+     DIR *ud = opendir("/data/flan-saves/replaced");
+     struct dirent *u;
+     while (ud && (u = readdir(ud)) && n < 200) {
+         if (u->d_name[0] == '.' || !tr_safe_name(u->d_name)) continue;
+         char up[MAX_PATH_LEN];
+         snprintf(up, sizeof up, "/data/flan-saves/replaced/%s", u->d_name);
+         DIR *td = opendir(up);
+         struct dirent *t;
+         while (td && (t = readdir(td)) && n < 200) {
+             if (!is_title_id_text(t->d_name) || strlen(t->d_name) != 9) continue;
+             char tp[MAX_PATH_LEN];
+             snprintf(tp, sizeof tp, "%s/%s", up, t->d_name);
+             DIR *fd = opendir(tp);
+             struct dirent *f;
+             while (fd && (f = readdir(fd)) && n < 200) {
+                 const char *nm = f->d_name, *dot = strrchr(nm, '.');
+                 if (strncmp(nm, "sdimg_", 6) || !dot || dot == nm + 6) continue;
+                 char *endp = NULL;
+                 long when = strtol(dot + 1, &endp, 10);
+                 if (!endp || *endp || when <= 0) continue;     /* .row files and others */
+                 char fp[MAX_PATH_LEN];
+                 snprintf(fp, sizeof fp, "%s/%s", tp, nm);
+                 int hfd = open(fp, O_RDONLY);
+                 uint8_t h = 0;
+                 if (hfd >= 0) { if (pread(hfd, &h, 1, 0) != 1) h = 0; close(hfd); }
+                 if (h != 0x02) continue;
+                 struct stat st;
+                 if (stat(fp, &st) != 0) continue;
+                 char dir[200], esc[600], tn[300], id[MAX_PATH_LEN];
+                 snprintf(dir, sizeof dir, "%.*s", (int)(dot - nm - 6), nm + 6);
+                 snprintf(id, sizeof id, "%s/%s/%s", u->d_name, t->d_name, nm);
+                 const char *name = title_name_for(t->d_name);
+                 json_escape(name ? name : t->d_name, tn, sizeof tn);
+                 json_escape(dir, esc, sizeof esc);
+                 char eid[2 * MAX_PATH_LEN];
+                 json_escape(id, eid, sizeof eid);
+                 size_t jl = strlen(eid) + strlen(tn) + strlen(esc) + strlen(u->d_name) + 160;
+                 char *js = malloc(jl);
+                 if (!js) continue;
+                 snprintf(js, jl, "{\"id\":\"%s\",\"title_id\":\"%s\",\"title_name\":\"%s\",\"save\":\"%s\",\"uid\":\"%s\",\"time\":%ld,\"size\":%lld}",
+                          eid, t->d_name, tn, esc, u->d_name, when, (long long)st.st_size);
+                 items[n].when = when;
+                 items[n++].js = js;
+             }
+             if (fd) closedir(fd);
+         }
+         if (td) closedir(td);
+     }
+     if (ud) closedir(ud);
+     for (int i = 1; i < n; i++)
+         for (int j = i; j > 0 && items[j].when > items[j - 1].when; j--) { rp_item t = items[j]; items[j] = items[j - 1]; items[j - 1] = t; }
+     for (int i = 0; i < n; i++) { gj_buf_printf(out, "%s%s", i ? "," : "", items[i].js); free(items[i].js); }
+     free(items);
+     gj_buf_puts(out, "]}");
+ }
+
+ /* a save deleted from the console: into the Trash first (a save on a USB drive is deleted as it is), then its image, key
+  * file and database row. The save the caller has open is closed without writing it back. 0 = deleted; 1 = deleted, err
+  * has a warning. */
+ static int delete_console_save(int idx, char *err, size_t err_sz) {
+     save_entry_t *s = &g_saves[idx];
+     int warn = 0;
+     if (!s->is_usb && save_title_running(s->title_id)) { snprintf(err, err_sz, "The game is running. Close it first, then delete the save."); return -1; }
+     if (g_mounted && g_mounted_idx == idx) {
+         g_mount_discard_changes = 1;
+         if (unmount_save() != 0) {
+             g_mount_discard_changes = 0;      /* still open: a later close writes its changes back as usual */
+             snprintf(err, err_sz, "Couldn't close the save, so it wasn't deleted.");
+             return -1;
+         }
+     }
+     char made[MAX_PATH_LEN] = "";
+     if (!s->is_usb && trash_keep(s, made, sizeof made, err, err_sz) < 0) return -1;
+     pid_t rpid = getpid();
+     kernel_set_ucred_uid(rpid, 0);
+     kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
+     if (unlink(s->path) != 0 && errno != ENOENT) {
+         snprintf(err, err_sz, "Couldn't delete the save (%s).", strerror(errno));
+         if (made[0]) { delete_recursive(made); rmdir(made); }   /* the save is still there: no copy of it in the Trash */
+         return -1;
+     }
+     printf("[Flan Saves] delete_save: %s\n", s->path);
+     if (s->is_ps4 && strncmp(s->save_name, "sdimg_", 6) == 0) {
+         char bin_path[MAX_PATH_LEN];
+         snprintf(bin_path, sizeof bin_path, "%s", s->path);
+         char *sl = strrchr(bin_path, '/');
+         if (sl) snprintf(sl + 1, sizeof bin_path - (size_t)(sl + 1 - bin_path), "%s.bin", s->save_name + 6);
+         unlink(bin_path);
+     }
+     if (!s->is_usb && strncmp(s->save_name, "sdimg_", 6) == 0 && s->user_id[0]) {
+         char dbp[MAX_PATH_LEN];
+         tr_db_path(dbp, sizeof dbp, s->user_id, s->is_ps4);
+         sqlite3 *db = NULL;
+         int row_ok = 0;
+         if (sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK) {
+             sqlite3_busy_timeout(db, 2000);
+             sqlite3_stmt *st = NULL;
+             if (sqlite3_prepare_v2(db, "DELETE FROM savedata WHERE title_id=?1 AND dir_name=?2", -1, &st, NULL) == SQLITE_OK) {
+                 sqlite3_bind_text(st, 1, s->title_id, -1, SQLITE_STATIC);
+                 sqlite3_bind_text(st, 2, s->save_name + 6, -1, SQLITE_STATIC);
+                 row_ok = sqlite3_step(st) == SQLITE_DONE;
+                 if (!row_ok) logprintf("[Flan Saves] delete_save: database row: %s\n", sqlite3_errmsg(db));
+             }
+             if (st) sqlite3_finalize(st);
+         }
+         if (db) sqlite3_close(db);
+         if (!row_ok) {
+             snprintf(err, err_sz, "The save is deleted, but its entry in the system's list couldn't be removed. Restart the console to clear it.");
+             warn = 1;
+         }
+     }
+     char title_dir[MAX_PATH_LEN];
+     snprintf(title_dir, sizeof title_dir, "%s", s->path);
+     char *sl = strrchr(title_dir, '/');
+     if (sl) { *sl = 0; rmdir(title_dir); }   /* only when empty */
+     return warn;
+ }
+
+ /* ── Bring In Files ───────────────────────────────────────────────────────────────────────────────────────────────────
+  * Save files from somewhere else go into this console's saves of the same game: files in PS5/FLAN-SAVES/Bring In on a
+  * USB drive (a PC save's files, a decrypted PS4 save, any files), or a PS4 save's files. Each file is matched to a file
+  * of the save the user chose: the same name; for an Unreal Engine game, <slot>.sav to its ue4savegame.dpx.sav in the
+  * save named <slot> (any save of the game); the same name without its extension; or the one file left on each side.
+  * PC saves the game keeps differently are converted first (Armored Core VI's .sl2). A file is refused when it can't be
+  * the same kind of file. Every file replaced is kept first the way the editors keep it, so Restore a Backup puts it
+  * back. */
+ #define BR_FILES 64
+ #define BR_TOTAL ((size_t)96 << 20)
+ #define BR_SAVES 64
+ typedef struct { char name[256]; char from[300]; uint8_t *data; size_t len; int used; int pad_ok; } br_src;
+ typedef struct { int save; char file[256]; int src; int guess; } br_pair;   /* guess: the one file left on each side */
+ typedef struct {
+     br_src src[BR_FILES]; int nsrc; size_t total;
+     br_pair pair[BR_FILES]; int npair;
+     char refused[BR_FILES][200]; int nref;
+     char unread[200];
+ } br_plan;
+
+ static void br_free(br_plan *p) {
+     for (int i = 0; i < p->nsrc; i++) free(p->src[i].data);
+     p->nsrc = 0;
+ }
+ static const char *br_slot(const char *save_name) { return strncmp(save_name, "sdimg_", 6) ? save_name : save_name + 6; }
+ static int br_skip_name(const char *n) {
+     return n[0] == '.' || !strcasecmp(n, "desktop.ini") || !strcasecmp(n, "Thumbs.db") || !strcasecmp(n, "sce_sys") ||
+            !strcasecmp(n, "info.txt");
+ }
+ /* one file into the plan's sources */
+ static void br_add(br_plan *p, const char *path, const char *rel) {
+     const char *base = strrchr(rel, '/');
+     base = base ? base + 1 : rel;
+     if (p->nsrc >= BR_FILES) { if (!p->unread[0]) snprintf(p->unread, sizeof p->unread, "more than %d files: the rest were left out", BR_FILES); return; }
+     size_t len = 0;
+     uint8_t *d = game_read_file(path, &len);
+     if (!d) { if (!p->unread[0]) snprintf(p->unread, sizeof p->unread, "%s couldn't be read (empty, or bigger than 64 MB)", rel); return; }
+     if (p->total + len > BR_TOTAL) { free(d); if (!p->unread[0]) snprintf(p->unread, sizeof p->unread, "more than 96 MB of files: the rest were left out"); return; }
+     br_src *s = &p->src[p->nsrc++];
+     memset(s, 0, sizeof *s);
+     snprintf(s->name, sizeof s->name, "%s", base);
+     snprintf(s->from, sizeof s->from, "%s", rel);
+     s->data = d;
+     s->len = len;
+     p->total += len;
+ }
+ /* the files of a folder (and its folders, depth levels down) */
+ static void br_walk(br_plan *p, const char *dir, const char *rel, int depth) {
+     DIR *d = opendir(dir);
+     if (!d) return;
+     struct dirent *e;
+     while ((e = readdir(d))) {
+         if (br_skip_name(e->d_name)) continue;
+         char path[MAX_PATH_LEN], r[MAX_PATH_LEN];
+         struct stat st;
+         if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path) continue;
+         snprintf(r, sizeof r, "%s%s%s", rel, rel[0] ? "/" : "", e->d_name);
+         if (stat(path, &st) != 0) continue;
+         if (S_ISDIR(st.st_mode)) { if (depth > 0) br_walk(p, path, r, depth - 1); }
+         else if (S_ISREG(st.st_mode)) br_add(p, path, r);
+     }
+     closedir(d);
+ }
+ /* the files of the mounted save, without sce_sys: names (relative) into out */
+ static int br_list_mounted(const char *dir, const char *rel, char (*out)[256], int n, int cap) {
+     DIR *d = opendir(dir);
+     if (!d) return n;
+     struct dirent *e;
+     while ((e = readdir(d)) && n < cap) {
+         if (e->d_name[0] == '.' || (!rel[0] && !strcmp(e->d_name, "sce_sys"))) continue;
+         char path[MAX_PATH_LEN], r[256];
+         struct stat st;
+         if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path) continue;
+         if (snprintf(r, sizeof r, "%s%s%s", rel, rel[0] ? "/" : "", e->d_name) >= (int)sizeof r) continue;
+         if (stat(path, &st) != 0) continue;
+         if (S_ISDIR(st.st_mode)) n = br_list_mounted(path, r, out, n, cap);
+         else if (S_ISREG(st.st_mode)) snprintf(out[n++], 256, "%s", r);
+     }
+     closedir(d);
+     return n;
+ }
+ /* "<hex>" after key in url, decoded */
+ static int br_hex_param(const char *url, const char *key, char *out, size_t cap) {
+     const char *q = strstr(url, key);
+     size_t n = 0;
+     out[0] = 0;
+     if (!q) return -1;
+     for (q += strlen(key); n + 1 < cap && isxdigit((unsigned char)q[0]) && isxdigit((unsigned char)q[1]); q += 2) {
+         char hx[3] = {q[0], q[1], 0};
+         out[n++] = (char)strtol(hx, NULL, 16);
+     }
+     out[n] = 0;
+     return n ? 0 : -1;
+ }
+ /* The Bring In folders: on this console (the web UI uploads there, or FTP) and on each USB drive */
+ #define BR_HOME "/data/flan-saves/Bring In"
+ static int br_base_len(const char *path) {
+     size_t hl = strlen(BR_HOME), ul = strlen("/PS5/FLAN-SAVES/Bring In");
+     if (!strncmp(path, BR_HOME, hl) && (!path[hl] || path[hl] == '/')) return (int)hl;
+     if (!strncmp(path, "/mnt/usb", 8) && path[8] >= '0' && path[8] <= '7' && !strncmp(path + 9, "/PS5/FLAN-SAVES/Bring In", ul) &&
+         (!path[9 + ul] || path[9 + ul] == '/'))
+         return (int)(9 + ul);
+     return 0;
+ }
+ /* a source the list offered: a Bring In folder or one folder in it ("u:<path>"), or a PS4 save ("p:<path>") */
+ static int br_read_source(br_plan *p, const char *id, char *err, size_t err_sz) {
+     if (!strncmp(id, "u:/", 3)) {
+         const char *path = id + 2;
+         int bl = br_base_len(path);
+         const char *after = path + bl;
+         if (!bl || strstr(path, "/..") || (*after && (*after != '/' || strchr(after + 1, '/') || !after[1]))) {
+             snprintf(err, err_sz, "That folder isn't in a Bring In folder.");
+             return -1;
+         }
+         struct stat st;
+         if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) { snprintf(err, err_sz, "That folder isn't on the USB drive any more."); return -1; }
+         if (!*after) {
+             /* the files right in Bring In */
+             DIR *d = opendir(path);
+             struct dirent *e;
+             while (d && (e = readdir(d))) {
+                 char fp[MAX_PATH_LEN];
+                 if (br_skip_name(e->d_name) || snprintf(fp, sizeof fp, "%s/%s", path, e->d_name) >= (int)sizeof fp) continue;
+                 if (stat(fp, &st) == 0 && S_ISREG(st.st_mode)) br_add(p, fp, e->d_name);
+             }
+             if (d) closedir(d);
+         } else {
+             const char *leaf = strrchr(path, '/') + 1;
+             br_walk(p, path, leaf, 4);
+         }
+         return 0;
+     }
+     if (!strncmp(id, "p:/", 3)) {
+         int ps4 = -1;
+         for (int i = 0; i < g_save_count && ps4 < 0; i++) if (g_saves[i].is_ps4 && !strcmp(g_saves[i].path, id + 2)) ps4 = i;
+         if (ps4 < 0) { snprintf(err, err_sz, "That PS4 save isn't in the list any more. Refresh the list."); return -1; }
+         if (g_mounted && unmount_save() != 0) { snprintf(err, err_sz, "Couldn't close the open save."); return -1; }
+         if (mount_save(ps4) != 0) { snprintf(err, err_sz, "Couldn't open the PS4 save%s%s", g_mount_error[0] ? ": " : ".", g_mount_error); return -1; }
+         br_walk(p, g_mount_point, "", 4);
+         g_mount_discard_changes = 1;
+         unmount_save();
+         return 0;
+     }
+     snprintf(err, err_sz, "Unknown source.");
+     return -1;
+ }
+ /* PC saves kept differently on the PS5: replaced by the files the PS5 save has */
+ static void br_convert(br_plan *p, const char *title) {
+     if (strcmp(title, AC6_TITLE_ID)) return;
+     for (int i = 0; i < p->nsrc; i++) {
+         br_src *s = &p->src[i];
+         if (!pc_is_bnd4(s->data, s->len)) continue;
+         pc_file out[12];
+         char err[160] = "";
+         int n = pc_ac6_unpack(s->data, s->len, out, 12, err, sizeof err);
+         if (n < 0) {
+             if (p->nref < BR_FILES) snprintf(p->refused[p->nref++], 200, "%s: %s", s->from, err);
+             s->used = 1;
+             continue;
+         }
+         char from[300];
+         snprintf(from, sizeof from, "%s", s->from);
+         free(s->data);
+         p->total -= s->len;
+         /* the first file in this one's place, the rest at the end */
+         for (int k = 0; k < n; k++) {
+             br_src *t = k == 0 ? s : (p->nsrc < BR_FILES ? &p->src[p->nsrc++] : NULL);
+             if (!t) { free(out[k].data); continue; }
+             memset(t, 0, sizeof *t);
+             snprintf(t->name, sizeof t->name, "%s", out[k].name);
+             snprintf(t->from, sizeof t->from, "%s (%s)", from, out[k].name);
+             t->data = out[k].data;
+             t->len = out[k].len;
+             t->pad_ok = 1;
+             p->total += t->len;
+         }
+         logprintf("[Flan Saves] bring in: %s converted to %d PS5 file(s)\n", from, n);
+     }
+ }
+ static const char *br_ext_less(const char *n, char *buf, size_t cap) {
+     snprintf(buf, cap, "%s", n);
+     char *dot = strrchr(buf, '.');
+     if (dot && dot != buf) *dot = 0;
+     return buf;
+ }
+ static int br_alnum4(const uint8_t *d, size_t n) {
+     if (n < 4) return 0;
+     for (int i = 0; i < 4; i++) if (!isalnum(d[i])) return 0;
+     return 1;
+ }
+ /* "" when src can go in place of the file (target: its bytes, or NULL for another Unreal save of the game) */
+ static void br_check(const char *title, const br_src *s, const uint8_t *target, size_t tlen, int unreal, char *why, size_t cap) {
+     why[0] = 0;
+     if (unreal || (target && tlen >= 4 && !memcmp(target, "GVAS", 4))) {
+         if (s->len < 4 || memcmp(s->data, "GVAS", 4)) snprintf(why, cap, "isn't an Unreal Engine save file like the one on the PS5");
+         return;
+     }
+     if (!strcmp(title, DD2_TITLE_ID)) {
+         uint8_t *o = NULL;
+         size_t ol = 0;
+         char e[120];
+         if (dd2_payload(s->data, s->len, &o, &ol, e, sizeof e) != 0) snprintf(why, cap, "doesn't open with the PS5 version's key (a PC save of this game is locked to its PC account)");
+         free(o);
+         return;
+     }
+     if (s->pad_ok) {
+         if (target && s->len > tlen) snprintf(why, cap, "is bigger than the file on the PS5");
+         return;
+     }
+     if (target && br_alnum4(target, tlen) && (s->len < 4 || memcmp(s->data, target, 4)))
+         snprintf(why, cap, "is a different kind of file than the one on the PS5");
+ }
+
+ /* the plan for the save at idx (mounted on return when keep_mounted and there's a plan) */
+ static int br_make_plan(br_plan *p, int idx, char *err, size_t err_sz) {
+     save_entry_t *s = &g_saves[idx];
+     if (g_mounted && unmount_save() != 0) { snprintf(err, err_sz, "Couldn't close the open save."); return -1; }
+     if (mount_save(idx) != 0) { snprintf(err, err_sz, "Couldn't open this save%s%s", g_mount_error[0] ? ": " : ".", g_mount_error); return -1; }
+     static char tf[BR_FILES][256];
+     int nt = br_list_mounted(g_mount_point, "", tf, 0, BR_FILES);
+     int paired[BR_FILES] = {0};
+     int unreal = 0;
+     for (int t = 0; t < nt; t++) unreal |= !strcmp(tf[t], "ue4savegame.dpx.sav");
+     /* 1 the same name, 2 <slot>.sav, 3 the same name without extensions */
+     for (int rule = 1; rule <= 3; rule++)
+         for (int t = 0; t < nt; t++) {
+             if (paired[t]) continue;
+             const char *tb = strrchr(tf[t], '/');
+             tb = tb ? tb + 1 : tf[t];
+             char want[300], a[256], b[256];
+             if (rule == 2) {
+                 if (strcmp(tf[t], "ue4savegame.dpx.sav")) continue;
+                 snprintf(want, sizeof want, "%s.sav", br_slot(s->save_name));
+             }
+             for (int k = 0; k < p->nsrc && !paired[t]; k++) {
+                 br_src *c = &p->src[k];
+                 if (c->used) continue;
+                 /* rule 3: one side has no extension (settings / settings.sav), never two different ones (save.0 / save.1) */
+                 int hit = rule == 1 ? !strcasecmp(c->name, tb) : rule == 2 ? !strcasecmp(c->name, want)
+                                     : (!strcasecmp(br_ext_less(c->name, a, sizeof a), tb) || !strcasecmp(c->name, br_ext_less(tb, b, sizeof b)));
+                 if (!hit) continue;
+                 c->used = 1;
+                 paired[t] = 1;
+                 br_pair *q = &p->pair[p->npair++];
+                 q->save = idx; q->src = k;
+                 snprintf(q->file, sizeof q->file, "%s", tf[t]);
+             }
+         }
+     /* Unreal Engine: <slot>.sav into the game's other saves named <slot> */
+     if (unreal)
+         for (int k = 0; k < p->nsrc && p->npair < BR_FILES; k++) {
+             br_src *c = &p->src[k];
+             size_t l = strlen(c->name);
+             if (c->used || l < 5 || strcasecmp(c->name + l - 4, ".sav")) continue;
+             for (int i = 0; i < g_save_count; i++) {
+                 const save_entry_t *o = &g_saves[i];
+                 if (i == idx || strcmp(o->title_id, s->title_id) || strcmp(o->user_id, s->user_id) || o->is_usb || o->is_backup || o->is_ps4)
+                     continue;
+                 const char *slot = br_slot(o->save_name);
+                 if (strlen(slot) != l - 4 || strncasecmp(slot, c->name, l - 4)) continue;
+                 c->used = 1;
+                 br_pair *q = &p->pair[p->npair++];
+                 q->save = i; q->src = k;
+                 snprintf(q->file, sizeof q->file, "ue4savegame.dpx.sav");
+                 break;
+             }
+         }
+     /* 4 the one file left on each side */
+     {
+         int lt = -1, ls = -1, nlt = 0, nls = 0;
+         for (int t = 0; t < nt; t++) if (!paired[t]) { lt = t; nlt++; }
+         for (int k = 0; k < p->nsrc; k++) if (!p->src[k].used) { ls = k; nls++; }
+         /* never for a file made from a PC container (its slots go by name), which is only checked by its size */
+         if (nlt == 1 && nls == 1 && p->npair < BR_FILES && !p->src[ls].pad_ok) {
+             p->src[ls].used = 1;
+             paired[lt] = 1;
+             br_pair *q = &p->pair[p->npair++];
+             q->save = idx; q->src = ls; q->guess = 1;
+             snprintf(q->file, sizeof q->file, "%s", tf[lt]);
+         }
+     }
+     /* each pair checked: the file in this save is read, another save's file is an Unreal save */
+     int w = 0;
+     for (int i = 0; i < p->npair; i++) {
+         br_pair *q = &p->pair[i];
+         char why[160] = "";
+         if (q->save == idx) {
+             char path[MAX_PATH_LEN];
+             snprintf(path, sizeof path, "%s/%s", g_mount_point, q->file);
+             size_t tl = 0;
+             uint8_t *td = game_read_file(path, &tl);
+             br_check(s->title_id, &p->src[q->src], td, tl, 0, why, sizeof why);
+             free(td);
+         } else br_check(s->title_id, &p->src[q->src], NULL, 0, 1, why, sizeof why);
+         if (why[0]) {
+             /* a guess that doesn't fit is only a file that isn't used */
+             if (q->guess) p->src[q->src].used = 0;
+             else if (p->nref < BR_FILES) snprintf(p->refused[p->nref++], 200, "%s %s", p->src[q->src].from, why);
+             continue;
+         }
+         p->pair[w++] = *q;
+     }
+     p->npair = w;
+     return 0;
+ }
+
+ /* the plan as text for the confirmation, and as JSON */
+ /* text[] grows by BR_ADD only: snprintf's return is what it wanted to write, so at stays inside the array */
+ #define BR_ADD(...) do { if (at < sizeof text) { int w_ = snprintf(text + at, sizeof text - at, __VA_ARGS__); \
+                              if (w_ > 0) at += (size_t)w_; if (at >= sizeof text) at = sizeof text - 1; } } while (0)
+ static void br_plan_json(const br_plan *p, int done, gj_buf *out) {
+     char esc[700], text[600];   /* fits the app's dialog */
+     int nsaves = 0;
+     for (int i = 0; i < p->npair; i++) {
+         int first = 1;
+         for (int k = 0; k < i; k++) first &= p->pair[k].save != p->pair[i].save;
+         nsaves += first;
+     }
+     size_t at = 0;
+     if (done < 0)
+         BR_ADD("Experimental: a game may not load files from its PC or PS4 version. "
+                                "%d file%s go%s into %d save%s of this game, each backed up first.", p->npair, p->npair == 1 ? "" : "s",
+                                p->npair == 1 ? "es" : "", nsaves, nsaves == 1 ? "" : "s");
+     else
+         BR_ADD("Brought in %d file%s to %d save%s. Restore a Backup in a save's editor puts "
+                                "its files back.", done, done == 1 ? "" : "s", nsaves, nsaves == 1 ? "" : "s");
+     int shown_pairs = 0;
+     for (int i = 0; i < p->npair && i < 3 && at < sizeof text - 160; i++, shown_pairs++)
+     {
+         /* an Unreal save holds one file of the same name every time: the save's name is enough */
+         if (!strcmp(p->pair[i].file, "ue4savegame.dpx.sav"))
+             BR_ADD("\n%.40s from %.60s", br_slot(g_saves[p->pair[i].save].save_name),
+                                    p->src[p->pair[i].src].from);
+         else
+             BR_ADD("\n%.40s: %.40s from %.50s", br_slot(g_saves[p->pair[i].save].save_name),
+                                    p->pair[i].file, p->src[p->pair[i].src].from);
+     }
+     if (p->npair > shown_pairs && at < sizeof text - 40) BR_ADD("\nand %d more.", p->npair - shown_pairs);
+     int unused = 0;
+     for (int k = 0; k < p->nsrc; k++) unused += !p->src[k].used;
+     if (unused && at < sizeof text - 120) {
+         BR_ADD("\nNot used: ");
+         int shown = 0;
+         for (int k = 0; k < p->nsrc && shown < 3; k++)
+             if (!p->src[k].used) BR_ADD("%s%.40s", shown++ ? ", " : "", p->src[k].name);
+         if (unused > 3) BR_ADD(" and %d more", unused - 3);
+     }
+     if (p->nref && at < sizeof text - 140) BR_ADD("\nLeft out: %.120s%s", p->refused[0],
+                                                                    p->nref > 1 ? " (and others)" : "");
+     if (p->unread[0] && at < sizeof text - 140) BR_ADD("\nLeft out: %.120s", p->unread);
+     gj_buf_puts(out, "{\"ok\":true,\"pairs\":[");
+     for (int i = 0; i < p->npair; i++) {
+         char e1[300], e2[600], e3[700];
+         json_escape(br_slot(g_saves[p->pair[i].save].save_name), e1, sizeof e1);
+         json_escape(p->pair[i].file, e2, sizeof e2);
+         json_escape(p->src[p->pair[i].src].from, e3, sizeof e3);
+         gj_buf_printf(out, "%s{\"save\":\"%s\",\"file\":\"%s\",\"from\":\"%s\"}", i ? "," : "", e1, e2, e3);
+     }
+     gj_buf_puts(out, "],\"refused\":[");
+     for (int i = 0; i < p->nref; i++) { json_escape(p->refused[i], esc, sizeof esc); gj_buf_printf(out, "%s\"%s\"", i ? "," : "", esc); }
+     gj_buf_puts(out, "],\"unused\":[");
+     for (int k = 0, f = 1; k < p->nsrc; k++)
+         if (!p->src[k].used) { json_escape(p->src[k].from, esc, sizeof esc); gj_buf_printf(out, "%s\"%s\"", f ? "" : ",", esc); f = 0; }
+     static char etext[1300];
+     json_escape(text, etext, sizeof etext);
+     gj_buf_printf(out, "],\"text\":\"%s\"}", etext);
+ }
+ #undef BR_ADD
+
+ /* writes the plan: each save opened, its files kept and replaced, closed (written back). Returns files written. */
+ static int br_apply(br_plan *p, int idx, char *err, size_t err_sz) {
+     int done = 0, order[BR_SAVES], no = 0;
+     err[0] = 0;
+     order[no++] = idx;
+     for (int i = 0; i < p->npair && no < BR_SAVES; i++) {
+         int seen = 0;
+         for (int k = 0; k < no; k++) seen |= order[k] == p->pair[i].save;
+         if (!seen) order[no++] = p->pair[i].save;
+     }
+     for (int o = 0; o < no; o++) {
+         int si = order[o], any = 0;
+         for (int i = 0; i < p->npair; i++) any |= p->pair[i].save == si;
+         if (!any) continue;
+         const save_entry_t *s = &g_saves[si];
+         if (!(g_mounted && g_mounted_idx == si)) {
+             if (g_mounted) {
+                 char was[256];
+                 snprintf(was, sizeof was, "%s", g_mounted_idx >= 0 ? br_slot(g_saves[g_mounted_idx].save_name) : "the open save");
+                 if (unmount_save() != 0) { snprintf(err, err_sz, "Couldn't close %s.", was); break; }
+             }
+             if (mount_save(si) != 0) { if (!err[0]) snprintf(err, err_sz, "Couldn't open %s.", br_slot(s->save_name)); continue; }
+         }
+         /* the save's files as they were, to put back when one write fails */
+         uint8_t *orig[BR_FILES] = {0};
+         size_t olen[BR_FILES] = {0};
+         int written[BR_FILES], nw = 0, bad = 0;
+         for (int i = 0; i < p->npair && !bad; i++) {
+             br_pair *q = &p->pair[i];
+             if (q->save != si) continue;
+             char path[MAX_PATH_LEN];
+             snprintf(path, sizeof path, "%s/%s", g_mount_point, q->file);
+             orig[i] = game_read_file(path, &olen[i]);
+             if (!orig[i]) {
+                 /* a file there that can't be read (or over 64 MB) is never written over: there'd be no backup of it */
+                 struct stat tst;
+                 if (stat(path, &tst) == 0 && tst.st_size > 0) {
+                     bad = 1;
+                     snprintf(err, err_sz, "Couldn't read %s in %s, so the save was left as it was.", q->file, br_slot(s->save_name));
+                     break;
+                 }
+                 if (stat(path, &tst) == 0) { orig[i] = malloc(1); olen[i] = 0; }   /* an empty file: put back empty */
+             }
+             const br_src *c = &p->src[q->src];
+             if (c->pad_ok && orig[i] && c->len > olen[i]) { bad = 1; snprintf(err, err_sz, "%s is bigger than %s.", c->from, q->file); break; }
+             if (orig[i] && olen[i]) game_backup(s->title_id, s->save_name, q->file, orig[i], olen[i]);
+             const uint8_t *data = c->data;
+             size_t len = c->len;
+             uint8_t *padded = NULL;
+             if (c->pad_ok && orig[i] && c->len < olen[i]) {
+                 padded = calloc(1, olen[i]);
+                 if (!padded) { bad = 1; snprintf(err, err_sz, "out of memory"); break; }
+                 memcpy(padded, c->data, c->len);
+                 data = padded;
+                 len = olen[i];
+             }
+             if (game_write_checked(path, data, len, orig[i], olen[i]) < 0) {
+                 bad = 1;
+                 snprintf(err, err_sz, "Couldn't write %s in %s (is the save full?).", q->file, br_slot(s->save_name));
+             } else written[nw++] = i;
+             free(padded);
+         }
+         if (bad) {
+             for (int k = 0; k < nw; k++) {
+                 int i = written[k];
+                 char path[MAX_PATH_LEN];
+                 snprintf(path, sizeof path, "%s/%s", g_mount_point, p->pair[i].file);
+                 if (orig[i]) game_write_file(path, orig[i], olen[i]);
+                 else unlink(path);
+             }
+             nw = 0;
+         }
+         for (int i = 0; i < BR_FILES; i++) free(orig[i]);
+         int rc = unmount_save();
+         if (rc != 0) { snprintf(err, err_sz, "%s couldn't be written back%s%s", br_slot(s->save_name), g_mount_error[0] ? ": " : ".", g_mount_error); continue; }
+         done += nw;
+         if (nw) logprintf("[Flan Saves] bring in: %d file(s) into %s/%s\n", nw, s->title_id, s->save_name);
+     }
+     return done;
+ }
+
+ /* the folders and PS4 saves Bring In Files can take files from, for the save at idx */
+ static void br_sources_json(int idx, gj_buf *out) {
+     const save_entry_t *t = &g_saves[idx];
+     const char *tname = title_name_for(t->title_id);
+     int n = 0;
+     gj_buf_puts(out, "{\"folder\":\"PS5/FLAN-SAVES/Bring In\",\"sources\":[");
+     for (int u = -1; u < 8 && n < 40; u++) {
+         char base[64];
+         if (u < 0) snprintf(base, sizeof base, "%s", BR_HOME);
+         else snprintf(base, sizeof base, "/mnt/usb%d/PS5/FLAN-SAVES/Bring In", u);
+         const char *where = u < 0 ? "" : " (USB)";
+         DIR *d = opendir(base);
+         if (!d) continue;
+         int loose = 0;
+         struct dirent *e;
+         while ((e = readdir(d)) && n < 40) {
+             if (br_skip_name(e->d_name)) continue;
+             char path[MAX_PATH_LEN], id[MAX_PATH_LEN + 4], hex[2 * MAX_PATH_LEN + 16], esc[600], label[300];
+             struct stat st;
+             if (snprintf(path, sizeof path, "%s/%s", base, e->d_name) >= (int)sizeof path || stat(path, &st) != 0) continue;
+             if (S_ISREG(st.st_mode)) { loose++; continue; }
+             if (!S_ISDIR(st.st_mode)) continue;
+             snprintf(id, sizeof id, "u:%s", path);
+             size_t h = 0;
+             for (const char *c = id; *c && h + 3 < sizeof hex; c++) h += (size_t)snprintf(hex + h, sizeof hex - h, "%02x", (unsigned char)*c);
+             snprintf(label, sizeof label, "%.200s%s", e->d_name, where);
+             json_escape(label, esc, sizeof esc);
+             gj_buf_printf(out, "%s{\"id\":\"%s\",\"kind\":\"folder\",\"label\":\"%s\"}", n++ ? "," : "", hex, esc);
+         }
+         closedir(d);
+         if (loose && n < 40) {
+             char id[96], hex[200];
+             snprintf(id, sizeof id, "u:%s", base);
+             size_t h = 0;
+             for (const char *c = id; *c && h + 3 < sizeof hex; c++) h += (size_t)snprintf(hex + h, sizeof hex - h, "%02x", (unsigned char)*c);
+             gj_buf_printf(out, "%s{\"id\":\"%s\",\"kind\":\"files\",\"label\":\"Files in Bring In (%d)%s\"}", n++ ? "," : "", hex, loose, where);
+         }
+     }
+     /* PS4 saves: the same game's first */
+     for (int pass = 0; pass < 2; pass++)
+         for (int i = 0; i < g_save_count && n < 40; i++) {
+             const save_entry_t *s = &g_saves[i];
+             if (!s->is_ps4 || s->is_backup) continue;
+             const char *sn = title_name_for(s->title_id);
+             int same = tname && sn && !strcasecmp(tname, sn);
+             if (same != (pass == 0)) continue;
+             char id[MAX_PATH_LEN + 4], hex[2 * MAX_PATH_LEN + 16], label[400], esc[900];
+             snprintf(id, sizeof id, "p:%s", s->path);
+             size_t h = 0;
+             for (const char *c = id; *c && h + 3 < sizeof hex; c++) h += (size_t)snprintf(hex + h, sizeof hex - h, "%02x", (unsigned char)*c);
+             snprintf(label, sizeof label, "PS4 \xC2\xB7 %.60s \xC2\xB7 %.80s%s", sn ? sn : s->title_id, br_slot(s->save_name), s->is_usb ? " (USB)" : "");
+             json_escape(label, esc, sizeof esc);
+             gj_buf_printf(out, "%s{\"id\":\"%s\",\"kind\":\"ps4\",\"label\":\"%s\"}", n++ ? "," : "", hex, esc);
+         }
+     gj_buf_puts(out, "]}");
+ }
+
+ /* ── Restoring the backups the editors make ──────────────────────────────────────────────────────────────────────────
+  * Each edit keeps every file it changes in /data/flan-saves/game_backups/<title>/<save>-<file>-<time>.sav (the file's
+  * path in the save with / as _). One edit = one time. Restore a Backup in each game's editor writes the files of one
+  * edit back, after keeping the files as they are now the same way, so a restore can be undone too. */
+ #define GB_MAX 256
+ typedef struct { char name[300]; char inner[256]; long t; } gb_entry;
+
+ /* the backups of the mounted save, newest first */
+ static int gb_list(gb_entry *out, int cap) {
+     if (!g_mounted || g_mounted_idx < 0 || g_mounted_idx >= g_save_count) return 0;
+     const save_entry_t *s = &g_saves[g_mounted_idx];
+     char dir[512];
+     snprintf(dir, sizeof(dir), "/data/flan-saves/game_backups/%s", s->title_id);
+     DIR *d = opendir(dir);
+     if (!d) return 0;
+     size_t pl = strlen(s->save_name);
+     int n = 0;
+     struct dirent *e;
+     while ((e = readdir(d))) {
+         const char *nm = e->d_name;
+         size_t l = strlen(nm);
+         if (l < pl + 6 || strncmp(nm, s->save_name, pl) || nm[pl] != '-' || strcmp(nm + l - 4, ".sav") ||
+             gb_other_save(s->title_id, s->save_name, nm)) continue;
+         long t = gb_name_time(nm, pl + 1);
+         if (!t) continue;
+         const char *dash = nm + l - 4;
+         while (dash[-1] != '-') dash--;
+         if (dash <= nm + pl + 1) continue;                       /* <save>-<time>.sav: no file name, can't be placed */
+         size_t il = (size_t)(dash - 1 - (nm + pl + 1));
+         if (il == 0 || il >= sizeof(out[0].inner) || strlen(nm) >= sizeof(out[0].name)) continue;
+         int at = n;
+         if (n == cap) {                                          /* full: the newest are kept */
+             at = 0;
+             for (int i = 1; i < n; i++) if (out[i].t < out[at].t) at = i;
+             if (t <= out[at].t) continue;
+         } else n++;
+         snprintf(out[at].name, sizeof(out[at].name), "%s", nm);
+         memcpy(out[at].inner, nm + pl + 1, il);
+         out[at].inner[il] = 0;
+         out[at].t = t;
+     }
+     closedir(d);
+     for (int i = 1; i < n; i++)
+         for (int j = i; j > 0 && out[j].t > out[j - 1].t; j--) { gb_entry x = out[j]; out[j] = out[j - 1]; out[j - 1] = x; }
+     return n;
+ }
+
+ /* the file in the mounted save whose path, with / as _, is want */
+ static int gb_find(const char *dir, const char *rel, const char *want, char *path, size_t path_sz, int depth) {
+     if (depth > 8) return -1;
+     DIR *d = opendir(dir);
+     if (!d) return -1;
+     struct dirent *e;
+     int found = -1;
+     while (found < 0 && (e = readdir(d))) {
+         if (e->d_name[0] == '.' ) continue;
+         char full[MAX_PATH_LEN], r[512];
+         snprintf(full, sizeof(full), "%s/%s", dir, e->d_name);
+         snprintf(r, sizeof(r), "%s%s%s", rel, rel[0] ? "_" : "", e->d_name);
+         struct stat st;
+         if (stat(full, &st) < 0) continue;
+         if (S_ISDIR(st.st_mode)) found = gb_find(full, r, want, path, path_sz, depth + 1);
+         else if (S_ISREG(st.st_mode) && !strcmp(r, want)) { snprintf(path, path_sz, "%s", full); found = 0; }
+     }
+     closedir(d);
+     return found;
+ }
+
+ /* the "Backups" group for an editor's inspect: one choice per edit that can be put back */
+ static void gb_group(gj_buf *g) {
+     static gb_entry b[GB_MAX];
+     int n = gb_list(b, GB_MAX);
+     gj_buf_puts(g, "{\"name\":\"Backups\",\"fields\":[{\"id\":\"backup.restore\",\"label\":\"Restore a Backup\",\"type\":\"enum\","
+                    "\"value\":\"none\",\"options\":[{\"value\":\"none\",\"label\":\"Keep the save as it is\"}");
+     int shown = 0;
+     for (int i = 0; i < n && shown < 12; i++) {
+         if (i && b[i].t == b[i - 1].t) continue;
+         char path[MAX_PATH_LEN];
+         int files = 0;
+         for (int k = i; k < n && b[k].t == b[i].t; k++) files += gb_find(g_mount_point, "", b[k].inner, path, sizeof(path), 0) == 0;
+         if (!files) continue;
+         time_t t = (time_t)b[i].t;
+         struct tm tmv;
+         gmtime_r(&t, &tmv);
+         char when[64];
+         strftime(when, sizeof(when), "%b %d, %H:%M:%S UTC", &tmv);
+         gj_buf_printf(g, ",{\"value\":\"%ld\",\"label\":\"Before %s (%d file%s)\"}", b[i].t, when, files,
+                       files == 1 ? "" : "s");
+         shown++;
+     }
+     gj_buf_puts(g, "],\"desc\":\"Puts back the files as they were before a change. The files as they are now are kept first.\","
+                    "\"experimental\":false,\"readonly\":false}]}");
+ }
+
+ /* Restore a Backup: the files of the edit made at time t, written back into the mounted save */
+ static int gb_restore(long t, gj_buf *out, char *err, size_t err_sz) {
+     static gb_entry b[GB_MAX];
+     int n = gb_list(b, GB_MAX);
+     const save_entry_t *s = &g_saves[g_mounted_idx];
+     /* every file is read first, so nothing is written unless all of them can be put back */
+     struct { char path[MAX_PATH_LEN]; const char *inner; uint8_t *bd, *cd; size_t bl, cl; } *w = calloc(GB_MAX, sizeof *w);
+     if (!w) { snprintf(err, err_sz, "Out of memory"); return -1; }
+     int nw = 0, rc = 0;
+     for (int i = 0; i < n && rc == 0; i++) {
+         if (b[i].t != t) continue;
+         if (gb_find(g_mount_point, "", b[i].inner, w[nw].path, sizeof(w[nw].path), 0) != 0) continue;
+         char src[MAX_PATH_LEN];
+         snprintf(src, sizeof(src), "/data/flan-saves/game_backups/%s/%s", s->title_id, b[i].name);
+         w[nw].inner = b[i].inner;
+         w[nw].bd = game_read_file(src, &w[nw].bl);
+         w[nw].cd = game_read_file(w[nw].path, &w[nw].cl);
+         nw++;
+         if (!w[nw - 1].bd) { snprintf(err, err_sz, "Couldn't read the backup of %s (nothing was changed)", b[i].inner); rc = -1; }
+         else if (!w[nw - 1].cd) { snprintf(err, err_sz, "Couldn't read %s in the save (nothing was changed)", b[i].inner); rc = -1; }
+     }
+     if (rc == 0 && !nw) { snprintf(err, err_sz, "That backup has no files this save still has"); rc = -1; }
+     for (int k = 0; rc == 0 && k < nw; k++) game_backup(s->title_id, s->save_name, w[k].inner, w[k].cd, w[k].cl);
+     int done = 0;
+     for (; rc == 0 && done < nw; done++) {
+         if (game_write_checked(w[done].path, w[done].bd, w[done].bl, w[done].cd, w[done].cl) < 0) {
+             /* the ones already put back are changed back, so the save stays one whole state */
+             int undone = 1;
+             for (int k = 0; k < done; k++)
+                 undone &= game_write_checked(w[k].path, w[k].cd, w[k].cl, w[k].bd, w[k].bl) == 0;
+             if (undone) snprintf(err, err_sz, "Couldn't write %s back. The save is as it was.", w[done].inner);
+             else snprintf(err, err_sz, "Couldn't write %s back, and some files already put back couldn't be changed back. "
+                           "Restore the newest backup to undo it.", w[done].inner);
+             logprintf("[Flan Saves] restore of %ld into %s failed at %s (%s)\n", t, s->save_name, w[done].inner,
+                       undone ? "rolled back" : "ROLLBACK FAILED");
+             rc = -1;
+         }
+     }
+     for (int k = 0; k < nw; k++) { free(w[k].bd); free(w[k].cd); }
+     free(w);
+     if (rc < 0) return -1;
+     logprintf("[Flan Saves] restored %d file(s) of the backup from %ld into %s\n", nw, t, s->save_name);
+     gj_buf_printf(out, "{\"ok\":true,\"snapshot\":null,\"changed\":[\"Put back %d file%s from before that change\"]}", nw,
+                   nw == 1 ? "" : "s");
      return 0;
  }
 
@@ -6681,14 +9891,21 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          snprintf(path, sizeof(path), "%s/%s", g_mount_point, outs[k].key);
          const rd_file *orig = NULL;
          for (size_t q = 0; q < nuf; q++) if (!strcmp(uf[q].key, outs[k].key)) orig = &uf[q];
-         if (orig) {
-             char bname[300];
-             snprintf(bname, sizeof(bname), "%s-%s", g_saves[g_mounted_idx].save_name, orig->key);
-             for (char *c = bname; *c; c++) if (*c == '/') *c = '_';
-             game_backup(g_saves[g_mounted_idx].title_id, bname, orig->data, orig->len);
-         }
+         if (orig) game_backup(g_saves[g_mounted_idx].title_id, g_saves[g_mounted_idx].save_name, orig->key, orig->data, orig->len);
          if (game_write_checked(path, outs[k].data, outs[k].len, orig ? orig->data : NULL, orig ? orig->len : 0) < 0) {
-             snprintf(err, err_sz, "Couldn't write %s (left as it was)", outs[k].key);
+             /* the files this edit already wrote are put back too, so the save stays one whole state */
+             int undone = 1;
+             for (size_t j = 0; j < k; j++) {
+                 for (size_t q = 0; q < nuf; q++) {
+                     if (strcmp(uf[q].key, outs[j].key)) continue;
+                     char pj[MAX_PATH_LEN];
+                     snprintf(pj, sizeof(pj), "%s/%s", g_mount_point, outs[j].key);
+                     undone &= game_write_checked(pj, uf[q].data, uf[q].len, outs[j].data, outs[j].len) == 0;
+                 }
+             }
+             if (undone) snprintf(err, err_sz, "Couldn't write %s. The save is as it was.", outs[k].key);
+             else snprintf(err, err_sz, "Couldn't write %s, and the files written before it couldn't all be put back. "
+                           "Use Restore a Backup.", outs[k].key);
              rc = -1;
          }
      }
@@ -6716,20 +9933,457 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      snprintf(game, gcap, "%s", n && *n ? n : "");
  }
 
+ /* ── Remembered values: a place the finder found, named, shown and changed in every save of the game ──────────────
+  * Kept per game in /data/flan-saves/values/<title>.values.txt, one line per place:
+  *     <kind> TAB <file> TAB <offset> TAB <8 bytes before, hex> TAB <8 bytes after, hex> TAB <name>
+  * Lines with the same name are one value kept in several places. The bytes around each place find it again in another
+  * save, or after the game moved it. The same file on a USB drive (FLAN-SAVES/values/) shares a game's list. */
+ #define RV_MAX 256
+ typedef struct { int type; char file[256]; uint32_t off; uint8_t before[8], after[8]; uint8_t nb, na; char name[48]; } rv_place;
+ static rv_place g_rv[RV_MAX];
+ static int g_rv_n;
+
+ static void rv_path(const char *title, char *out, size_t cap) {
+     snprintf(out, cap, "/data/flan-saves/values/%s.values.txt", title);
+ }
+
+ static int rv_hex(const char *s, uint8_t *out, int cap) {
+     int n = 0;
+     while (n < cap && isxdigit((unsigned char)s[0]) && isxdigit((unsigned char)s[1])) {
+         char b[3] = {s[0], s[1], 0};
+         out[n++] = (uint8_t)strtoul(b, NULL, 16);
+         s += 2;
+     }
+     return n;
+ }
+
+ /* adds the places in the file at path to out (a name already there is left as it is when keep_names) */
+ static int rv_read(const char *path, rv_place *out, int n, int cap, int keep_names) {
+     FILE *f = fopen(path, "r");
+     if (!f) return n;
+     char line[1024];
+     int first = n;
+     while (n < cap && fgets(line, sizeof line, f)) {
+         if (line[0] == '#' || line[0] == '\n') continue;
+         char *col[6] = {0};
+         int nc = 0;
+         char *p = line;
+         col[nc++] = p;
+         while (*p && nc < 6) { if (*p == '\t') { *p = 0; col[nc++] = p + 1; } p++; }
+         if (nc < 6) continue;
+         char *e = col[5] + strlen(col[5]);
+         while (e > col[5] && (e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
+         rv_place r = {0};
+         r.type = -1;
+         for (int q = 0; q < VF_NT; q++) if (!strcmp(col[0], VF_TYPES[q])) r.type = q;
+         if (r.type < 0 || !col[1][0] || strstr(col[1], "..") || col[1][0] == '/' || !col[5][0]) continue;
+         snprintf(r.file, sizeof r.file, "%s", col[1]);
+         r.off = (uint32_t)strtoul(col[2], NULL, 10);
+         r.nb = (uint8_t)rv_hex(col[3], r.before, 8);
+         r.na = (uint8_t)rv_hex(col[4], r.after, 8);
+         snprintf(r.name, sizeof r.name, "%s", col[5]);
+         if (keep_names) {
+             int dup = 0;
+             for (int i = 0; i < first && !dup; i++) dup = !strcmp(out[i].name, r.name);
+             if (dup) continue;
+         }
+         out[n++] = r;
+     }
+     fclose(f);
+     return n;
+ }
+
+ static void rv_load(const char *title) {
+     char path[MAX_PATH_LEN];
+     rv_path(title, path, sizeof path);
+     g_rv_n = rv_read(path, g_rv, 0, RV_MAX, 0);
+ }
+
+ static int rv_write_file(const char *path, const char *title) {
+     char tmp[MAX_PATH_LEN];
+     snprintf(tmp, sizeof tmp, "%s.flan-new", path);
+     FILE *f = fopen(tmp, "w");
+     if (!f) return -1;
+     fprintf(f, "# Flan Saves values for %s\n# kind\tfile\toffset\tbefore\tafter\tname\n", title);
+     for (int i = 0; i < g_rv_n; i++) {
+         const rv_place *r = &g_rv[i];
+         fprintf(f, "%s\t%s\t%u\t", VF_TYPES[r->type], r->file, r->off);
+         for (int k = 0; k < r->nb; k++) fprintf(f, "%02x", r->before[k]);
+         fputc('\t', f);
+         for (int k = 0; k < r->na; k++) fprintf(f, "%02x", r->after[k]);
+         fprintf(f, "\t%s\n", r->name);
+     }
+     int ok = fflush(f) == 0;
+     ok &= fclose(f) == 0;
+     if (ok && rename(tmp, path) != 0 && !(unlink(path) == 0 && rename(tmp, path) == 0)) ok = 0;
+     if (!ok) unlink(tmp);
+     return ok ? 0 : -1;
+ }
+
+ static int rv_save(const char *title) {
+     mkdir("/data/flan-saves", 0777);
+     mkdir("/data/flan-saves/values", 0777);
+     char path[MAX_PATH_LEN];
+     rv_path(title, path, sizeof path);
+     if (!g_rv_n) { unlink(path); return 0; }
+     return rv_write_file(path, title);
+ }
+
+ /* where the place is in d: where it was if the bytes on either side still match, else the one place in the file the
+  * bytes around it match (both sides, then one side), or -1 */
+ static long rv_locate(const rv_place *r, const uint8_t *d, size_t len) {
+     const size_t sz = (size_t)VF_SIZE[r->type];
+     if (len < sz) return -1;
+     #define RV_B(o) ((o) >= r->nb && !memcmp(d + (o) - r->nb, r->before, r->nb))
+     #define RV_A(o) ((o) + sz + r->na <= len && !memcmp(d + (o) + sz, r->after, r->na))
+     /* where it was, when what's around it there is the same (both sides when both were kept) */
+     const int at_off = r->off + sz <= len;
+     if (at_off && ((!r->nb && !r->na) || ((!r->nb || RV_B(r->off)) && (!r->na || RV_A(r->off))))) return r->off;
+     for (int pass = 0; pass < 3; pass++) {
+         if ((pass == 0 && (!r->nb || !r->na)) || (pass == 1 && !r->nb) || (pass == 2 && !r->na)) continue;
+         /* one place elsewhere with both sides the same beats where it was with only one: else where it was, with one */
+         if (pass == 1 && at_off && ((r->nb && RV_B(r->off)) || (r->na && RV_A(r->off)))) return r->off;
+         long at = -1;
+         int count = 0;
+         for (size_t o = 0; o + sz <= len && count < 2; o++) {
+             int m = pass == 0 ? RV_B(o) && RV_A(o) : pass == 1 ? RV_B(o) : RV_A(o);
+             if (m) { at = (long)o; count++; }
+         }
+         if (count == 1) return at;
+     }
+     #undef RV_B
+     #undef RV_A
+     return -1;
+ }
+
+ static uint32_t rv_id(const char *name) {
+     uint32_t h = 2166136261u;
+     for (const char *c = name; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+     return h;
+ }
+
+ /* the places of one name found in the mounted save: files[] and hits sorted by file */
+ static size_t rv_find(const char *name, int *type, char files[][256], int *nfiles, vf_hit *hits, size_t cap) {
+     size_t n = 0;
+     int typed = 0;
+     *nfiles = 0;
+     for (int i = 0; i < g_rv_n && n < cap; i++) {
+         if (strcmp(g_rv[i].name, name)) continue;
+         /* one kind for the name: a place of another kind (a list joined from a USB drive) would be written at the
+          * wrong width */
+         if (typed && g_rv[i].type != *type) continue;
+         *type = g_rv[i].type;
+         typed = 1;
+         int f = -1;
+         for (int k = 0; k < *nfiles; k++) if (!strcmp(files[k], g_rv[i].file)) f = k;
+         if (f < 0) { if (*nfiles >= 16) continue; f = (*nfiles)++; snprintf(files[f], 256, "%s", g_rv[i].file); }
+         size_t len;
+         uint8_t *d = vf_load(files[f], &len, NULL, NULL, NULL);
+         long at = d ? rv_locate(&g_rv[i], d, len) : -1;
+         free(d);
+         if (at < 0) continue;
+         int dup = 0;
+         for (size_t k = 0; k < n; k++) dup |= hits[k].file == f && hits[k].off == (uint32_t)at;
+         if (!dup) hits[n++] = (vf_hit){(uint16_t)f, (uint32_t)at};
+     }
+     for (size_t i = 1; i < n; i++)
+         for (size_t j = i; j > 0 && (hits[j].file < hits[j - 1].file || (hits[j].file == hits[j - 1].file && hits[j].off < hits[j - 1].off)); j--) {
+             vf_hit x = hits[j]; hits[j] = hits[j - 1]; hits[j - 1] = x;
+         }
+     return n;
+ }
+
+ /* the USB drive's copy of a game's list: /mnt/usbN/FLAN-SAVES/values/<title>.values.txt (the first drive with one) */
+ static int rv_usb_file(const char *title, char *out, size_t cap) {
+     for (int u = 0; u < 8; u++) {
+         struct stat st;
+         snprintf(out, cap, "/mnt/usb%d/FLAN-SAVES/values/%s.values.txt", u, title);
+         if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) return u;
+     }
+     out[0] = 0;
+     return -1;
+ }
+
+ /* the "Remembered Values" group, or nothing when the game has none and no USB list */
+ static void rv_group(gj_buf *out) {
+     const char *title = g_saves[g_mounted_idx].title_id;
+     rv_load(title);
+     char usb[MAX_PATH_LEN];
+     int on_usb = rv_usb_file(title, usb, sizeof usb) >= 0;
+     if (!g_rv_n && !on_usb) return;
+     gj_buf_puts(out, "{\"name\":\"Remembered Values\",\"fields\":[");
+     int first = 1;
+     static vf_hit hits[64];
+     static char files[16][256];
+     for (int i = 0; i < g_rv_n; i++) {
+         int seen = 0;
+         for (int k = 0; k < i && !seen; k++) seen = !strcmp(g_rv[k].name, g_rv[i].name);
+         if (seen) continue;
+         int type = g_rv[i].type, nf = 0;
+         size_t n = rv_find(g_rv[i].name, &type, files, &nf, hits, 64);
+         if (!first) gj_buf_putc(out, ',');
+         first = 0;
+         gj_buf_printf(out, "{\"id\":\"rv.%08x\",\"label\":\"", rv_id(g_rv[i].name));
+         gj_buf_esc(out, g_rv[i].name);
+         if (!n) {
+             gj_buf_puts(out, "\",\"type\":\"info\",\"value\":\"Not in this save\",\"desc\":\"The bytes around it weren't found in this save's files.\","
+                              "\"experimental\":false,\"readonly\":true}");
+             continue;
+         }
+         size_t len;
+         uint8_t *d = vf_load(files[hits[0].file], &len, NULL, NULL, NULL);
+         double v = d && hits[0].off + (size_t)VF_SIZE[type] <= len ? vf_value(d + hits[0].off, type) : 0;
+         free(d);
+         gj_buf_printf(out, "\",\"type\":\"%s\",\"value\":", VF_FLOAT(type) ? "float" : "int");
+         vf_num(out, v, type);
+         static const char *const MAXS[VF_NT] = {"255", "32767", "2147483647", "9007199254740992", "3.4e38", "1.7e308", "32767", "2147483647", "3.4e38"};
+         static const char *const MINS[VF_NT] = {"0", "-32768", "-2147483648", "-9007199254740992", "-3.4e38", "-1.7e308", "-32768", "-2147483648", "-3.4e38"};
+         gj_buf_printf(out, ",\"min\":%s,\"max\":%s,\"step\":%s,\"desc\":\"", MINS[type], MAXS[type], VF_FLOAT(type) ? "0.01" : "1");
+         char desc[400];
+         snprintf(desc, sizeof desc, "%s in %s%s, %zu place%s. A backup of each file is made first.", VF_LABELS[type],
+                  files[0], nf > 1 ? " and others" : "", n, n == 1 ? "" : "s");
+         gj_buf_esc(out, desc);
+         gj_buf_puts(out, "\",\"experimental\":true,\"readonly\":false}");
+     }
+     if (g_rv_n) {
+         gj_buf_printf(out, "%s{\"id\":\"rv.forget\",\"label\":\"Forget a Value\",\"type\":\"enum\",\"value\":\"none\",\"options\":["
+                            "{\"value\":\"none\",\"label\":\"Keep Them All\"}", first ? "" : ",");
+         first = 0;
+         for (int i = 0; i < g_rv_n; i++) {
+             int seen = 0;
+             for (int k = 0; k < i && !seen; k++) seen = !strcmp(g_rv[k].name, g_rv[i].name);
+             if (seen) continue;
+             gj_buf_puts(out, ",{\"value\":\"");
+             gj_buf_esc(out, g_rv[i].name);
+             gj_buf_puts(out, "\",\"label\":\"");
+             gj_buf_esc(out, g_rv[i].name);
+             gj_buf_puts(out, "\"}");
+         }
+         gj_buf_puts(out, "],\"desc\":\"Takes a value off this game's list. The save isn't changed.\",\"experimental\":false,\"readonly\":false},"
+                          "{\"id\":\"rv.export\",\"label\":\"Copy the List to USB\",\"type\":\"bool\",\"value\":false,"
+                          "\"desc\":\"Writes this game's list to FLAN-SAVES/values on the USB drive, to share it or keep it.\","
+                          "\"experimental\":false,\"readonly\":false}");
+     }
+     if (on_usb) {
+         gj_buf_printf(out, "%s{\"id\":\"rv.import\",\"label\":\"Add the List on USB\",\"type\":\"bool\",\"value\":false,"
+                            "\"desc\":\"Adds the values in FLAN-SAVES/values on the USB drive to this game's list. Names already on it are kept as they are.\","
+                            "\"experimental\":false,\"readonly\":false}", first ? "" : ",");
+     }
+     gj_buf_puts(out, "]},");
+ }
+
+ /* Remember As: the finder's places, named */
+ static int rv_remember(const char *name, char *err, size_t err_sz) {
+     if (!g_vf.nhits || g_vf.nhits > VF_WRITE_MAX) { snprintf(err, err_sz, "bad_request: search until %d places or fewer are left", VF_WRITE_MAX); return -1; }
+     char nm[48];
+     size_t l = 0;
+     for (const char *c = name; *c && l < sizeof nm - 1; c++) nm[l++] = (*c == '\t' || *c == '\n' || *c == '\r') ? ' ' : *c;
+     while (l && nm[l - 1] == ' ') l--;
+     nm[l] = 0;
+     if (!nm[0]) { snprintf(err, err_sz, "bad_value: give the value a name"); return -1; }
+     const char *title = g_saves[g_mounted_idx].title_id;
+     rv_load(title);
+     int w = 0;
+     for (int i = 0; i < g_rv_n; i++) if (strcmp(g_rv[i].name, nm)) g_rv[w++] = g_rv[i];
+     g_rv_n = w;
+     const size_t sz = (size_t)VF_SIZE[g_vf.type];
+     int cur = -1;
+     uint8_t *d = NULL;
+     size_t len = 0;
+     for (size_t i = 0; i < g_vf.nhits && g_rv_n < RV_MAX; i++) {
+         if (g_vf.hits[i].file != cur) { free(d); cur = g_vf.hits[i].file; d = vf_load(g_vf.files[cur], &len, NULL, NULL, NULL); }
+         uint32_t o = g_vf.hits[i].off;
+         if (!d || o + sz > len) continue;
+         rv_place *r = &g_rv[g_rv_n++];
+         memset(r, 0, sizeof *r);
+         r->type = g_vf.type;
+         snprintf(r->file, sizeof r->file, "%s", g_vf.files[cur]);
+         r->off = o;
+         r->nb = (uint8_t)(o < 8 ? o : 8);
+         memcpy(r->before, d + o - r->nb, r->nb);
+         r->na = (uint8_t)(len - o - sz < 8 ? len - o - sz : 8);
+         memcpy(r->after, d + o + sz, r->na);
+         snprintf(r->name, sizeof r->name, "%s", nm);
+     }
+     free(d);
+     if (rv_save(title) < 0) { snprintf(err, err_sz, "Couldn't write the list of values"); return -1; }
+     logprintf("[Flan Saves] remembered value \"%s\" (%zu place(s)) for %s\n", nm, g_vf.nhits, title);
+     return 0;
+ }
+
+ /* the rv. edits and Remember As; changed gets what was done. 0 ok, 1 none of them in the body */
+ static int rv_apply(const char *body, size_t body_len, gj_buf *changed, char *err, size_t err_sz) {
+     const uint8_t *t = (const uint8_t *)body;
+     gj_span root, edits;
+     if (gj_value(t, body_len, 0, &root) < 0 || gj_member(t, body_len, root.s, "edits", &edits) != 0 || t[edits.s] != '[') return 1;
+     const char *title = g_saves[g_mounted_idx].title_id;
+     size_t k = 0;
+     gj_array_len(t, body_len, edits.s, &k);
+     int did = 0;
+     for (size_t i = 0; i < k; i++) {
+         gj_span el, idv, vv;
+         char id[32] = {0}, txt[200] = {0};
+         if (gj_array_n(t, body_len, edits.s, i, &el) != 0 || gj_member(t, body_len, el.s, "id", &idv) != 0 ||
+             gj_member(t, body_len, el.s, "value", &vv) != 0) continue;
+         gj_tok_str(t, idv, id, sizeof id);
+         if (strncmp(id, "rv.", 3) && strcmp(id, "finder.remember")) continue;
+         if (gj_tok_is_string(t, vv)) gj_tok_str(t, vv, txt, sizeof txt);
+         else { size_t l = vv.e - vv.s < sizeof txt - 1 ? vv.e - vv.s : sizeof txt - 1; memcpy(txt, body + vv.s, l); txt[l] = 0; }
+         char line[300];
+         if (!strcmp(id, "finder.remember")) {
+             if (!txt[0]) continue;
+             if (rv_remember(txt, err, err_sz) < 0) return -1;
+             snprintf(line, sizeof line, "Remembered as %s", txt);
+         } else if (!strcmp(id, "rv.forget")) {
+             if (!strcmp(txt, "none")) continue;
+             rv_load(title);
+             int w = 0;
+             for (int q = 0; q < g_rv_n; q++) if (strcmp(g_rv[q].name, txt)) g_rv[w++] = g_rv[q];
+             g_rv_n = w;
+             if (rv_save(title) < 0) { snprintf(err, err_sz, "Couldn't write the list of values"); return -1; }
+             snprintf(line, sizeof line, "Forgot %s", txt);
+         } else if (!strcmp(id, "rv.export")) {
+             if (strcmp(txt, "true")) continue;
+             int u = writable_usb();
+             if (u < 0) { snprintf(err, err_sz, "Connect a USB drive Flan Saves can write to"); return -1; }
+             rv_load(title);
+             char dir[64], path[MAX_PATH_LEN];
+             snprintf(dir, sizeof dir, "/mnt/usb%d/FLAN-SAVES", u);
+             mkdir(dir, 0777);
+             snprintf(dir, sizeof dir, "/mnt/usb%d/FLAN-SAVES/values", u);
+             mkdir(dir, 0777);
+             snprintf(path, sizeof path, "%s/%s.values.txt", dir, title);
+             if (rv_write_file(path, title) < 0) { snprintf(err, err_sz, "Couldn't write %s: %s", path, strerror(errno)); return -1; }
+             sync();
+             snprintf(line, sizeof line, "List copied to %s", path);
+         } else if (!strcmp(id, "rv.import")) {
+             if (strcmp(txt, "true")) continue;
+             char usb[MAX_PATH_LEN];
+             if (rv_usb_file(title, usb, sizeof usb) < 0) { snprintf(err, err_sz, "No list for this game on the USB drive"); return -1; }
+             rv_load(title);
+             int before = g_rv_n;
+             g_rv_n = rv_read(usb, g_rv, g_rv_n, RV_MAX, 1);
+             if (rv_save(title) < 0) { snprintf(err, err_sz, "Couldn't write the list of values"); return -1; }
+             snprintf(line, sizeof line, "%d place%s added from the USB drive", g_rv_n - before, g_rv_n - before == 1 ? "" : "s");
+         } else {
+             uint32_t want = (uint32_t)strtoul(id + 3, NULL, 16);
+             rv_load(title);
+             const char *name = NULL;
+             for (int q = 0; q < g_rv_n && !name; q++) if (rv_id(g_rv[q].name) == want) name = g_rv[q].name;
+             if (!name) { snprintf(err, err_sz, "That value isn't on this game's list any more"); return -1; }
+             static vf_hit hits[64];
+             static char files[16][256];
+             int type = 0, nf = 0;
+             size_t n = rv_find(name, &type, files, &nf, hits, 64);
+             if (!n) { snprintf(err, err_sz, "%s isn't in this save", name); return -1; }
+             double v = strtod(txt, NULL);
+             if (vf_write_at(type, v, files, hits, n, err, err_sz) < 0) return -1;
+             snprintf(line, sizeof line, VF_FLOAT(type) ? "%s -> %.6g" : "%s -> %.0f", name, v);
+         }
+         if (changed->len) gj_buf_putc(changed, ',');
+         gj_buf_putc(changed, '"');
+         gj_buf_esc(changed, line);
+         gj_buf_putc(changed, '"');
+         did++;
+     }
+     return did ? 0 : 1;
+ }
+
+ /* Compare With Another Save: the places found here that hold lo..hi in the other save of the game (its files read
+  * with this one closed, then this one opened again) */
+ static int vf_filter_other(const char *other_name, double lo, double hi, char *err, size_t err_sz) {
+     const int cur = g_mounted_idx;
+     const save_entry_t *s = &g_saves[cur];
+     int other = -1;
+     for (int i = 0; i < g_save_count && other < 0; i++)
+         if (i != cur && !strcmp(g_saves[i].title_id, s->title_id) && !strcmp(g_saves[i].user_id, s->user_id) &&
+             !strcmp(g_saves[i].save_name, other_name) && !g_saves[i].is_usb && !g_saves[i].is_backup) other = i;
+     if (other < 0) { snprintf(err, err_sz, "The other save isn't in the list any more. Refresh the list."); return -1; }
+     if (!g_vf.nhits) return 0;
+     uint8_t **od = calloc((size_t)g_vf.nfiles, sizeof *od);
+     size_t *ol = calloc((size_t)g_vf.nfiles, sizeof *ol);
+     if (!od || !ol) { free(od); free(ol); snprintf(err, err_sz, "out_of_memory"); return -1; }
+     if (unmount_save() != 0) { free(od); free(ol); snprintf(err, err_sz, "Couldn't close this save to read the other one"); return -1; }
+     int rc = 0;
+     if (mount_save(other) == 0) {
+         for (size_t i = 0; i < g_vf.nhits; i++) {
+             int f = g_vf.hits[i].file;
+             if (!od[f]) od[f] = vf_load(g_vf.files[f], &ol[f], NULL, NULL, NULL);
+         }
+         g_mount_discard_changes = 1;
+         unmount_save();
+     } else { snprintf(err, err_sz, "Couldn't open the other save"); rc = -1; }
+     if (mount_save(cur) != 0) { snprintf(err, err_sz, "Couldn't open this save again"); rc = -1; }
+     if (rc == 0) {
+         if (hi < lo) hi = lo;
+         int type = g_vf.type, sz = VF_SIZE[type];
+         int range = hi > lo || VF_FLOAT(type);
+         if (VF_FLOAT(type) && hi == lo) { lo -= 0.005; hi += 0.005; }
+         uint8_t pat[8];
+         vf_encode(type, lo, pat);
+         size_t w = 0;
+         for (size_t i = 0; i < g_vf.nhits; i++) {
+             int f = g_vf.hits[i].file;
+             uint32_t o = g_vf.hits[i].off;
+             if (od[f] && o + (size_t)sz <= ol[f] && vf_match(od[f] + o, type, pat, sz, range, lo, hi)) g_vf.hits[w++] = g_vf.hits[i];
+         }
+         g_vf.nhits = w;
+         if (g_vf.nhits <= VF_WRITE_MAX * 8) vf_dedupe();
+     }
+     for (int f = 0; f < g_vf.nfiles; f++) free(od[f]);
+     free(od);
+     free(ol);
+     return rc;
+ }
+
+ /* an edit for the finder itself in the body (finder.remember is a Remembered Values edit) */
+ static int has_finder_edit(const char *body) {
+     for (const char *p = body; (p = strstr(p, "\"finder.")); p += 8)
+         if (strncmp(p, "\"finder.remember\"", 17)) return 1;
+     return 0;
+ }
+ static int g_rv_wrote;   /* the request's Remembered Values edits were written before a later step */
+ static int game_finder_impl(int apply, const char *body, size_t body_len, gj_buf *out, char *err, size_t err_sz);
  static int game_finder(int apply, const char *body, size_t body_len, gj_buf *out, char *err, size_t err_sz) {
+     g_rv_wrote = 0;
+     int rc = game_finder_impl(apply, body, body_len, out, err, err_sz);
+     if (rc < 0 && g_rv_wrote) {
+         /* the reply says what happened: the values before it are in the save */
+         char *dot = strstr(err, " The save is as it was.");
+         if (dot) *dot = 0;
+         size_t l = strlen(err);
+         snprintf(err + l, err_sz - l, " The changes asked for before it were already written.");
+     }
+     return rc;
+ }
+ static int game_finder_impl(int apply, const char *body, size_t body_len, gj_buf *out, char *err, size_t err_sz) {
      int same = !strcmp(g_vf.save, g_saves[g_mounted_idx].path) && g_vf.searches;
+     /* Remembered Values (and Remember As) first, then Save Data's edits, then the finder's search */
+     gj_buf rvc;
+     gj_buf_init(&rvc);
+     if (apply && (strstr(body, "\"rv.") || strstr(body, "\"finder.remember\""))) {
+         if (rv_apply(body, body_len, &rvc, err, err_sz) < 0) { g_rv_wrote = rvc.len > 0; gj_buf_free(&rvc); return -1; }
+         g_rv_wrote = rvc.len > 0;
+     }
      if (apply && strstr(body, "\"u.")) {
          gj_buf changed;
          gj_buf_init(&changed);
+         if (rvc.len) gj_buf_put(&changed, rvc.data, rvc.len);
+         gj_buf_free(&rvc);
          int ne = 0;
          int rc = universal_apply(body, body_len, &changed, &ne, err, err_sz);
-         if (rc == 0) {
-             gj_buf_puts(out, "{\"ok\":true,\"snapshot\":null,\"changed\":[");
-             if (changed.len) gj_buf_put(out, changed.data, changed.len);
-             gj_buf_puts(out, "]}");
+         if (rc != 0 || !has_finder_edit(body)) {
+             if (rc == 0) {
+                 gj_buf_puts(out, "{\"ok\":true,\"snapshot\":null,\"changed\":[");
+                 if (changed.len) gj_buf_put(out, changed.data, changed.len);
+                 gj_buf_puts(out, "]}");
+             }
+             gj_buf_free(&changed);
+             return rc;
          }
-         gj_buf_free(&changed);
-         return rc;
+         /* the finder's edits in the same request come next; what changed so far is reported with them */
+         g_rv_wrote = 1;
+         rvc = changed;
      }
      if (apply) {
          /* {"confirm":true,"edits":[{"id","old","value"}]} */
@@ -6740,20 +10394,26 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              return -1;
          }
          int type = same ? g_vf.type : VF_I32, have_find = 0, have_again = 0, have_write = 0, have_unknown = 0, how = -1;
-         double find = 0, again = 0, wv = 0;
+         int have_type = 0, have_find_to = 0, have_again_to = 0, have_other_value = 0;
+         double find = 0, again = 0, wv = 0, find_to = 0, again_to = 0, other_value = 0;
+         char other[200] = "";
          size_t k = 0;
          gj_array_len(t, body_len, edits.s, &k);
          for (size_t i = 0; i < k; i++) {
              gj_span el, idv, vv;
-             char id[32] = {0}, txt[64] = {0};
+             char id[32] = {0}, txt[200] = {0};
              if (gj_array_n(t, body_len, edits.s, i, &el) != 0 || gj_member(t, body_len, el.s, "id", &idv) != 0 ||
                  gj_member(t, body_len, el.s, "value", &vv) != 0) continue;
              gj_tok_str(t, idv, id, sizeof(id));
              if (gj_tok_is_string(t, vv)) gj_tok_str(t, vv, txt, sizeof(txt));
              else { size_t l = vv.e - vv.s < sizeof(txt) - 1 ? vv.e - vv.s : sizeof(txt) - 1; memcpy(txt, body + vv.s, l); txt[l] = 0; }
              double x = strtod(txt, NULL);
-             if (!strcmp(id, "finder.type")) { for (int q = 0; q < 6; q++) if (!strcmp(txt, VF_TYPES[q])) type = q; }
+             if (!strcmp(id, "finder.type")) { have_type = 1; for (int q = 0; q < VF_NT; q++) if (!strcmp(txt, VF_TYPES[q])) type = q; }
              else if (!strcmp(id, "finder.find")) { have_find = 1; find = x; }
+             else if (!strcmp(id, "finder.find_to")) { have_find_to = 1; find_to = x; }
+             else if (!strcmp(id, "finder.again_to")) { have_again_to = 1; again_to = x; }
+             else if (!strcmp(id, "finder.other")) { if (strcmp(txt, "none")) snprintf(other, sizeof other, "%s", txt); }
+             else if (!strcmp(id, "finder.other_value")) { have_other_value = 1; other_value = x; }
              else if (!strcmp(id, "finder.again")) { have_again = 1; again = x; }
              else if (!strcmp(id, "finder.write")) { have_write = 1; wv = x; }
              else if (!strcmp(id, "finder.unknown")) have_unknown = !strcmp(txt, "true");
@@ -6762,18 +10422,51 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  for (int q = 0; q < 4; q++) if (!strcmp(txt, HOW[q])) how = q;
              }
          }
+         int any = have_type || have_find || have_again || have_write || have_unknown || how >= 0 || have_find_to ||
+                   have_again_to || other[0] || have_other_value;
+         if (have_other_value && !other[0] && !have_find && !have_again) {
+             gj_buf_free(&rvc);
+             snprintf(err, err_sz, "bad_request: choose the other save in Compare With Another Save too");
+             return -1;
+         }
+         if (!any) {
+             /* only Remembered Values edits */
+             gj_buf_puts(out, "{\"ok\":true,\"snapshot\":null,\"changed\":[");
+             if (rvc.len) gj_buf_put(out, rvc.data, rvc.len);
+             gj_buf_puts(out, "]}");
+             gj_buf_free(&rvc);
+             return 0;
+         }
          int rc;
          const char *what;
          if (have_write) { rc = vf_write(wv, err, err_sz); what = "written"; }
          else if (how >= 0 && same && g_vf.unknown && type == g_vf.type) { rc = vf_compare(how, err, err_sz); what = "left"; }
          else if (have_unknown) { vf_start_unknown(type); rc = 0; what = "noted"; }
-         else if (have_again && same && type == g_vf.type) { rc = vf_search(0, type, again, err, err_sz); what = "found"; }
-         else { rc = vf_search(1, type, have_find ? find : have_again ? again : 0, err, err_sz); what = "found"; }
-         if (rc < 0) return -1;
+         else if ((have_again || have_again_to) && same && type == g_vf.type) {
+             double a = have_again ? again : g_vf.last;
+             rc = vf_search(0, type, a, have_again_to ? again_to : a, err, err_sz);
+             what = "found";
+         } else if (other[0] && same && !have_find && !have_find_to && type == g_vf.type) {
+             rc = 0;                                  /* only the other save's value given: the places found so far */
+             what = "found";
+         } else {
+             double f = have_find ? find : have_again ? again : 0;
+             rc = vf_search(1, type, f, have_find_to ? find_to : f, err, err_sz);
+             what = "found";
+         }
+         if (rc == 0 && other[0] && !have_write && how < 0 && !have_unknown) {
+             rc = vf_filter_other(other, other_value, other_value, err, err_sz);
+             what = "found in both saves";
+         }
+         if (rc < 0) { gj_buf_free(&rvc); return -1; }
          size_t places = g_vf.all ? g_vf.nall : g_vf.nhits;
-         gj_buf_printf(out, "{\"ok\":true,\"snapshot\":null,\"changed\":[\"%zu place%s %s\"]}", places, places == 1 ? "" : "s", what);
+         gj_buf_puts(out, "{\"ok\":true,\"snapshot\":null,\"changed\":[");
+         if (rvc.len) { gj_buf_put(out, rvc.data, rvc.len); gj_buf_putc(out, ','); }
+         gj_buf_printf(out, "\"%zu place%s %s\"]}", places, places == 1 ? "" : "s", what);
+         gj_buf_free(&rvc);
          return 0;
      }
+     gj_buf_free(&rvc);
      int type = same ? g_vf.type : VF_I32;
      char game[128], stitle[128], sdetail[256];
      save_identity(game, sizeof(game), stitle, sizeof(stitle), sdetail, sizeof(sdetail));
@@ -6846,15 +10539,48 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          gj_buf_free(&groups);
          for (size_t i = 0; i < nuf; i++) { free((void *)uf[i].key); free(uf[i].data); }
      }
+     rv_group(out);
      gj_buf_puts(out, "{\"name\":\"Find a Value\",\"fields\":[");
      gj_buf_printf(out, "{\"id\":\"finder.type\",\"label\":\"Kind of Number\",\"type\":\"enum\",\"value\":\"%s\",\"options\":[", VF_TYPES[type]);
-     for (int q = 0; q < 6; q++) gj_buf_printf(out, "%s{\"value\":\"%s\",\"label\":\"%s\"}", q ? "," : "", VF_TYPES[q], VF_LABELS[q]);
+     for (int q = 0; q < VF_NT; q++) gj_buf_printf(out, "%s{\"value\":\"%s\",\"label\":\"%s\"}", q ? "," : "", VF_TYPES[q], VF_LABELS[q]);
      gj_buf_puts(out, "],\"desc\":\"Most counters, money and stats are whole numbers. Changing this starts a new search.\",\"experimental\":false,\"readonly\":false},");
-     const char *num_type = type >= VF_F32 ? "float" : "int";
-     const char *step = type >= VF_F32 ? "0.01" : "1";
+     const char *num_type = VF_FLOAT(type) ? "float" : "int";
+     const char *step = VF_FLOAT(type) ? "0.01" : "1";
      gj_buf_printf(out, "{\"id\":\"finder.find\",\"label\":\"Search For\",\"type\":\"%s\",\"value\":", num_type);
      vf_num(out, same ? g_vf.last : 0, type);
      gj_buf_printf(out, ",\"min\":-2147483648,\"max\":4294967295,\"step\":%s,\"desc\":\"Enter the value the game shows now, then press Save to search this save for it.\",\"experimental\":false,\"readonly\":false}", step);
+     gj_buf_printf(out, ",{\"id\":\"finder.find_to\",\"label\":\"Up To\",\"type\":\"%s\",\"value\":", num_type);
+     vf_num(out, same ? g_vf.last : 0, type);
+     gj_buf_printf(out, ",\"min\":-2147483648,\"max\":4294967295,\"step\":%s,\"desc\":\"To search for anything between two numbers (a value the game rounds or shows as a bar), enter the higher one here. Left at or below Search For, only that number is searched for.\",\"experimental\":false,\"readonly\":false}", step);
+     {
+         /* the other saves of this game, to search for a value that differs between two saves */
+         const save_entry_t *ms = &g_saves[g_mounted_idx];
+         int others = 0;
+         for (int i = 0; i < g_save_count; i++)
+             others += i != g_mounted_idx && !strcmp(g_saves[i].title_id, ms->title_id) && !strcmp(g_saves[i].user_id, ms->user_id) &&
+                       !g_saves[i].is_usb && !g_saves[i].is_backup;
+         if (others) {
+             gj_buf_puts(out, ",{\"id\":\"finder.other\",\"label\":\"Compare With Another Save\",\"type\":\"enum\",\"value\":\"none\",\"options\":["
+                              "{\"value\":\"none\",\"label\":\"No Other Save\"}");
+             for (int i = 0; i < g_save_count; i++) {
+                 if (i == g_mounted_idx || strcmp(g_saves[i].title_id, ms->title_id) || strcmp(g_saves[i].user_id, ms->user_id) ||
+                     g_saves[i].is_usb || g_saves[i].is_backup) continue;
+                 const char *nm = g_saves[i].save_name;
+                 if (!strncmp(nm, "sdimg_", 6)) nm += 6;
+                 char label[48];
+                 snprintf(label, sizeof label, "%s", nm);
+                 gj_buf_puts(out, ",{\"value\":\"");
+                 gj_buf_esc(out, g_saves[i].save_name);
+                 gj_buf_puts(out, "\",\"label\":\"");
+                 gj_buf_esc(out, label);
+                 gj_buf_puts(out, "\"}");
+             }
+             gj_buf_puts(out, "],\"desc\":\"When another save of this game holds a different number for the same thing, choose it and enter its number below: only the places holding both numbers stay.\",\"experimental\":false,\"readonly\":false}");
+             gj_buf_printf(out, ",{\"id\":\"finder.other_value\",\"label\":\"Its Value in That Save\",\"type\":\"%s\",\"value\":0,"
+                                "\"min\":-2147483648,\"max\":4294967295,\"step\":%s,\"desc\":\"The number the game shows for it in the other save.\",\"experimental\":false,\"readonly\":false}",
+                           num_type, step);
+         }
+     }
      gj_buf_puts(out, ",{\"id\":\"finder.unknown\",\"label\":\"Search Without a Number\",\"type\":\"bool\",\"value\":false,"
                       "\"desc\":\"For a value the game doesn't show as a number, like a health bar. Turn this on and press Save to note every value now. After it changes in the game, say how it changed.\","
                       "\"experimental\":false,\"readonly\":false}");
@@ -6885,7 +10611,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  if (!d || g_vf.hits[i].off + (size_t)VF_SIZE[type] > len) continue;
                  double x = vf_value(d + g_vf.hits[i].off, type);
                  if (!i) now = x;
-                 vl += (size_t)snprintf(vals + vl, sizeof(vals) - vl, type >= VF_F32 ? "%s%.6g" : "%s%.0f", vl ? ", " : "", x);
+                 vl += (size_t)snprintf(vals + vl, sizeof(vals) - vl, VF_FLOAT(type) ? "%s%.6g" : "%s%.0f", vl ? ", " : "", x);
              }
              free(d);
              if (vl) {
@@ -6898,12 +10624,18 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              gj_buf_printf(out, ",{\"id\":\"finder.again\",\"label\":\"Search Again For\",\"type\":\"%s\",\"value\":", num_type);
              vf_num(out, g_vf.last, type);
              gj_buf_printf(out, ",\"min\":-2147483648,\"max\":4294967295,\"step\":%s,\"desc\":\"After the value changes in the game, enter the new one: only the places that changed to it stay.\",\"experimental\":false,\"readonly\":false}", step);
+             gj_buf_printf(out, ",{\"id\":\"finder.again_to\",\"label\":\"Again, Up To\",\"type\":\"%s\",\"value\":", num_type);
+             vf_num(out, g_vf.last, type);
+             gj_buf_printf(out, ",\"min\":-2147483648,\"max\":4294967295,\"step\":%s,\"desc\":\"For a range: the higher number. Left at or below Search Again For, only that number is searched for.\",\"experimental\":false,\"readonly\":false}", step);
          }
          if (g_vf.nhits && g_vf.nhits <= VF_WRITE_MAX) {
              gj_buf_printf(out, ",{\"id\":\"finder.write\",\"label\":\"Change It To\",\"type\":\"%s\",\"value\":", num_type);
              vf_num(out, now, type);
              gj_buf_printf(out, ",\"min\":-2147483648,\"max\":4294967295,\"step\":%s,\"desc\":\"Writes the new value in all %zu place%s. A backup of each file is made first.\",\"experimental\":true,\"readonly\":false}",
                            step, g_vf.nhits, g_vf.nhits == 1 ? "" : "s");
+             gj_buf_puts(out, ",{\"id\":\"finder.remember\",\"label\":\"Remember It As\",\"type\":\"string\",\"value\":\"\",\"maxLength\":40,"
+                              "\"desc\":\"Give it a name, like Money. It then shows in Remembered Values in every save of this game, to see and change it without searching again.\","
+                              "\"experimental\":false,\"readonly\":false}");
          }
      }
      gj_buf_puts(out, "]}");
@@ -6959,11 +10691,13 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          struct { rd_file *nw, *orig; const char *path; } W[2] = {{&go, &game, gpath}, {&so, &sys, spath}};
          for (int k = 0; rc == 0 && k < 2; k++) {
              if (!W[k].nw->data) continue;
-             char bname[300];
-             snprintf(bname, sizeof(bname), "%s-%s", g_saves[g_mounted_idx].save_name, W[k].orig->key);
-             game_backup(tid, bname, W[k].orig->data, W[k].orig->len);
+             game_backup(tid, g_saves[g_mounted_idx].save_name, W[k].orig->key, W[k].orig->data, W[k].orig->len);
              if (game_write_checked(W[k].path, W[k].nw->data, W[k].nw->len, W[k].orig->data, W[k].orig->len) < 0) {
-                 snprintf(err, err_sz, "Couldn't write %s (left as it was)", W[k].orig->key);
+                 int undone = 1;   /* the file written before it is put back too */
+                 for (int j = 0; j < k; j++)
+                     if (W[j].nw->data) undone &= game_write_checked(W[j].path, W[j].orig->data, W[j].orig->len, W[j].nw->data, W[j].nw->len) == 0;
+                 snprintf(err, err_sz, undone ? "Couldn't write %s. The save is as it was." :
+                          "Couldn't write %s, and the file written before it couldn't be put back. Use Restore a Backup.", W[k].orig->key);
                  rc = -1;
              }
          }
@@ -7002,7 +10736,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          rd_file o;
          rc = dd2_apply_json(&f, body, body_len, &o, out, err, err_sz);
          if (rc == 0) {
-             game_backup(g_saves[g_mounted_idx].title_id, g_saves[g_mounted_idx].save_name, d, len);
+             game_backup(g_saves[g_mounted_idx].title_id, g_saves[g_mounted_idx].save_name, name, d, len);
              if (game_write_checked(path, o.data, o.len, d, len) < 0) { snprintf(err, err_sz, "Couldn't write %s (left as it was)", name); rc = -1; }
              else logprintf("[Flan Saves] Dragon's Dogma 2 apply: %s written (%zu bytes)\n", name, o.len);
              free((void *)o.key);
@@ -7094,10 +10828,12 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          char *body = NULL;
          size_t body_len = 0;
          char err[256] = {0};
-         if (gta6_read_body(sock, req, n, 256 * 1024, &body, &body_len, err, sizeof(err)) < 0) {
+         if (gta6_read_body(sock, req, n, 256 * 1024, &body, &body_len, err, sizeof(err)) == 0) req_body(body, body_len);
+         else {
              gta6_send_error(sock, err);
              return;
          }
+         if ((is_apply || is_restore) && mounted_refused(sock, url)) { free(body); return; }
          char *json = NULL;
          int rc;
          if (is_apply) {
@@ -7131,7 +10867,11 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          gj_buf out;
          gj_buf_init(&out);
          gj_buf_puts(&out, "{\"ok\":true,\"raw\":");
-         int rc = uv_browse(uf, nuf, section, rpath[0] ? rpath : "[]", (size_t)strtoul(roff, NULL, 10), &out, err, sizeof(err));
+         /* find=<text>: every value whose name or value has the text, with where it is */
+         char rfind[200] = {0};
+         if ((p = strstr(url, "find=")) != NULL) url_param_decode(p + 5, rfind, sizeof(rfind));
+         int rc = rfind[0] ? uv_find(uf, nuf, rfind, &out, err, sizeof(err))
+                           : uv_browse(uf, nuf, section, rpath[0] ? rpath : "[]", (size_t)strtoul(roff, NULL, 10), &out, err, sizeof(err));
          gj_buf_puts(&out, "}");
          for (size_t i = 0; i < nuf; i++) { free((void *)uf[i].key); free(uf[i].data); }
          if (rc < 0) gta6_send_error(sock, err);
@@ -7162,6 +10902,38 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          char *body = NULL;
          size_t body_len = 0;
          if (apply && gta6_read_body(sock, req, n, 256 * 1024, &body, &body_len, err, sizeof(err)) < 0) { gta6_send_error(sock, err); return; }
+         if (apply) req_body(body, body_len);
+         if (apply && mounted_refused(sock, url)) { free(body); return; }         if (apply && strstr(body, "\"backup.restore\"")) {
+             /* Restore a Backup, by itself: other changes in the same request are not made */
+             const uint8_t *t = (const uint8_t *)body;
+             gj_span root, eds;
+             size_t k = 0;
+             char when[32] = {0};
+             int others = 0;
+             if (gj_value(t, body_len, 0, &root) == 0 && gj_member(t, body_len, root.s, "edits", &eds) == 0 && t[eds.s] == '[') {
+                 gj_array_len(t, body_len, eds.s, &k);
+                 for (size_t i = 0; i < k; i++) {
+                     gj_span el, idv, vv;
+                     char id[48] = {0};
+                     if (gj_array_n(t, body_len, eds.s, i, &el) != 0 || gj_member(t, body_len, el.s, "id", &idv) != 0) continue;
+                     gj_tok_str(t, idv, id, sizeof id);
+                     if (!strcmp(id, "backup.restore") && gj_member(t, body_len, el.s, "value", &vv) == 0) gj_tok_str(t, vv, when, sizeof when);
+                     else others++;
+                 }
+             }
+             if (when[0] && strcmp(when, "none")) {
+                 free(body);
+                 if (others) { gta6_send_error(sock, "Restore a backup by itself: undo the other changes first, then save again."); return; }
+                 gj_buf rb;
+                 gj_buf_init(&rb);
+                 char rerr[256] = {0};
+                 if (gb_restore(strtol(when, NULL, 10), &rb, rerr, sizeof(rerr)) < 0) gta6_send_error(sock, rerr);
+                 else http_json(sock, rb.data ? rb.data : "{\"ok\":true}");
+                 gj_buf_free(&rb);
+                 return;
+             }
+         }
+
          gj_buf out;
          gj_buf_init(&out);
          int rc;
@@ -7255,6 +11027,30 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (rc == 1) { gj_buf_free(&out); gj_buf_init(&out); rc = game_finder(apply, body, body_len, &out, err, sizeof(err)); }
          }
          free(body);
+         /* every editor's inspect gets the Backups group, after the editor's own groups */
+         if (rc >= 0 && !apply && out.data) {
+             char *gs = strstr(out.data, "\"groups\":[");
+             if (gs) {
+                 char *end = gs + 9;   /* the [ */
+                 int depth = 0, in_str = 0;
+                 for (; *end; end++) {
+                     if (in_str) { if (*end == '\\' && end[1]) end++; else if (*end == '"') in_str = 0; continue; }
+                     if (*end == '"') in_str = 1;
+                     else if (*end == '[' || *end == '{') depth++;
+                     else if (*end == ']' || *end == '}') { if (--depth == 0) break; }
+                 }
+                 if (*end == ']') {
+                     gj_buf nb;
+                     gj_buf_init(&nb);
+                     gj_buf_put(&nb, out.data, (size_t)(end - out.data));
+                     if (end[-1] != '[') gj_buf_putc(&nb, ',');
+                     gb_group(&nb);
+                     gj_buf_puts(&nb, end);
+                     gj_buf_free(&out);
+                     out = nb;
+                 }
+             }
+         }
          if (rc < 0) gta6_send_error(sock, err);
          else http_json(sock, out.data ? out.data : "{}");
          gj_buf_free(&out);
@@ -7678,20 +11474,13 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              struct dirent *ue;
              while ((ue = readdir(home))) {
                  if (ue->d_name[0] == '.') continue;
-                 char upath[MAX_PATH_LEN];
-                 snprintf(upath, sizeof(upath), "/user/home/%s/username.dat", ue->d_name);
                  char uname[17] = {0};
-                 int fd = open(upath, O_RDONLY);
-                 if (fd >= 0) {
-                     read(fd, uname, 16);
-                     uname[16] = 0;
-                     close(fd);
-                 }
+                 uint64_t uaid = 0;
+                 user_profile(ue->d_name, uname, &uaid);
                  if (!uname[0]) snprintf(uname, sizeof(uname), "User %s", ue->d_name);
                  for (char *c = uname; *c; c++) if (*c == '"' || *c == '\\' || (unsigned char)*c < 0x20) *c = '_';
-                 uint64_t uaid = 0;
                  char aid_txt[24] = "";
-                 if (get_account_id_for_user(ue->d_name, &uaid) == 0) snprintf(aid_txt, sizeof(aid_txt), "%016llX", (unsigned long long)uaid);
+                 if (uaid) snprintf(aid_txt, sizeof(aid_txt), "%016llX", (unsigned long long)uaid);
                  if (pos > (int)sizeof(json) - 128) break;
                  if (!first) json[pos++] = ',';
                  pos += snprintf(json + pos, sizeof(json) - pos,
@@ -7708,6 +11497,15 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      /* GET /api/saves */
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/saves") == 0) {
          scan_saves();
+         {
+             static int last_count = -1;
+             if (g_save_count != last_count) {
+                 int usb = 0, ps4 = 0;
+                 for (int i = 0; i < g_save_count; i++) { usb += g_saves[i].is_usb; ps4 += g_saves[i].is_ps4; }
+                 logprintf("[Flan Saves] save list: %d save(s), %d on USB, %d PS4\n", g_save_count, usb, ps4);
+                 last_count = g_save_count;
+             }
+         }
          /* names for games that aren't installed, from each user's save database */
          for (int i = 0; i < g_save_count; i++) {
              int seen = 0;
@@ -7726,10 +11524,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      tname_esc_len += (*c == '"' || *c == '\\' || *c < 0x20) ? 2 : 1;
              }
              need += snprintf(NULL, 0,
-                 "{\"title_id\":\"%s\",\"save_name\":\"%s\",\"path\":\"%s\",\"dir\":\"%s\",\"title_name\":\"\",\"type\":\"%s\",\"backup\":%s,\"usb\":%s,\"uid\":\"%s\"}",
+                 "{\"title_id\":\"%s\",\"save_name\":\"%s\",\"path\":\"%s\",\"dir\":\"%s\",\"title_name\":\"\",\"type\":\"%s\",\"backup\":%s,\"usb\":%s,\"uid\":\"%s\",\"owner\":\"%s\"}",
                  g_saves[i].title_id, g_saves[i].save_name, g_saves[i].path, g_saves[i].dir_name,
                  stype, g_saves[i].is_backup ? "true" : "false", g_saves[i].is_usb ? "true" : "false",
-                 g_saves[i].user_id);
+                 g_saves[i].user_id, g_saves[i].owner);
              need += tname_esc_len;
          }
          need += snprintf(NULL, 0, "]}");
@@ -7751,10 +11549,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  esc_tname[tp] = 0;
              }
              pos += snprintf(json + pos, need + 1 - pos,
-                 "{\"title_id\":\"%s\",\"save_name\":\"%s\",\"path\":\"%s\",\"dir\":\"%s\",\"title_name\":\"%s\",\"type\":\"%s\",\"backup\":%s,\"usb\":%s,\"uid\":\"%s\"}",
+                 "{\"title_id\":\"%s\",\"save_name\":\"%s\",\"path\":\"%s\",\"dir\":\"%s\",\"title_name\":\"%s\",\"type\":\"%s\",\"backup\":%s,\"usb\":%s,\"uid\":\"%s\",\"owner\":\"%s\"}",
                  g_saves[i].title_id, g_saves[i].save_name, g_saves[i].path, g_saves[i].dir_name,
                  esc_tname, stype, g_saves[i].is_backup ? "true" : "false", g_saves[i].is_usb ? "true" : "false",
-                 g_saves[i].user_id);
+                 g_saves[i].user_id, g_saves[i].owner);
          }
          snprintf(json + pos, need + 1 - pos, "]}");
          http_json(sock, json);
@@ -7765,13 +11563,26 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      /* GET /api/mount?idx=N */
      /* /api/mount itself, not /api/mount_copy (handled further down) */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/mount", 10) == 0 && (url[10] == 0 || url[10] == '?')) {
-         if (g_mounted) unmount_save();
-
          int idx = -1;
          char *p = strstr(url, "idx=");
          if (p) idx = atoi(p + 4);
          if (idx < 0 || idx >= g_save_count) {
              http_json(sock, "{\"error\":\"Invalid index\"}"); return;
+         }
+         /* refused before the open save is closed, so a refused request leaves it open */
+         if (expect_refused(sock, url, &idx)) return;
+         if (!g_saves[idx].is_usb && save_title_running(g_saves[idx].title_id)) {
+             http_json(sock, "{\"error\":\"The game is running. Close it first: it can save at any time and write over the changes.\"}");
+             return;
+         }
+         if (g_mounted && unmount_save() == -20) {
+             /* the save open before couldn't take its changes: said now, not lost behind the next save */
+             char esc[MAX_PATH_LEN * 2], json[MAX_PATH_LEN * 2 + 200];
+             json_escape(g_unsaved_copy, esc, sizeof esc);
+             snprintf(json, sizeof json, "{\"error\":\"The changes to the save open before couldn't be written back, so that save is as it was. "
+                      "The changed copy is %s. Open this save again to go on.\"}", esc);
+             http_json(sock, json);
+             return;
          }
 
          /* Check if this is a decrypted folder (USB) — just list contents, no mount */
@@ -8155,9 +11966,9 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          char sfo_path[MAX_PATH_LEN];
          snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", g_mount_point);
-         logprintf("[Flan Saves] Regenerating param.sfo from DB: %s/%s title='%s' aid=%lld uid=%u\n",
+         logprintf("[Flan Saves] Regenerating param.sfo from DB: %s/%s title='%s' aid=%016llX uid=%u\n",
                    lookup_tid, lookup_dir,
-                   main_title ? main_title : "", (long long)account_id_db, db_user_id);
+                   main_title ? main_title : "", (unsigned long long)account_id_db, db_user_id);
 
          generate_sfo(sfo_path, lookup_tid, lookup_dir,
                       main_title ? main_title : lookup_tid,
@@ -8165,7 +11976,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                       (uint64_t)account_id_db, (uint64_t)blocks,
                       (uint64_t)system_blocks, db_user_id,
                       db_gtid, is_ps4,
-                      g_params_hmac_valid ? g_params_hmac : NULL);
+                      params_hmac_for(db_user_id));
 
          /* Re-read to verify and return info */
          sfo_info_t sfo_info;
@@ -8368,6 +12179,156 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      /* GET /api/export_usb?idx=N[&usb=K]: everything about one save on a USB drive, for sharing it or sending it in.
       * /mnt/usbK/PS5/FLAN-SAVES/<TITLE>_<save>_<time>/ holds encrypted/ (the save as the console stores it),
       * decrypted/ (its files, with the real param.sfo) and info.txt (the title, the save's owner and this console). */
+     /* POST /api/bring_upload?folder=<hex>&name=<hex> : a file into /data/flan-saves/Bring In/<folder> (the web UI) */
+     if (strcmp(method, "POST") == 0 && strncmp(url, "/api/bring_upload", 17) == 0) {
+         char folder[128], name[256];
+         if (br_hex_param(url, "folder=", folder, sizeof folder) < 0 || br_hex_param(url, "name=", name, sizeof name) < 0) {
+             http_json(sock, "{\"error\":\"Missing folder or name\"}"); return;
+         }
+         for (char *c = folder; *c; c++) if (*c == '/' || *c == '\\' || (unsigned char)*c < 0x20) *c = '_';
+         for (char *c = name; *c; c++) if (*c == '/' || *c == '\\' || (unsigned char)*c < 0x20) *c = '_';
+         if (folder[0] == '.' || name[0] == '.') { http_json(sock, "{\"error\":\"A name can't start with a dot\"}"); return; }
+         size_t clen = 0;
+         char *cl = strcasestr(req, "Content-Length:");
+         if (cl) clen = strtoul(cl + 15, NULL, 10);
+         if (!clen || clen > (size_t)64 * 1024 * 1024) { http_json(sock, "{\"error\":\"A file must be 1 byte to 64 MB\"}"); return; }
+         char *body_start = strstr(req, "\r\n\r\n");
+         if (!body_start) { http_json(sock, "{\"error\":\"Bad request\"}"); return; }
+         body_start += 4;
+         size_t body_in_buf = n - (body_start - req);
+         if (body_in_buf > clen) body_in_buf = clen;
+         char dir[MAX_PATH_LEN], path[MAX_PATH_LEN];
+         mkdir("/data/flan-saves", 0777);
+         mkdir(BR_HOME, 0777);
+         snprintf(dir, sizeof dir, "%s/%s", BR_HOME, folder);
+         mkdir(dir, 0777);
+         snprintf(path, sizeof path, "%s/%s", dir, name);
+         int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+         if (fd < 0) { http_json(sock, "{\"error\":\"Couldn't make the file on the console\"}"); return; }
+         garlic_upload_t progress = { .expected = clen, .crc = UINT32_C(0xffffffff) };
+         garlic_upload_receive(fd, body_start, body_in_buf, &progress, iobuf, BUF_SIZE, upload_socket_receive, &sock);
+         if (garlic_upload_finish(fd, path, &progress, iobuf, BUF_SIZE) < 0) {
+             unlink(path);
+             http_json(sock, "{\"error\":\"The upload didn't finish\"}"); return;
+         }
+         logprintf("[Flan Saves] bring in: %zu bytes uploaded to the console's Bring In folder\n", clen);
+         http_json(sock, "{\"ok\":true}");
+         return;
+     }
+
+     /* GET /api/bring_remove?folder=<hex> : deletes a folder in /data/flan-saves/Bring In */
+     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/bring_remove", 17) == 0) {
+         char folder[128], dir[MAX_PATH_LEN];
+         if (br_hex_param(url, "folder=", folder, sizeof folder) < 0 || strchr(folder, '/') || folder[0] == '.') {
+             http_json(sock, "{\"error\":\"Missing folder\"}"); return;
+         }
+         snprintf(dir, sizeof dir, "%s/%s", BR_HOME, folder);
+         struct stat st;
+         if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) { http_json(sock, "{\"error\":\"That folder isn't there\"}"); return; }
+         delete_recursive(dir);
+         rmdir(dir);
+         http_json(sock, "{\"ok\":true}");
+         return;
+     }
+
+     /* GET /api/bring_sources?idx=&expect= : the folders and PS4 saves Bring In Files can take files from */
+     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/bring_sources", 18) == 0) {
+         if (g_save_count == 0) scan_saves();
+         int idx = -1;
+         char *p = strstr(url, "idx=");
+         if (p) idx = atoi(p + 4);
+         if (idx < 0 || idx >= g_save_count) { http_json(sock, "{\"error\":\"Invalid index\"}"); return; }
+         if (expect_refused(sock, url, &idx)) return;
+         gj_buf out;
+         gj_buf_init(&out);
+         br_sources_json(idx, &out);
+         http_json(sock, out.data ? out.data : "{\"error\":\"Out of memory\"}");
+         gj_buf_free(&out);
+         return;
+     }
+
+     /* GET /api/bring_in?idx=&expect=&src=<hex id>[&dry=1] : files from a folder or a PS4 save into this game's saves;
+      * dry=1 only says what would go where */
+     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/bring_in", 13) == 0) {
+         if (g_save_count == 0) scan_saves();
+         int idx = -1, dry = strstr(url, "dry=1") != NULL;
+         char *p = strstr(url, "idx=");
+         if (p) idx = atoi(p + 4);
+         if (idx < 0 || idx >= g_save_count) { http_json(sock, "{\"error\":\"Invalid index\"}"); return; }
+         if (expect_refused(sock, url, &idx)) return;
+         save_entry_t *s = &g_saves[idx];
+         if (s->is_usb || s->is_backup || s->is_ps4) {
+             http_json(sock, "{\"error\":\"Files can only be brought into a PS5 save on this console.\"}"); return;
+         }
+         char id[MAX_PATH_LEN + 8], err[300] = "";
+         if (br_hex_param(url, "src=", id, sizeof id) < 0) { http_json(sock, "{\"error\":\"No source chosen\"}"); return; }
+         if (!dry && save_title_running(s->title_id)) {
+             http_json(sock, "{\"error\":\"The game is running. Close it first, then bring the files in again.\"}"); return;
+         }
+         char want_path[MAX_PATH_LEN];
+         snprintf(want_path, sizeof want_path, "%s", s->path);
+         static br_plan plan;
+         memset(&plan, 0, sizeof plan);
+         int rc = br_read_source(&plan, id, err, sizeof err);
+         /* reading a PS4 save may have rescanned: the save is found again by its path */
+         if (rc == 0) {
+             idx = -1;
+             for (int i = 0; i < g_save_count && idx < 0; i++) if (!strcmp(g_saves[i].path, want_path)) idx = i;
+             if (idx < 0) { snprintf(err, sizeof err, "The save isn't in the list any more. Refresh the list."); rc = -1; }
+         }
+         if (rc == 0 && !plan.nsrc) {
+             snprintf(err, sizeof err, "There are no files there%s%s", plan.unread[0] ? ": " : ".", plan.unread);
+             rc = -1;
+         }
+         if (rc == 0) br_convert(&plan, g_saves[idx].title_id);
+         if (rc == 0) rc = br_make_plan(&plan, idx, err, sizeof err);
+         if (rc == 0 && !plan.npair) {
+             if (plan.nref) snprintf(err, sizeof err, "Nothing can be brought in: %.240s", plan.refused[0]);
+             else snprintf(err, sizeof err, "None of the files match the files in this save.");
+             rc = -1;
+         }
+         logprintf("[Flan Saves] bring in%s: %s into %s/%s: %d file(s), %d pair(s), %d left out%s%s\n", dry ? " (preview)" : "",
+                   id[0] == 'p' ? "a PS4 save" : !strncmp(id, "u:/mnt/usb", 10) ? "a USB folder" : "the console's Bring In folder", g_saves[idx].title_id, g_saves[idx].save_name, plan.nsrc, plan.npair,
+                   plan.nref, rc ? ": " : "", rc ? err : "");
+         if (rc == 0 && dry) {
+             if (g_mounted) { g_mount_discard_changes = 1; unmount_save(); }
+             gj_buf out;
+             gj_buf_init(&out);
+             br_plan_json(&plan, -1, &out);
+             http_json(sock, out.data ? out.data : "{\"error\":\"Out of memory\"}");
+             gj_buf_free(&out);
+             br_free(&plan);
+             return;
+         }
+         if (rc == 0) {
+             int done = br_apply(&plan, idx, err, sizeof err);
+             if (done > 0) {
+                 gj_buf out;
+                 gj_buf_init(&out);
+                 br_plan_json(&plan, done, &out);
+                 if (err[0] && out.data) {
+                     /* some went in: the reply says which didn't */
+                     char esc[700];
+                     json_escape(err, esc, sizeof esc);
+                     out.len--;  /* the closing brace */
+                     gj_buf_printf(&out, ",\"warning\":\"%s\"}", esc);
+                 }
+                 http_json(sock, out.data ? out.data : "{\"ok\":true}");
+                 gj_buf_free(&out);
+                 br_free(&plan);
+                 return;
+             }
+             if (!err[0]) snprintf(err, sizeof err, "Nothing was brought in.");
+         }
+         if (g_mounted) { g_mount_discard_changes = 1; unmount_save(); }
+         br_free(&plan);
+         char esc[700], json[800];
+         json_escape(err, esc, sizeof esc);
+         snprintf(json, sizeof json, "{\"error\":\"%s\"}", esc);
+         http_json(sock, json);
+         return;
+     }
+
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/export_usb", 15) == 0) {
          if (g_save_count == 0) scan_saves(); /* idx is from the app's last /api/saves */
          int idx = -1, usb_num = -1;
@@ -8376,6 +12337,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          p = strstr(url, "usb=");
          if (p) usb_num = atoi(p + 4);
          if (idx < 0 || idx >= g_save_count) { http_json(sock, "{\"error\":\"Invalid index\"}"); return; }
+         if (expect_refused(sock, url, &idx)) return;
          if (usb_num < 0 || usb_num > 7) {
              usb_num = -1;
              for (int u = 0; u < 8 && usb_num < 0; u++) {
@@ -8467,6 +12429,50 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
          sync();
          if (!enc_ok && !dec_ok) { http_json(sock, "{\"error\":\"Could not copy the save to the USB drive\"}"); return; }
+         if (strstr(url, "zip=1")) {
+             /* Share as One File: the folder as PS5/FLAN-SAVES/Shared/<folder>.zip, the folder then removed */
+             if (!enc_ok) { delete_recursive(dir); rmdir(dir); http_json(sock, "{\"error\":\"The save itself couldn't be copied, so there's nothing to share\"}"); return; }
+             char shared[MAX_PATH_LEN], zpath[MAX_PATH_LEN];
+             snprintf(shared, sizeof(shared), "%s/Shared", base);
+             mkdir(shared, 0777);
+             const char *dleaf = strrchr(dir, '/');
+             snprintf(zpath, sizeof(zpath), "%s/%s.zip", shared, dleaf ? dleaf + 1 : "save");
+             {
+                 /* a file to share: info.txt without the owner's user name and Account IDs */
+                 char ip[MAX_PATH_LEN];
+                 snprintf(ip, sizeof(ip), "%s/info.txt", dir);
+                 size_t il = 0;
+                 uint8_t *it = game_read_file(ip, &il);
+                 FILE *wf = it ? fopen(ip, "w") : NULL;
+                 if (wf) {
+                     for (char *ln = (char *)it, *end = (char *)it + il; ln < end;) {
+                         char *nl = memchr(ln, '\n', (size_t)(end - ln));
+                         size_t ll = nl ? (size_t)(nl - ln + 1) : (size_t)(end - ln);
+                         if (strncmp(ln, "Owner", 5) && strncmp(ln, "Save Account ID", 15)) fwrite(ln, 1, ll, wf);
+                         ln += ll;
+                     }
+                     fclose(wf);
+                 }
+                 free(it);
+             }
+             int nz = share_zip_write(dir, zpath);
+             if (nz < 0) {
+                 char esc[MAX_PATH_LEN * 2], j[MAX_PATH_LEN * 2 + 128];
+                 json_escape(dir, esc, sizeof(esc));
+                 snprintf(j, sizeof(j), "{\"error\":\"The one file couldn't be written (%s). The save is in the folder %s\"}", strerror(errno), esc);
+                 http_json(sock, j);
+                 return;
+             }
+             delete_recursive(dir);
+             rmdir(dir);
+             sync();
+             logprintf("[Flan Saves] shared %s/%s as %s (%d files)\n", s->title_id, s->save_name, zpath, nz);
+             char json[MAX_PATH_LEN + 128], esc_z[MAX_PATH_LEN * 2];
+             json_escape(zpath, esc_z, sizeof(esc_z));
+             snprintf(json, sizeof(json), "{\"ok\":true,\"path\":\"%s\",\"shared\":true}", esc_z);
+             http_json(sock, json);
+             return;
+         }
          char json[MAX_PATH_LEN + 128], esc_dir[MAX_PATH_LEN * 2];
          json_escape(dir, esc_dir, sizeof(esc_dir));
          snprintf(json, sizeof(json), "{\"ok\":true,\"path\":\"%s\",\"decrypted\":%s,\"encrypted\":%s}", esc_dir,
@@ -8479,16 +12485,108 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/unmount") == 0) {
          if (!g_mounted) { http_json(sock,"{\"ok\":true,\"already_unmounted\":true}"); return; }
          int ret = unmount_save();
-         char json[192];
-         if (ret < 0) snprintf(json,sizeof(json),"{\"ok\":false,\"error\":\"Native unmount failed (result=%d); mount retained\"}",ret);
+         char json[192 + MAX_PATH_LEN];
+         if (ret == -20) snprintf(json,sizeof(json),"{\"ok\":false,\"error\":\"The changes could not be written back to the save, so the save is as it was before. The changed copy is %s.\"}", g_unsaved_copy);
+         else if (ret < 0) snprintf(json,sizeof(json),"{\"ok\":false,\"error\":\"Native unmount failed (result=%d); mount retained\"}",ret);
          else snprintf(json,sizeof(json),"{\"ok\":true}");
          http_json(sock,json); return;
      }
 
      /* GET /api/log */
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/log") == 0) {
-         g_logbuf[g_logpos] = 0;
-         http_send(sock, "200 OK", "text/plain", g_logbuf, g_logpos);
+         size_t len = 0;
+         char *txt = diag_log_text(&len);
+         if (!txt) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
+         http_send(sock, "200 OK", "text/plain; charset=utf-8", txt, (int)len);
+         free(txt);
+         return;
+     }
+
+     /* GET /api/diag -> the support log as text (?download=1: as the file flan-saves-log.txt) */
+     if (strcmp(method, "GET") == 0 && (strcmp(url, "/api/diag") == 0 || strncmp(url, "/api/diag?", 10) == 0)) {
+         size_t len = 0;
+         char *txt = diag_build(&len);
+         if (!txt) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
+         if (strstr(url, "download=1")) {
+             char hdr[512];
+             int hl = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                               "Content-Disposition: attachment; filename=\"flan-saves-log.txt\"\r\nContent-Length: %zu\r\n"
+                               "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", len);
+             send(sock, hdr, (size_t)hl, 0);
+             for (size_t off = 0; off < len;) {
+                 ssize_t w = send(sock, txt + off, len - off > 262144 ? 262144 : len - off, 0);
+                 if (w <= 0) break;
+                 off += (size_t)w;
+             }
+         } else {
+             http_send(sock, "200 OK", "text/plain; charset=utf-8", txt, (int)len);
+         }
+         free(txt);
+         return;
+     }
+
+     /* GET /api/diag/save -> the support log written to a USB drive as flan-saves-log.txt (over the last one); with no
+      * drive, the address to open it from a phone or computer */
+     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/diag/save") == 0) {
+         size_t len = 0;
+         char *txt = diag_build(&len);
+         if (!txt) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
+         char json[512], why[200] = "";
+         int written = 0;
+         for (int u = 0; u < 8 && !written; u++) {
+             char mnt[32], path[96], tmp[112];
+             snprintf(mnt, sizeof mnt, "/mnt/usb%d", u);
+             struct statfs fs;
+             if (statfs(mnt, &fs) != 0 || strcmp(fs.f_mntonname, mnt) || (fs.f_flags & MNT_RDONLY)) continue;
+             snprintf(path, sizeof path, "%s/flan-saves-log.txt", mnt);
+             snprintf(tmp, sizeof tmp, "%s.flan-new", path);
+             int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+             int ok = fd >= 0;
+             for (size_t off = 0; ok && off < len;) {
+                 ssize_t w = write(fd, txt + off, len - off);
+                 if (w < 0 && errno == EINTR) continue;
+                 if (w <= 0) ok = 0; else off += (size_t)w;
+             }
+             if (fd >= 0 && close(fd) < 0) ok = 0;
+             /* some USB file systems won't rename over a file: the old log goes first then */
+             if (ok && rename(tmp, path) != 0 && !(unlink(path) == 0 && rename(tmp, path) == 0)) ok = 0;
+             if (ok) {
+                 sync();
+                 snprintf(json, sizeof json, "{\"ok\":true,\"where\":\"usb\",\"path\":\"%s\"}", path);
+                 written = 1;
+             } else {
+                 snprintf(why, sizeof why, "%s: %s", mnt, strerror(errno));
+                 unlink(tmp);
+             }
+         }
+         free(txt);
+         if (!written) {
+             char ip[64] = "";
+             if (diag_lan_ip(ip, sizeof ip) < 0) snprintf(ip, sizeof ip, "<PS5 IP>");
+             char esc[256];
+             json_escape(why, esc, sizeof esc);
+             snprintf(json, sizeof json, "{\"ok\":true,\"where\":\"none\",\"url\":\"http://%s:%d/api/diag\",\"usb_error\":\"%s\"}", ip, PORT, esc);
+         }
+         if (written) logprintf("[Flan Saves] support log written to the USB drive\n");
+         http_json(sock, json);
+         return;
+     }
+
+     /* POST /api/log/app -> lines from the app (its failures, timings) into the log */
+     if (strcmp(method, "POST") == 0 && strcmp(url, "/api/log/app") == 0) {
+         char *body = NULL, err[160];
+         size_t blen = 0;
+         if (gta6_read_body(sock, req, n, 64 * 1024, &body, &blen, err, sizeof err) < 0) { gta6_send_error(sock, err); return; }
+         char *line = body;
+         while (line && *line) {
+             char *nl = strchr(line, '\n');
+             if (nl) *nl = 0;
+             for (char *c = line; *c; c++) if ((unsigned char)*c < 0x20) *c = ' ';
+             if (*line) logprintf("[app] %s\n", line);
+             line = nl ? nl + 1 : NULL;
+         }
+         free(body);
+         http_json(sock, "{\"ok\":true}");
          return;
      }
 
@@ -9845,25 +13943,9 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock, "{\"error\":\"Invalid index\"}"); return;
          }
 
+         /* a copy must never be made of another save than the one the caller listed */
+         if (expect_refused(sock, url, &idx)) return;
          save_entry_t *s = &g_saves[idx];
-         /* expect=<hex of "TITLE/save">: the save the app listed at that index; a USB drive connected or removed since
-          * then moves the list, and a copy must never be made of another save */
-         char *ex = strstr(url, "expect=");
-         if (ex) {
-             char want[320] = {0}, have[320];
-             int wn = 0;
-             for (const char *h = ex + 7; wn < (int)sizeof(want) - 1 && isxdigit((unsigned char)h[0]) && isxdigit((unsigned char)h[1]); h += 2) {
-                 char hx[3] = {h[0], h[1], 0};
-                 want[wn++] = (char)strtol(hx, NULL, 16);
-             }
-             snprintf(have, sizeof(have), "%s/%s", s->title_id, s->save_name);
-             /* the app keeps 95 bytes of a save name: a longer name is checked as far as it goes */
-             size_t wl = strlen(want);
-             if (strncmp(want, have, wl) != 0 || (strlen(have) != wl && wl < 100)) {
-                 http_json(sock, "{\"error\":\"The list of saves changed (a USB drive was connected or removed). Go back to the home screen, press Refresh and try again.\"}");
-                 return;
-             }
-         }
          struct stat src_st;
          if (stat(s->path, &src_st) == 0 && S_ISDIR(src_st.st_mode)) {
              http_json(sock, "{\"error\":\"This save on the USB drive is a folder of decrypted files. Installing needs the save image, like the one Export to USB keeps in encrypted/.\"}");
@@ -10277,6 +14359,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          if (idx < 0 || idx >= g_save_count) {
              http_json(sock, "{\"error\":\"Invalid index\"}"); return;
          }
+         if (expect_refused(sock, url, &idx)) return;
          save_entry_t *s = &g_saves[idx];
 
          /* Check if encrypted file or decrypted folder */
@@ -10364,7 +14447,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                               db_main_title, db_sub_title, db_aid, db_blocks, db_sysblocks,
                               db_uid, db_gtid[0] ? db_gtid : NULL,
                               db_is_ps4 || s->is_ps4,
-                              g_params_hmac_valid ? g_params_hmac : NULL);
+                              params_hmac_for(db_uid));
                  sync();
                  sfo_ret2 = parse_sfo(sfo_path, &sfo);
              }
@@ -10453,7 +14536,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              recursive_mkdir(sd_dir);
 
              int from_usb = (strncmp(tmp_path, "/mnt/usb", 8) == 0);
-             if (copy_file(tmp_path, sd_dst) < 0) {
+             if (replace_file(tmp_path, sd_dst) < 0) {
                  if (!from_usb) unlink(tmp_path);
                  if (icon_tmp[0]) unlink(icon_tmp);
                  http_json(sock, "{\"error\":\"Failed to copy save\"}"); return;
@@ -10496,7 +14579,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                         g_enc_ps4 ? "savedata" : "savedata_prospero", uid_hex);
                recursive_mkdir(db_dir); }
              sqlite3 *db = NULL;
-             if (sqlite3_open(db_path, &db) == SQLITE_OK) {
+             if (savedata_db_open(db_path, &db) == SQLITE_OK) {
                  char *err_msg = NULL;
                  sqlite3_exec(db,
                      "CREATE TABLE IF NOT EXISTS savedata ("
@@ -10640,7 +14723,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                           db_aid, db_blocks, db_sysblocks,
                           db_uid, db_gtid[0] ? db_gtid : NULL,
                           db_is_ps4 || s->is_ps4,
-                          g_params_hmac_valid ? g_params_hmac : NULL);
+                          params_hmac_for(db_uid));
              printf("[Flan Saves] import_usb: regenerated param.sfo for %s/%s\n",
                     s->title_id, lookup_dir);
 
@@ -10958,7 +15041,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              recursive_mkdir(db_dir);
          }
          sqlite3 *db = NULL;
-         ret = sqlite3_open(db_path, &db);
+         ret = savedata_db_open(db_path, &db);
          if (ret == SQLITE_OK) {
              char *err_msg = NULL;
              sqlite3_exec(db,
@@ -11358,6 +15441,13 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              return;
          }
 
+         if (save_title_running(sfo.title_id)) {
+             if (strncmp(tmp_path, "/mnt/usb", 8) != 0) unlink(tmp_path);
+             if (icon_tmp[0]) unlink(icon_tmp);
+             http_json(sock, "{\"error\":\"The game is running. Close it first, then copy the save again.\"}");
+             return;
+         }
+
          /* Create directories */
          recursive_mkdir(sd_dir);
 
@@ -11376,13 +15466,21 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      return;
                  }
                  logprintf("[Flan Saves] import: kept the replaced save at %s\n", bdst);
+                 /* its row of the database too, for Bring Back a Replaced Save */
+                 char brow[MAX_PATH_LEN + 8];
+                 snprintf(brow, sizeof brow, "%s.row", bdst);
+                 db_row_save(uid_hex, g_enc_ps4, sfo.title_id, sfo.dir_name, brow);
+                 char bprefix[300];
+                 snprintf(bprefix, sizeof(bprefix), "sdimg_%s.", sfo.dir_name);
+                 prune_backups(bdir, bprefix, "", 5);
+                 prune_backups(bdir, bprefix, ".row", 5);
              }
          }
 
          /* Copy encrypted image to final location */
          int from_usb = (strncmp(tmp_path, "/mnt/usb", 8) == 0);
          printf("[Flan Saves] import: copying %s -> %s\n", tmp_path, sd_dst);
-         if (copy_file(tmp_path, sd_dst) < 0) {
+         if (replace_file(tmp_path, sd_dst) < 0) {
              if (!from_usb) unlink(tmp_path);
              if (icon_tmp[0]) unlink(icon_tmp);
              http_json(sock, "{\"error\":\"Failed to copy save to destination\"}");
@@ -11439,7 +15537,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
 
          sqlite3 *db = NULL;
-         int ret = sqlite3_open(db_path, &db);
+         int ret = savedata_db_open(db_path, &db);
          if (ret != SQLITE_OK) {
              printf("[Flan Saves] import: cannot open savedata.db: %s\n", sqlite3_errmsg(db));
              if (db) sqlite3_close(db);
@@ -11804,7 +15902,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      }
                  }
                  /* Cache HMAC from valid param.sfo for reuse */
-                 if (!g_params_hmac_valid && de->data && de->size > 0 &&
+                 if (de->data && de->size > 0 &&
                      ps5param_is_sfo_name(tmp_entries[f].name)) {
                      char sfo_tmp_path[MAX_PATH_LEN];
                      snprintf(sfo_tmp_path, sizeof(sfo_tmp_path), "%s/%s",
@@ -11856,7 +15954,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                                           (uint64_t)db_aid, (uint64_t)db_blocks,
                                           (uint64_t)db_sysblk, db_uid,
                                           db_gtid, g_saves[idx].is_ps4,
-                                          g_params_hmac_valid ? g_params_hmac : NULL);
+                                          params_hmac_for(db_uid));
                              if (st3) sqlite3_finalize(st3);
                              sqlite3_close(sdb);
                              int sfd = open(tmp_sfo, O_RDONLY);
@@ -11955,66 +16053,136 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock, "{\"error\":\"Invalid index\"}"); return;
          }
 
+         if (expect_refused(sock, url, &idx)) return;
          pid_t rpid = getpid();
          kernel_set_ucred_uid(rpid, 0);
          kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
 
-         save_entry_t *s = &g_saves[idx];
-
-         /* Delete the save file */
-         unlink(s->path);
-         printf("[Flan Saves] delete_save: %s\n", s->path);
-
-         /* Delete .bin companion for PS4 */
-         if (s->is_ps4 && strncmp(s->save_name, "sdimg_", 6) == 0) {
-             const char *sname = s->save_name + 6;
-             char dir[MAX_PATH_LEN];
-             strncpy(dir, s->path, sizeof(dir) - 1);
-             dir[sizeof(dir) - 1] = 0;
-             char *sl = strrchr(dir, '/');
-             if (sl) *(sl + 1) = 0;
-             char bin_path[MAX_PATH_LEN];
-             snprintf(bin_path, sizeof(bin_path), "%s%s.bin", dir, sname);
-             unlink(bin_path);
+         char err[300] = "";
+         int drc = delete_console_save(idx, err, sizeof err);
+         if (drc != 0) {
+             char esc[700], json[800];
+             json_escape(err, esc, sizeof esc);
+             snprintf(json, sizeof json, drc < 0 ? "{\"error\":\"%s\"}" : "{\"ok\":true,\"warning\":\"%s\"}", esc);
+             http_json(sock, json);
+             return;
          }
-
-         /* Delete from DB if not a USB save */
-         if (!s->is_usb && strncmp(s->save_name, "sdimg_", 6) == 0) {
-             const char *dir_name = s->save_name + 6;
-             const char *sd = s->is_ps4 ? "savedata" : "savedata_prospero";
-             char db_path[MAX_PATH_LEN];
-             snprintf(db_path, sizeof(db_path),
-                      "/system_data/%s/%s/db/user/savedata.db", sd, s->user_id);
-             sqlite3 *db = NULL;
-             if (sqlite3_open(db_path, &db) == SQLITE_OK) {
-                 char sql[512];
-                 snprintf(sql, sizeof(sql),
-                          "DELETE FROM savedata WHERE title_id='%s' AND dir_name='%s'",
-                          s->title_id, dir_name);
-                 char *err_msg = NULL;
-                 int ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
-                 if (ret != SQLITE_OK) {
-                     printf("[Flan Saves] delete_save DB error: %s\n", err_msg);
-                     sqlite3_free(err_msg);
-                 } else {
-                     printf("[Flan Saves] delete_save: removed %s/%s from %s DB\n",
-                            s->title_id, dir_name, sd);
-                 }
-                 sqlite3_close(db);
-             }
-         }
-
-         /* Try to remove title dir if now empty */
-         {
-             char title_dir[MAX_PATH_LEN];
-             strncpy(title_dir, s->path, sizeof(title_dir) - 1);
-             title_dir[sizeof(title_dir) - 1] = 0;
-             char *sl = strrchr(title_dir, '/');
-             if (sl) *sl = 0;
-             rmdir(title_dir); /* only succeeds if empty */
-         }
-
          http_json(sock, "{\"ok\":true}");
+         return;
+     }
+
+     /* GET /api/trash : the saves in the Trash; /api/trash_restore?id=<hex> puts one back; /api/trash_delete?id=<hex>
+      * deletes one for good (id "all": every one) */
+     if (strcmp(method, "GET") == 0 && (strcmp(url, "/api/trash") == 0 || strncmp(url, "/api/trash?", 11) == 0)) {
+         gj_buf out;
+         gj_buf_init(&out);
+         trash_json(&out);
+         http_json(sock, out.data ? out.data : "{\"error\":\"Out of memory\"}");
+         gj_buf_free(&out);
+         return;
+     }
+     if (strcmp(method, "GET") == 0 && (strncmp(url, "/api/trash_restore?", 19) == 0 || strncmp(url, "/api/trash_delete?", 18) == 0)) {
+         int restore = !strncmp(url, "/api/trash_restore", 18);
+         char name[256], entry[MAX_PATH_LEN], err[300] = "";
+         if (br_hex_param(url, "id=", name, sizeof name) < 0 || (!tr_safe_name(name) && strcmp(name, "all"))) {
+             http_json(sock, "{\"error\":\"Not in the Trash\"}"); return;
+         }
+         if (!restore && !strcmp(name, "all")) {
+             delete_recursive(TRASH_DIR);
+             logprintf("[Flan Saves] trash: emptied\n");
+             http_json(sock, "{\"ok\":true}");
+             return;
+         }
+         snprintf(entry, sizeof entry, "%s/%s", TRASH_DIR, name);
+         trash_info ti;
+         if (trash_read_info(entry, &ti) < 0) {
+             struct stat est;
+             if (!restore && stat(entry, &est) == 0 && S_ISDIR(est.st_mode)) {   /* a damaged entry can still be deleted */
+                 delete_recursive(entry);
+                 rmdir(entry);
+                 http_json(sock, "{\"ok\":true}");
+                 return;
+             }
+             http_json(sock, "{\"error\":\"That save isn't in the Trash any more.\"}");
+             return;
+         }
+         int rc = 0;
+         if (restore) {
+             char img[MAX_PATH_LEN], key[MAX_PATH_LEN], icon[MAX_PATH_LEN], row[MAX_PATH_LEN], home[MAX_PATH_LEN];
+             struct stat st;
+             snprintf(home, sizeof home, "/user/home/%s", ti.uid);
+             snprintf(img, sizeof img, "%s/sdimg_%s", entry, ti.dir);
+             snprintf(key, sizeof key, "%s/%s.bin", entry, ti.dir);
+             snprintf(icon, sizeof icon, "%s/icon0.png", entry);
+             snprintf(row, sizeof row, "%s/row", entry);
+             if (stat(home, &st) != 0) { snprintf(err, sizeof err, "The user it belonged to isn't on this console any more."); rc = -1; }
+             else rc = put_back_image(img, ti.ps4 ? key : NULL, stat(icon, &st) == 0 ? icon : NULL, row, ti.uid, ti.ps4, ti.title, ti.dir, err, sizeof err);
+             scan_saves();
+         }
+         if (rc == 0 || rc == 1) { delete_recursive(entry); rmdir(entry); }
+         char esc[700], json[900];
+         json_escape(err, esc, sizeof esc);
+         if (rc < 0) snprintf(json, sizeof json, "{\"error\":\"%s\"}", esc);
+         else if (rc > 0) snprintf(json, sizeof json, "{\"ok\":true,\"warning\":\"%s\"}", esc);
+         else snprintf(json, sizeof json, "{\"ok\":true}");
+         http_json(sock, json);
+         return;
+     }
+
+     /* GET /api/replaced : saves an install replaced; /api/replaced_restore?id=<hex user/title/file> swaps one back in */
+     if (strcmp(method, "GET") == 0 && (strcmp(url, "/api/replaced") == 0 || strncmp(url, "/api/replaced?", 14) == 0)) {
+         gj_buf out;
+         gj_buf_init(&out);
+         replaced_json(&out);
+         http_json(sock, out.data ? out.data : "{\"error\":\"Out of memory\"}");
+         gj_buf_free(&out);
+         return;
+     }
+     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/replaced_restore?", 22) == 0) {
+         char id[600], uid[64] = "", title[32] = "", file[300] = "", dir[256] = "", err[300] = "";
+         if (br_hex_param(url, "id=", id, sizeof id) < 0) { http_json(sock, "{\"error\":\"Missing id\"}"); return; }
+         char *a = strchr(id, '/'), *b = a ? strchr(a + 1, '/') : NULL;
+         if (a && b && !strchr(b + 1, '/')) {
+             snprintf(uid, sizeof uid, "%.*s", (int)(a - id), id);
+             snprintf(title, sizeof title, "%.*s", (int)(b - a - 1), a + 1);
+             snprintf(file, sizeof file, "%s", b + 1);
+         }
+         const char *dot = strrchr(file, '.');
+         char *endp = NULL;
+         long when = dot ? strtol(dot + 1, &endp, 10) : 0;
+         if (!tr_safe_name(uid) || strlen(title) != 9 || !is_title_id_text(title) || !tr_safe_name(file) || strncmp(file, "sdimg_", 6) ||
+             !dot || dot == file + 6 || !endp || *endp || when <= 0) {
+             http_json(sock, "{\"error\":\"Not a replaced save\"}"); return;
+         }
+         snprintf(dir, sizeof dir, "%.*s", (int)(dot - file - 6), file + 6);
+         char src[MAX_PATH_LEN], row[MAX_PATH_LEN + 8], tmp[MAX_PATH_LEN], tmprow[MAX_PATH_LEN];
+         snprintf(src, sizeof src, "/data/flan-saves/replaced/%s/%s/%s", uid, title, file);
+         snprintf(row, sizeof row, "%s.row", src);
+         struct stat st;
+         if (stat(src, &st) != 0) { http_json(sock, "{\"error\":\"That save isn't there any more.\"}"); return; }
+         int have_row = stat(row, &st) == 0;
+         if (!have_row && !db_row_exists(uid, 0, title, dir)) {
+             http_json(sock, "{\"error\":\"That save isn't on the console any more, so it can't be swapped back. Install it again from a USB drive instead.\"}");
+             return;
+         }
+         /* the chosen copy is set aside first: keeping the save there now may prune the oldest replaced copy */
+         snprintf(tmp, sizeof tmp, "/data/flan-saves/replaced/.bring-back");
+         snprintf(tmprow, sizeof tmprow, "/data/flan-saves/replaced/.bring-back.row");
+         unlink(tmprow);
+         if (copy_file(src, tmp) < 0 || (have_row && copy_file(row, tmprow) < 0)) {
+             unlink(tmp); unlink(tmprow);
+             http_json(sock, "{\"error\":\"Couldn't read the replaced save.\"}"); return;
+         }
+         int rc = put_back_image(tmp, NULL, NULL, have_row ? tmprow : NULL, uid, 0, title, dir, err, sizeof err);
+         unlink(tmp); unlink(tmprow);
+         if (rc == 0 || rc == 1) { unlink(src); unlink(row); }
+         scan_saves();
+         char esc[700], json[900];
+         json_escape(err, esc, sizeof esc);
+         if (rc < 0) snprintf(json, sizeof json, "{\"error\":\"%s\"}", esc);
+         else if (rc > 0) snprintf(json, sizeof json, "{\"ok\":true,\"warning\":\"%s\"}", esc);
+         else snprintf(json, sizeof json, "{\"ok\":true}");
+         http_json(sock, json);
          return;
      }
 
@@ -12045,7 +16213,12 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          char uid[16];
         request_profile_uid(url, uid, sizeof(uid));
-        int deleted = 0;
+        int deleted = 0, failed = 0;
+         /* this user's saves only: with no user named it would be every user's */
+         if (!uid[0]) { http_json(sock, "{\"error\":\"No user chosen. Reload the page and try again.\"}"); return; }
+         /* the Title ID goes into paths and the database: 4 capital letters and 5 digits only */
+         if (strlen(tid) != 9 || !is_title_id_text(tid)) { http_json(sock, "{\"error\":\"Not a Title ID\"}"); return; }
+         if (save_title_running(tid)) { http_json(sock, "{\"error\":\"The game is running. Close it first, then delete its saves.\"}"); return; }
          /* Track unique (uid, is_ps4) pairs for DB cleanup */
          typedef struct { char uid[16]; int is_ps4; } uid_entry_t;
          uid_entry_t uids[32];
@@ -12055,21 +16228,11 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (strcmp(g_saves[i].title_id, tid) != 0 || !save_matches_profile(&g_saves[i], uid)) continue;
              if (g_saves[i].is_usb) continue; /* don't delete USB saves */
 
-             /* Delete the save file */
-             unlink(g_saves[i].path);
-             printf("[Flan Saves] delete: %s\n", g_saves[i].path);
-
-             /* Delete .bin companion for PS4 */
-             if (g_saves[i].is_ps4 && strncmp(g_saves[i].save_name, "sdimg_", 6) == 0) {
-                 const char *sname = g_saves[i].save_name + 6;
-                 char dir[MAX_PATH_LEN];
-                 strncpy(dir, g_saves[i].path, sizeof(dir) - 1);
-                 dir[sizeof(dir) - 1] = 0;
-                 char *sl = strrchr(dir, '/');
-                 if (sl) *(sl + 1) = 0;
-                 char bin_path[MAX_PATH_LEN];
-                 snprintf(bin_path, sizeof(bin_path), "%s%s.bin", dir, sname);
-                 unlink(bin_path);
+             char derr[300] = "";
+             if (delete_console_save(i, derr, sizeof derr) < 0) {
+                 logprintf("[Flan Saves] delete: %s/%s kept: %s\n", g_saves[i].title_id, g_saves[i].save_name, derr);
+                 failed++;
+                 continue;
              }
 
              /* Track uid for DB cleanup */
@@ -12098,25 +16261,22 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              char db_path[MAX_PATH_LEN];
              snprintf(db_path, sizeof(db_path),
                       "/system_data/%s/%s/db/user/savedata.db", sd, uids[u].uid);
+             /* rows left without a save (each deleted save's own row is gone already); none when one was kept */
              sqlite3 *db = NULL;
-             if (sqlite3_open(db_path, &db) == SQLITE_OK) {
-                 char sql[256];
-                 snprintf(sql, sizeof(sql),
-                          "DELETE FROM savedata WHERE title_id='%s'", tid);
-                 char *err_msg = NULL;
-                 int ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
-                 if (ret != SQLITE_OK) {
-                     printf("[Flan Saves] delete DB error: %s\n", err_msg);
-                     sqlite3_free(err_msg);
-                 } else {
-                     printf("[Flan Saves] delete: removed %s from %s DB\n", tid, sd);
+             if (!failed && sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK) {
+                 sqlite3_stmt *st = NULL;
+                 if (sqlite3_prepare_v2(db, "DELETE FROM savedata WHERE title_id=?1", -1, &st, NULL) == SQLITE_OK) {
+                     sqlite3_bind_text(st, 1, tid, -1, SQLITE_STATIC);
+                     if (sqlite3_step(st) != SQLITE_DONE) printf("[Flan Saves] delete DB error: %s\n", sqlite3_errmsg(db));
                  }
-                 sqlite3_close(db);
+                 if (st) sqlite3_finalize(st);
              }
+             if (db) sqlite3_close(db);
          }
 
-         char json[128];
-         snprintf(json, sizeof(json), "{\"ok\":true,\"deleted\":%d}", deleted);
+         char json[200];
+         if (!deleted && failed) snprintf(json, sizeof(json), "{\"error\":\"None of the saves could be deleted (%d kept). Save a log for the reason.\",\"deleted\":0,\"kept\":%d}", failed, failed);
+         else snprintf(json, sizeof(json), "{\"ok\":true,\"deleted\":%d,\"kept\":%d}", deleted, failed);
          http_json(sock, json);
          return;
      }
@@ -12341,8 +16501,20 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
       * default umask 022 quietly strips those bits — see garlic-worker
       * v1.1.6 for the equivalent bug in the worker. */
      umask(0);
+     g_started = time(NULL);
+     flanlog_crash_handlers();
 
+     /* The payload SDK knows the kernel of firmware 1.00 to 14.42; on a newer one its addresses stay 0 and the first
+      * kernel call would write through them. Stop with a notice instead. */
+     if (!KERNEL_ADDRESS_ALLPROC || !KERNEL_ADDRESS_DATA_BASE) {
+         uint32_t fw = kernel_get_fw_version();
+         notify("Flan Saves doesn't support firmware %x.%02x yet.", (fw >> 24) & 0xff, (fw >> 16) & 0xff);
+         return 1;
+     }
      sceUserServiceInitialize(0);
+     /* root and the system's authid from the start, whatever the loader started this payload as: the save list
+      * reads every user's save folders */
+     kernel_set_ucred_uid(getpid(), 0);
      kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
      signal(SIGPIPE, SIG_IGN);
      signal(SIGHUP, SIG_IGN);
@@ -12359,6 +16531,22 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          garlic_lifecycle_release_instance();return 1;
      }
      flan_data_migrate();
+     mkdir("/data/flan-saves", 0777);
+     flanlog_init("/data/flan-saves/logs");
+     atexit(flanlog_stop);
+     pc_import_clear();      /* a backup from a computer left from a run that stopped */
+     {
+         uint32_t fw = kernel_get_fw_version();
+         struct statfs fs;
+         char fr[24] = "?";
+         if (statfs("/data", &fs) == 0) diag_size(fr, sizeof fr, (unsigned long long)fs.f_bavail * fs.f_bsize);
+         int pc = flanlog_prev_clean();
+         uint64_t au = kernel_get_ucred_authid(getpid());
+         logprintf("[Flan Saves] %s started: firmware %x.%02x, uid %u, authid 0x%08x_%08x, /data %s free, last run %s\n",
+                   GARLIC_VERSION, (fw >> 24) & 0xff, (fw >> 16) & 0xff, (unsigned)kernel_get_ucred_uid(getpid()),
+                   (unsigned)(au >> 32), (unsigned)au, fr,
+                   pc < 0 ? "(none)" : pc ? "stopped normally" : "ENDED WITHOUT STOPPING");
+     }
      int app_state;
      {
          /* the app this payload carries: installed or brought up to this version */
@@ -12398,9 +16586,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      SceKernelOpenPsId g_open_psid;
      memset(&g_open_psid, 0, sizeof(g_open_psid));
      if (sceKernelGetOpenPsId(&g_open_psid) == 0) {
-         printf("[Flan Saves] OpenPsId: ");
-         for (int i = 0; i < 16; i++) printf("%02x", g_open_psid.id[i]);
-         printf("\n");
+         printf("[Flan Saves] OpenPsId read\n");
      }
 
      printf("=== Flan Saves ===\n");

@@ -39,6 +39,8 @@ struct SaveEntry
     // From the system's savedata.db (via /api/save_meta), when available.
     char subtitle[96];
     char detail[96];
+    char path[256];  // where Save Manager has it: tells apart exports of the same save on a USB drive
+    char owner[16];  // a USB export: the user it was exported from, "" when not known
     long long mtime; // Unix seconds (UTC), 0 if unknown
 };
 

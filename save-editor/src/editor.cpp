@@ -8,6 +8,7 @@
 #include "titles.hpp"
 #include "../../ui/ps5ui_keyboard.hpp"
 #include "util.hpp"
+#include "tr.hpp"
 
 using namespace ps5ui;
 
@@ -152,7 +153,10 @@ enum class DialogAction
     Discard,
     Restore,
     Dismiss,
-    Transfer // runs g_pending
+    Transfer, // runs g_pending
+    SaveLog,  // the support log
+    RunJob,   // runs g_pending (g_pending_busy says what it's doing)
+    PcCheck   // Back Up Everything to a Computer: look for connected computers again
 };
 
 constexpr int kMaxRows = 320;
@@ -241,7 +245,7 @@ struct State
 
     // Dialog
     char dialog_title[96]{};
-    char dialog_text[320]{};
+    char dialog_text[640]{}; // translated texts run longer
     char dialog_buttons[3][32]{};
     int dialog_button_count = 0;
     int dialog_focus = 0;
@@ -292,7 +296,7 @@ const char *user_name_of(const char *uid)
 }
 Job g_pending{};            // the Save Options job waiting for its confirm dialog
 bool g_modal_reopened = false; // a choice opened another modal; keep it
-enum class ChoiceMode { None, SaveOptions, UsbOptions, Account, Install, Region };
+enum class ChoiceMode { None, SaveOptions, UsbOptions, Account, Install, Region, HomeOptions, InstallAll, BringSource, TrashList, ReplacedList, BackupWhere, Computers, PcImportUser };
 ChoiceMode g_choice_mode = ChoiceMode::None;
 ChoiceMode g_id_mode = ChoiceMode::None;
 int g_opt_save = -1;        // SaveList index of the save Save Options was opened on
@@ -439,9 +443,18 @@ void play(Cue cue)
     }
 }
 
+// hint_bar with the labels in the console's language
+void hint_bar_tr(Surface &s, float right, float baseline, const Hint *hints, int count)
+{
+    Hint t[8];
+    if (count > 8) count = 8;
+    for (int i = 0; i < count; ++i) t[i] = Hint{hints[i].glyph, tr(hints[i].label)};
+    hint_bar(s, right, baseline, t, count);
+}
+
 void toast(const char *text)
 {
-    copy_text(g.toast, sizeof g.toast, text);
+    copy_text(g.toast, sizeof g.toast, tr(text));
     g.toast_t = 2.6f;
 }
 
@@ -746,6 +759,18 @@ int open_list_index()
     return g.saves.items[game->saves[g.open_save]].list_index;
 }
 
+// the open save for a job: its place in the list, and "TITLE/save" so Save Manager can check it is still that save
+void job_for_open_save(Job &job)
+{
+    job.list_index = open_list_index();
+    job.expect[0] = 0;
+    Game *game = open_game();
+    if (job.list_index < 0 || !game) return;
+    const SaveEntry &e = g.saves.items[game->saves[g.open_save]];
+    append_text(append_text(append_text(job.expect, job.expect + sizeof job.expect, e.title_id), job.expect + sizeof job.expect, "/"),
+                job.expect + sizeof job.expect, e.save_name);
+}
+
 int change_count()
 {
     if (g.page != Page::Editor || !open_game())
@@ -917,7 +942,7 @@ bool submit(JobKind kind, const char *busy_text)
     static Job job;
     job = Job{};
     job.kind = kind;
-    job.list_index = open_list_index();
+    job_for_open_save(job);
     Game *game = open_game();
     job.game = game ? game->kind : GameKind::Unknown;
     gar_cat_live(g.gta.gar_cat); // the worker reads the next mod catalogue into the other copy
@@ -936,15 +961,25 @@ bool submit(JobKind kind, const char *busy_text)
 }
 
 void open_dialog(const char *title, const char *text, const char *b0, const char *b1,
-                 DialogAction action, int index = -1)
+                 DialogAction action, int index = -1);
+
+// Something failed: OK (focused) or Save a Log, for a report about it.
+void fail_dialog(const char *title, const char *text)
 {
-    copy_text(g.dialog_title, sizeof g.dialog_title, title);
-    copy_text(g.dialog_text, sizeof g.dialog_text, text);
-    copy_text(g.dialog_buttons[0], sizeof g.dialog_buttons[0], b0);
+    open_dialog(title, text, "Save a Log", "OK", DialogAction::SaveLog);
+    g.dialog_focus = 1;
+}
+
+void open_dialog(const char *title, const char *text, const char *b0, const char *b1,
+                 DialogAction action, int index)
+{
+    copy_text(g.dialog_title, sizeof g.dialog_title, tr(title));
+    copy_text(g.dialog_text, sizeof g.dialog_text, tr(text));
+    copy_text(g.dialog_buttons[0], sizeof g.dialog_buttons[0], tr(b0));
     g.dialog_button_count = 1;
     if (b1)
     {
-        copy_text(g.dialog_buttons[1], sizeof g.dialog_buttons[1], b1);
+        copy_text(g.dialog_buttons[1], sizeof g.dialog_buttons[1], tr(b1));
         g.dialog_button_count = 2;
     }
     // Destructive choices start on the safe button, like the system dialogs.
@@ -960,7 +995,7 @@ void open_dialog3(const char *title, const char *text, const char *b0, const cha
                   DialogAction action)
 {
     open_dialog(title, text, b0, b1, action);
-    copy_text(g.dialog_buttons[2], sizeof g.dialog_buttons[2], b2);
+    copy_text(g.dialog_buttons[2], sizeof g.dialog_buttons[2], tr(b2));
     g.dialog_button_count = 3;
     g.dialog_focus = 2;
 }
@@ -2201,6 +2236,12 @@ struct RawItem
     bool range;
     double lo, hi;
     char id[24];       // other games: the value's id (an edit is sent with it)
+    // a search result: where it is (its file, its parent's path, its place there)
+    char fsec[12];
+    char ffile[48];
+    char fpath[320];
+    int findex;
+    char where[64];
 };
 struct RawStep
 {
@@ -2219,7 +2260,12 @@ struct RawBrowser
     char ro[96];       // the section's read-only reason
     bool reopen;
     int pending_item;  // the item the number dialog edits
+    bool found;        // the list is search results
+    bool found_more;   // more matched than are listed
+    char query[48];
+    int focus;         // the item the list opens at, or -1
 } g_rb;
+bool g_text_search = false;   // the keyboard is for the Save Data search
 
 // number text for the raw browser without libc: parse a JSON number, write one with up to two decimals
 double rb_atof(const char *s)
@@ -2270,7 +2316,7 @@ bool submit_raw(const char *section, const char *path, int offset)
     static Job job;
     job = Job{};
     job.kind = JobKind::RawNode;
-    job.list_index = open_list_index();
+    job_for_open_save(job);
     Game *game = open_game();
     job.game = game ? game->kind : GameKind::Unknown;
     copy_text(job.raw_section, sizeof job.raw_section, section);
@@ -2368,6 +2414,66 @@ void raw_parse(const char *body, int n)
         g_rb.total = g_rb.count;
         return;
     }
+    if (g_rb.found)
+    {
+        g_rb.found_more = read_bool(body, limit, "\"more\":");
+        const char *p = find_array(body, limit, "\"found\"");
+        while (p && p < limit && g_rb.count < 100)
+        {
+            p = rb_ws(p, limit);
+            if (p < limit && *p == ',') p = rb_ws(p + 1, limit);
+            if (p >= limit || *p != '{') break;
+            // the item's own closing brace, past its path array and any quoted text
+            const char *q = p + 1;
+            bool in = false;
+            int depth = 0;
+            for (; q < limit; ++q)
+            {
+                if (in) { if (*q == '\\') ++q; else if (*q == '"') in = false; continue; }
+                if (*q == '"') in = true;
+                else if (*q == '[') ++depth;
+                else if (*q == ']') --depth;
+                else if (*q == '}' && depth == 0) break;
+            }
+            if (q >= limit) break;
+            RawItem &it = g_rb.items[g_rb.count];
+            it = RawItem{};
+            read_string(p, q + 1, "\"section\":", it.fsec, sizeof it.fsec);
+            read_string(p, q + 1, "\"file\":", it.ffile, sizeof it.ffile);
+            read_int_value(p, q + 1, "\"index\":", &it.findex);
+            read_string(p, q + 1, "\"label\":", it.label, sizeof it.label);
+            read_string(p, q + 1, "\"where\":", it.where, sizeof it.where);
+            read_string(p, q + 1, "\"kind\":", it.kind, sizeof it.kind);
+            read_string(p, q + 1, "\"raw\":", it.raw, sizeof it.raw);
+            read_int_value(p, q + 1, "\"count\":", &it.count);
+            // the path array as it was sent (it goes back as the browse path)
+            const char *pa = find_text(p, q + 1, "\"path\":[");
+            bool fits = false;
+            if (pa)
+            {
+                pa += 7;   // at the '['
+                const char *pe = pa + 1;
+                bool ins = false;
+                for (; pe < q; ++pe)
+                {
+                    if (ins) { if (*pe == '\\') ++pe; else if (*pe == '"') ins = false; continue; }
+                    if (*pe == '"') ins = true;
+                    else if (*pe == ']') break;
+                }
+                const int plen = static_cast<int>(pe - pa) + 1;
+                if (pe < q && plen < static_cast<int>(sizeof it.fpath))
+                {
+                    for (int k = 0; k < plen; ++k) it.fpath[k] = pa[k];
+                    it.fpath[plen] = '\0';
+                    fits = true;
+                }
+            }
+            if (fits && it.fsec[0]) ++g_rb.count;   // one too deep to go to is left out
+            p = q + 1;
+        }
+        g_rb.total = g_rb.count;
+        return;
+    }
     read_int_value(body, limit, "\"total\":", &g_rb.total);
     const char *items = find_text(body, limit, "\"items\":[");
     const char *hdr_end = items ? items : limit;
@@ -2421,12 +2527,79 @@ bool raw_editable(const RawItem &it)
     return !g_rb.ro[0] && !it.ro[0] &&
            (same_text(it.kind, "int") || same_text(it.kind, "float") || same_text(it.kind, "bool") || (same_text(it.kind, "text") && it.id[0]));
 }
-int rb_up() { return (!g_rb.sections && g_rb.depth >= 0) ? 1 : 0; }   // the "Back" row
-const char *rb_title(void *) { return g_rb.sections ? (open_game() && open_game()->kind != GameKind::Gta6 ? "Save Files" : "Save Data") : (g_rb.section_name[0] ? g_rb.section_name : g_rb.section); }
+bool rb_can_find() { return open_game() && open_game()->kind != GameKind::Gta6; }
+// the top row: Search (the file list of a game but GTA VI), All Files (search results), Back (in a file)
+int rb_up() { return g_rb.sections ? (rb_can_find() ? 1 : 0) : 1; }
+const char *rb_top_label()
+{
+    if (g_rb.sections) return "Search All Files";
+    if (g_rb.found) return "All Files";
+    return g_rb.depth ? "Back" : (rb_can_find() ? "All Files" : "All Sections");
+}
+const char *rb_title(void *)
+{
+    if (g_rb.found)
+    {
+        static char t[96];
+        char *at = append_text(t, t + sizeof t, g_rb.count ? "Found: " : "Nothing Found: ");
+        at = append_text(at, t + sizeof t, "\xE2\x80\x9C");
+        at = append_text(at, t + sizeof t, g_rb.query);
+        append_text(at, t + sizeof t, "\xE2\x80\x9D");
+        return t;
+    }
+    return g_rb.sections ? (rb_can_find() ? "Save Files" : "Save Data") : (g_rb.section_name[0] ? g_rb.section_name : g_rb.section);
+}
+int rb_initial(void *, int *tab)
+{
+    *tab = 0;
+    return g_rb.focus >= 0 && g_rb.focus < g_rb.count ? g_rb.focus + rb_up() : -1;
+}
+// a search result's parent path (the JSON array sent with it) as the browser's steps; false when it doesn't fit
+bool rb_steps_of(const char *pj)
+{
+    int depth = 0;
+    const char *p = pj;
+    if (*p++ != '[') return false;
+    while (*p && *p != ']')
+    {
+        while (*p == ' ' || *p == ',') ++p;
+        if (*p == ']') break;
+        if (depth >= 24) return false;
+        RawStep &st = g_rb.path[depth];
+        int k = 0;
+        if (*p == '"')
+        {
+            ++p;
+            while (*p && *p != '"')
+            {
+                if (*p == '\\' && p[1]) ++p;
+                if (k + 1 >= static_cast<int>(sizeof st.key)) return false;
+                st.key[k++] = *p++;
+            }
+            if (*p != '"') return false;
+            ++p;
+            st.is_index = false;
+        }
+        else
+        {
+            while ((*p >= '0' && *p <= '9') || *p == '-')
+            {
+                if (k + 1 >= static_cast<int>(sizeof st.key)) return false;
+                st.key[k++] = *p++;
+            }
+            if (!k) return false;
+            st.is_index = true;
+        }
+        st.key[k] = '\0';
+        ++depth;
+    }
+    g_rb.depth = depth;
+    return true;
+}
 int rb_count(void *, int) { return g_rb.count + rb_up(); }
 const char *rb_label(void *, int, int i)
 {
-    if (rb_up() && i == 0) return g_rb.depth ? "Back" : (open_game() && open_game()->kind != GameKind::Gta6 ? "All Files" : "All Sections");
+    if (rb_up() && i == 0) return rb_top_label();
     const RawItem &it = g_rb.items[i - rb_up()];
     return it.label[0] ? it.label : it.key;
 }
@@ -2435,6 +2608,7 @@ const char *rb_value(void *, int, int i)
     static char v[80];
     if (rb_up() && i == 0) return "";
     const RawItem &it = g_rb.items[i - rb_up()];
+    if (g_rb.found) return raw_container(it) ? "" : it.raw;
     if (g_rb.sections)
     {
         if (it.ro[0]) return "Read only";
@@ -2462,12 +2636,32 @@ void rb_details(void *, int, int i, char *title, int cap, char lines[6][96], int
     *nl = 0;
     if (rb_up() && i == 0)
     {
-        copy_text(title, cap, g_rb.depth ? "Back" : (open_game() && open_game()->kind != GameKind::Gta6 ? "All Files" : "All Sections"));
-        copy_text(note, ncap, "Go up one level.");
+        copy_text(title, cap, rb_top_label());
+        copy_text(note, ncap, g_rb.sections ? "Find a value or a group by its name or its value, in every file of the save. Triangle searches only the list on screen."
+                              : g_rb.found ? (g_rb.found_more ? "The first 100 found are listed. Search again with more of the name to find fewer."
+                                                              : "Back to the save's files.")
+                                           : "Go up one level.");
         return;
     }
     const RawItem &it = g_rb.items[i - rb_up()];
     copy_text(title, cap, it.label[0] ? it.label : it.key);
+    if (g_rb.found)
+    {
+        char *fa = append_text(lines[0], lines[0] + 96, "File|");
+        append_text(fa, lines[0] + 96, it.ffile);
+        *nl = 1;
+        if (it.where[0])
+        {
+            char *wa = append_text(lines[1], lines[1] + 96, "In|");
+            append_text(wa, lines[1] + 96, it.where);
+            *nl = 2;
+        }
+        char *ka = append_text(lines[*nl], lines[*nl] + 96, "Kind|");
+        append_text(ka, lines[*nl] + 96, it.kind);
+        ++*nl;
+        copy_text(note, ncap, "Press X to go to it.");
+        return;
+    }
     char *at = append_text(lines[0], lines[0] + 96, "Key|");
     append_text(at, lines[0] + 96, it.key);
     at = append_text(lines[1], lines[1] + 96, "Kind|");
@@ -2499,6 +2693,37 @@ void rb_details(void *, int, int i, char *title, int cap, char lines[6][96], int
 }
 bool rb_pick(void *, int, int i)
 {
+    g_rb.focus = -1;
+    if (rb_up() && i == 0 && g_rb.sections)
+    {
+        // the search text, then the results
+        g_text_search = true;
+        g_text_raw = g_text_field = -1;
+        keyboard_open(g_text_kb, "Search All Files", g_rb.query, false, 40);
+        play(Cue::OpenDialog);
+        return true;
+    }
+    if (rb_up() && i == 0 && g_rb.found)
+    {
+        g_rb.found = false;
+        g_rb.sections = true;
+        submit_raw("", "", 0);
+        return true;
+    }
+    if (g_rb.found)
+    {
+        // go to it: its file, its parent, the page it is on, with it chosen
+        const RawItem it = g_rb.items[i - rb_up()];
+        if (!rb_steps_of(it.fpath)) { play(Cue::Error); return false; }
+        g_rb.found = false;
+        g_rb.sections = false;
+        copy_text(g_rb.section, sizeof g_rb.section, it.fsec);
+        copy_text(g_rb.section_name, sizeof g_rb.section_name, it.ffile);
+        const int offset = it.findex / 200 * 200;
+        g_rb.focus = it.findex - offset;
+        submit_raw(g_rb.section, it.fpath, offset);
+        return true;
+    }
     if (rb_up() && i == 0)
     {
         char path[1024];
@@ -2535,6 +2760,7 @@ bool rb_pick(void *, int, int i)
         // the keyboard, then back to the browser
         g_text_raw = i - rb_up();
         g_text_field = -1;
+        g_rb.focus = g_text_raw;
         const int e = raw_edit_of(it);
         char cur[128];
         if (e >= 0)
@@ -2559,6 +2785,7 @@ bool rb_pick(void *, int, int i)
     }
     // a number: the number dialog, then back to the browser
     g_rb.pending_item = i - rb_up();
+    g_rb.focus = g_rb.pending_item;
     g_rb.reopen = true;
     Row r{};
     r.id = RowId::RawValue;
@@ -2577,6 +2804,7 @@ void open_raw_picker()
     pv.value = rb_value;
     pv.details = rb_details;
     pv.pick = rb_pick;
+    pv.initial = rb_initial;
     picker_open(pv, nullptr, g.platform.play);
 }
 
@@ -3986,7 +4214,7 @@ void start_save()
     static Job job;
     job = Job{};
     job.kind = JobKind::SaveChanges;
-    job.list_index = open_list_index();
+    job_for_open_save(job);
     job.game = open_game() ? open_game()->kind : GameKind::Gta6;
     const bool built = job.game == GameKind::Gta6 ? gta_build_apply(g.gta, g.edits, job.body, sizeof job.body)
                                                   : generic_apply_body(job.body, sizeof job.body);
@@ -4017,7 +4245,7 @@ void start_restore(int index)
     static Job job;
     job = Job{};
     job.kind = JobKind::Restore;
-    job.list_index = open_list_index();
+    job_for_open_save(job);
     job.game = GameKind::Gta6;
     copy_text(job.snapshot_id, sizeof job.snapshot_id, g.snapshots.items[index].id);
     gar_cat_live(g.gta.gar_cat); // the worker reads the next mod catalogue into the other copy
@@ -4667,6 +4895,8 @@ void activate_row(int index)
     case RowId::RawBrowse:
         play(Cue::OpenMenu);
         g_rb.sections = true;
+        g_rb.found = false;
+        g_rb.focus = -1;
         g_rb.depth = 0;
         submit_raw("", "", 0);
         return;
@@ -4985,6 +5215,159 @@ void run_pending(const char *busy)
     copy_text(g.busy_text, sizeof g.busy_text, busy);
 }
 
+void start_save_log()
+{
+    g_pending = Job{};
+    g_pending.kind = JobKind::SaveLog;
+    run_pending("Saving a log\xE2\x80\xA6");
+}
+
+// the home screen's Options away from a save: everything at once, and the support log
+void options_menu(ChoiceMode mode);
+const char *g_pending_busy = "";
+// Bring In Files: the sources Flan Saves offered, in the menu's order
+char g_bring_ids[15][2200];
+int g_bring_count = 0;
+// the Trash and the replaced saves: the list Flan Saves sent, in the menu's order
+enum class ListFor { None, Trash, Replaced, Computers };
+ListFor g_list_for = ListFor::None;
+char g_list_ids[16][700];
+char g_list_text[16][240];     // the save, its user and when, for the confirm dialog
+int g_list_count = 0;
+bool g_act_delete = false;     // the job deletes the save on screen: the home screen goes back to the games
+const char *g_act_done = "";   // the result dialog's title and default text, and its failure title
+const char *g_act_text = "";
+const char *g_act_fail = "";
+
+char *append_hex_text(char *at, char *limit, const char *text)
+{
+    static const char kHex[] = "0123456789abcdef";
+    for (const unsigned char *c = reinterpret_cast<const unsigned char *>(text); *c && limit - at > 3; ++c)
+    {
+        *at++ = kHex[*c >> 4];
+        *at++ = kHex[*c & 15];
+    }
+    *at = 0;
+    return at;
+}
+
+void start_fetch(ListFor which)
+{
+    g_list_for = which;
+    g_pending = Job{};
+    g_pending.kind = JobKind::Fetch;
+    copy_text(g_pending.body, sizeof g_pending.body,
+              which == ListFor::Trash ? "/api/trash" : which == ListFor::Computers ? "/api/pc/computers" : "/api/replaced");
+    run_pending(which == ListFor::Computers ? "Looking for computers\xE2\x80\xA6" : "Loading\xE2\x80\xA6");
+    g_modal_reopened = true;
+}
+
+// an Act job waiting for its confirm dialog: path is the Flan Saves request, hex_id goes on its end
+void pending_act(const char *path, const char *hex_id, const char *busy, const char *done, const char *text, const char *fail)
+{
+    g_pending = Job{};
+    g_pending.kind = JobKind::Act;
+    char *at = append_text(g_pending.body, g_pending.body + sizeof g_pending.body, path);
+    if (hex_id) append_hex_text(at, g_pending.body + sizeof g_pending.body, hex_id);
+    g_pending_busy = busy;
+    g_act_done = done;
+    g_act_text = text;
+    g_act_fail = fail;
+    g_act_delete = false;
+}
+int usb_save_count()
+{
+    int n = 0;
+    for (int i = 0; i < g.saves.count; ++i) n += g.saves.items[i].usb;
+    return n;
+}
+
+// Back Up Everything to a Computer: the page's address Flan Saves sent, and the steps to open it on a computer
+char g_pc_address[80] = "";
+// the computer list is for Install Everything from a Computer (for this user) rather than a backup
+bool g_pc_import = false;
+int g_pc_import_user = -1;
+void pc_setup_dialog()
+{
+    char text[600];
+    if (!g_pc_address[0])
+    {
+        open_dialog("Connect to Your Network", "Connect this PS5 to your home network with Wi-Fi or a LAN cable, then choose "
+                    "Check Again. Your computer needs to be on the same network.", "Check Again", "Cancel", DialogAction::PcCheck);
+        g_modal_reopened = true;
+        return;
+    }
+    tr_fill(text, sizeof text, "1. On a computer on the same network as this PS5, open a web browser (Chrome, Edge, Safari or "
+                               "Firefox).\n2. Type this address and press Enter:\n{address}\n3. Give the computer a name, choose "
+                               "Connect and leave the page open.\n\nThen choose Check Again. Next time, just open that page.",
+            "{address}", g_pc_address);
+    open_dialog("Set Up a Computer", text, "Check Again", "Cancel", DialogAction::PcCheck);
+    g_modal_reopened = true;
+}
+// the reply of /api/pc/computers: the connected computers to pick from, or the steps to connect one
+void pc_computers_result(const JobResult &r)
+{
+    const char *limit = r.raw + r.raw_len;
+    if (!read_string(r.raw, limit, "\"address\":", g_pc_address, sizeof g_pc_address)) g_pc_address[0] = 0;
+    g_list_count = 0;
+    g.choice_count = 0;
+    const char *at = find_array(r.raw, limit, "\"computers\"");
+    while (at && at < limit && g_list_count < 8)
+    {
+        while (at < limit && (*at == ' ' || *at == ',' || *at == '\n')) ++at;
+        if (at >= limit || *at != '{') break;
+        const char *close = nullptr;
+        bool in_str = false;
+        for (const char *c = at + 1; c < limit && !close; ++c)
+        {
+            if (in_str) { if (*c == '\\') ++c; else if (*c == '"') in_str = false; }
+            else if (*c == '"') in_str = true;
+            else if (*c == '}') close = c;
+        }
+        if (!close) break;
+        char id[32], name[64];
+        if (read_string(at, close + 1, "\"id\":", id, sizeof id) && read_string(at, close + 1, "\"name\":", name, sizeof name))
+        {
+            copy_text(g_list_ids[g_list_count], sizeof g_list_ids[0], id);
+            copy_text(g_list_text[g_list_count], sizeof g_list_text[0], name);
+            copy_text(g.choice_labels[g.choice_count++], 48, name);
+            ++g_list_count;
+        }
+        at = close + 1;
+    }
+    if (!g_list_count)
+    {
+        play(Cue::OpenDialog);
+        pc_setup_dialog();
+        return;
+    }
+    copy_text(g.choice_labels[g.choice_count++], 48, "Set Up Another Computer");
+    g_opt_save = -1;
+    options_menu(ChoiceMode::Computers);
+}
+
+void open_home_options()
+{
+    g_opt_save = -1;
+    g.choice_count = 0;
+    copy_text(g.choice_labels[g.choice_count++], 48, "Back Up Everything");
+    if (usb_save_count()) copy_text(g.choice_labels[g.choice_count++], 48, "Install Everything from USB");
+    copy_text(g.choice_labels[g.choice_count++], 48, "Install Everything from a Computer");
+    copy_text(g.choice_labels[g.choice_count++], 48, "Trash");
+    copy_text(g.choice_labels[g.choice_count++], 48, "Bring Back a Replaced Save");
+    copy_text(g.choice_labels[g.choice_count++], 48, "Save a Log for Support");
+    options_menu(ChoiceMode::HomeOptions);
+}
+
+void ask_save_log()
+{
+    open_dialog("Save a Log?",
+                "The log lists the saves on this console and what Flan Saves did, to help find a problem. User names, "
+                "Account IDs and IP addresses are left out. With a USB drive connected, it's saved there.",
+                "Save a Log", "Cancel", DialogAction::SaveLog);
+    play(Cue::OpenDialog);
+}
+
 void options_menu(ChoiceMode mode)
 {
     g_choice_mode = mode;
@@ -5011,12 +5394,17 @@ void open_save_options()
     {
         // a save on a USB drive (Export to USB, a copy for this account, or PS5/SAVEDATA/GARLIC): install it here
         copy_text(g.choice_labels[g.choice_count++], 48, "Install on This Console");
+        copy_text(g.choice_labels[g.choice_count++], 48, "Save a Log for Support");
         options_menu(ChoiceMode::UsbOptions);
         return;
     }
     copy_text(g.choice_labels[g.choice_count++], 48, "Export to USB");
+    copy_text(g.choice_labels[g.choice_count++], 48, "Share as One File");
+    copy_text(g.choice_labels[g.choice_count++], 48, "Bring In Files (Experimental)");
     copy_text(g.choice_labels[g.choice_count++], 48, "Copy to Another Account");
     copy_text(g.choice_labels[g.choice_count++], 48, "Change Region");
+    copy_text(g.choice_labels[g.choice_count++], 48, "Delete");
+    copy_text(g.choice_labels[g.choice_count++], 48, "Save a Log for Support");
     options_menu(ChoiceMode::SaveOptions);
 }
 
@@ -5166,12 +5554,191 @@ bool save_options_choice()
 {
     const ChoiceMode mode = g_choice_mode;
     g_choice_mode = ChoiceMode::None;
+    const int pick = g.choice_focus;
+    if (mode == ChoiceMode::HomeOptions)
+    {
+        const bool has_usb = usb_save_count() > 0;
+        if (pick == 0)
+        {
+            g.choice_count = 0;
+            copy_text(g.choice_labels[g.choice_count++], 48, "To a Computer");
+            copy_text(g.choice_labels[g.choice_count++], 48, "To a USB Drive");
+            options_menu(ChoiceMode::BackupWhere);
+        }
+        else if (pick >= 0 && pick < g.choice_count && same_text(g.choice_labels[pick], "Install Everything from a Computer"))
+        {
+            g.choice_count = 0;
+            for (int i = 0; i < g_users.count && g.choice_count < 12; ++i)
+                copy_text(g.choice_labels[g.choice_count++], 48, g_users.items[i].name);
+            if (!g.choice_count)
+            {
+                play(Cue::Error);
+                open_dialog("No Users", "No users were found on this console.", "OK", nullptr, DialogAction::Dismiss);
+                return true;
+            }
+            options_menu(ChoiceMode::PcImportUser);
+        }
+        else if (pick >= 0 && pick < g.choice_count && same_text(g.choice_labels[pick], "Trash"))
+        {
+            start_fetch(ListFor::Trash);
+        }
+        else if (pick >= 0 && pick < g.choice_count && same_text(g.choice_labels[pick], "Bring Back a Replaced Save"))
+        {
+            start_fetch(ListFor::Replaced);
+        }
+        else if (pick == 1 && has_usb)
+        {
+            g.choice_count = 0;
+            for (int i = 0; i < g_users.count && g.choice_count < 12; ++i)
+                copy_text(g.choice_labels[g.choice_count++], 48, g_users.items[i].name);
+            if (!g.choice_count)
+            {
+                play(Cue::Error);
+                open_dialog("No Users", "No users were found on this console.", "OK", nullptr, DialogAction::Dismiss);
+                return true;
+            }
+            options_menu(ChoiceMode::InstallAll);
+        }
+        else
+        {
+            start_save_log();
+        }
+        return true;
+    }
+    if (mode == ChoiceMode::BackupWhere)
+    {
+        if (pick == 0)
+        {
+            g_pc_import = false;
+            start_fetch(ListFor::Computers);
+        }
+        else if (pick == 1)
+        {
+            int n = 0;
+            for (int i = 0; i < g.saves.count; ++i) n += !g.saves.items[i].usb && !g.saves.items[i].backup;
+            char text[400], num[16];
+            append_uint(num, num + sizeof num, static_cast<unsigned long long>(n));
+            tr_fill(text, sizeof text, "Each of the {n} saves on this console, for every user, is copied to the USB drive in "
+                                       "PS5/FLAN-SAVES the way Export to USB copies one. The console's own backups are left out. "
+                                       "This can take a while.", "{n}", num);
+            g_pending = Job{};
+            g_pending.kind = JobKind::ExportAll;
+            g_pending_busy = "Backing up\xE2\x80\xA6";
+            open_dialog("Back Up Everything?", text, "Back Up", "Cancel", DialogAction::RunJob);
+            g_modal_reopened = true;
+        }
+        else return false;
+        return true;
+    }
+    if (mode == ChoiceMode::PcImportUser)
+    {
+        if (pick < 0 || pick >= g_users.count) return false;
+        g_pc_import = true;
+        g_pc_import_user = pick;
+        start_fetch(ListFor::Computers);
+        return true;
+    }
+    if (mode == ChoiceMode::Computers)
+    {
+        if (pick >= 0 && pick < g_list_count && g_pc_import && g_pc_import_user >= 0 && g_pc_import_user < g_users.count)
+        {
+            g_pending = Job{};
+            g_pending.kind = JobKind::PcImport;
+            copy_text(g_pending.body, sizeof g_pending.body, g_list_ids[pick]);
+            copy_text(g_pending.uid, sizeof g_pending.uid, g_users.items[g_pc_import_user].id);
+            g_pending_busy = "Asking the computer\xE2\x80\xA6";
+            char text[520];
+            tr_fill(text, sizeof text, "On {name}, choose the backup .zip on the Flan Saves page. Every save in it is installed for "
+                                       "{user}, signed for their account. A save already there with the same name is kept as a "
+                                       "backup first.", "{name}", g_list_text[pick], "{user}", g_users.items[g_pc_import_user].name);
+            open_dialog("Install from This Computer?", text, "Continue", "Cancel", DialogAction::RunJob);
+            g_modal_reopened = true;
+            return true;
+        }
+        if (pick >= 0 && pick < g_list_count)
+        {
+            g_pending = Job{};
+            g_pending.kind = JobKind::PcBackup;
+            copy_text(g_pending.body, sizeof g_pending.body, g_list_ids[pick]);
+            g_pending_busy = "Starting the backup\xE2\x80\xA6";
+            char text[480];
+            tr_fill(text, sizeof text, "Every save on this console, for every user, is sent to {name} as one .zip file. Keep the Flan "
+                                       "Saves page open on it until the backup is done. Saves of a game that's running are left out.",
+                    "{name}", g_list_text[pick]);
+            open_dialog("Back Up to This Computer?", text, "Back Up", "Cancel", DialogAction::RunJob);
+            g_modal_reopened = true;
+            return true;
+        }
+        if (pick == g_list_count)
+        {
+            pc_setup_dialog();
+            return true;
+        }
+        return false;
+    }
+    if (mode == ChoiceMode::InstallAll)
+    {
+        if (pick < 0 || pick >= g_users.count) return false;
+        g_pending = Job{};
+        g_pending.kind = JobKind::InstallAll;
+        copy_text(g_pending.uid, sizeof g_pending.uid, g_users.items[pick].id);
+        g_pending_busy = "Installing\xE2\x80\xA6";
+        char text[480];
+        tr_fill(text, sizeof text, "Every save on the USB drive is installed for {name}, signed for their account. When a save was "
+                                   "exported more than once, the newest copy is used. A save already there with the same name is kept "
+                                   "as a backup first. The USB drive stays as it is.", "{name}", g_users.items[pick].name);
+        open_dialog("Install Everything?", text, "Install", "Cancel", DialogAction::RunJob);
+        g_modal_reopened = true;
+        return true;
+    }
+    if (mode == ChoiceMode::TrashList || mode == ChoiceMode::ReplacedList)
+    {
+        if (pick < 0 || pick >= g.choice_count) return false;
+        if (mode == ChoiceMode::TrashList && pick == g_list_count)
+        {
+            pending_act("/api/trash_delete?id=616c6c", nullptr, "Emptying the Trash\xE2\x80\xA6", "The Trash Is Empty",
+                        "The saves in the Trash are deleted for good.", "Couldn't Empty the Trash");
+            open_dialog("Empty the Trash?", "Every save in the Trash is deleted for good. This can't be undone.", "Empty", "Cancel",
+                        DialogAction::RunJob);
+            g_modal_reopened = true;
+            return true;
+        }
+        if (pick >= g_list_count) return false;
+        char text[520];
+        if (mode == ChoiceMode::TrashList)
+        {
+            pending_act("/api/trash_restore?id=", g_list_ids[pick], "Putting the save back\xE2\x80\xA6", "Put Back",
+                        "The save is back on the home screen with the other saves of that game.", "Couldn't Put It Back");
+            tr_fill(text, sizeof text, "{save}\n\nThe save goes back where it was. A save there now with the same name is kept the way "
+                                       "an install keeps one, so Bring Back a Replaced Save can swap it back.", "{save}", g_list_text[pick]);
+            open_dialog("Put Back?", text, "Put Back", "Cancel", DialogAction::RunJob);
+        }
+        else
+        {
+            pending_act("/api/replaced_restore?id=", g_list_ids[pick], "Bringing the save back\xE2\x80\xA6", "Brought Back",
+                        "The save is back the way it was before it was replaced.", "Couldn't Bring It Back");
+            tr_fill(text, sizeof text, "{save}\n\nThis copy replaces the save there now. The save there now is kept the same way, so it can "
+                                       "be swapped back again.", "{save}", g_list_text[pick]);
+            open_dialog("Bring Back?", text, "Bring Back", "Cancel", DialogAction::RunJob);
+        }
+        g_modal_reopened = true;
+        return true;
+    }
     const SaveEntry *e = options_save();
     if (!e) return false;
-    const int pick = g.choice_focus;
+    if (mode == ChoiceMode::BringSource)
+    {
+        if (pick < 0 || pick >= g_bring_count) return false;
+        pending_for(*e, JobKind::BringPlan);
+        copy_text(g_pending.body, sizeof g_pending.body, g_bring_ids[pick]);
+        run_pending("Matching the files\xE2\x80\xA6");
+        g_modal_reopened = true;
+        return true;
+    }
     if (mode == ChoiceMode::UsbOptions)
     {
-        open_install_menu();
+        if (pick == 1) start_save_log();
+        else open_install_menu();
         return true;
     }
     if (mode == ChoiceMode::Install)
@@ -5184,19 +5751,47 @@ bool save_options_choice()
     }
     if (mode == ChoiceMode::SaveOptions)
     {
-        if (pick == 0)
+        if (pick == 0 || pick == 1)
         {
-            pending_for(*e, JobKind::ExportUsb);
+            pending_for(*e, pick == 0 ? JobKind::ExportUsb : JobKind::ShareUsb);
             run_pending("Copying the save to the USB drive\xE2\x80\xA6");
             g_modal_reopened = true;
         }
-        else if (pick == 1)
+        else if (pick == 2)
+        {
+            pending_for(*e, JobKind::BringSources);
+            run_pending("Looking for files\xE2\x80\xA6");
+            g_modal_reopened = true;
+        }
+        else if (pick == 3)
         {
             open_account_menu();
         }
-        else
+        else if (pick == 4)
         {
             open_region_menu(*e);
+        }
+        else if (pick < g.choice_count && same_text(g.choice_labels[pick], "Delete"))
+        {
+            char path[300];
+            char *at = append_uint(append_text(path, path + sizeof path, "/api/delete_save?idx="), path + sizeof path,
+                                   static_cast<unsigned long long>(e->list_index));
+            at = append_text(at, path + sizeof path, "&expect=");
+            char ex[128];
+            append_text(append_text(append_text(ex, ex + sizeof ex, e->title_id), ex + sizeof ex, "/"), ex + sizeof ex, e->save_name);
+            append_hex_text(at, path + sizeof path, ex);
+            pending_act(path, nullptr, "Deleting\xE2\x80\xA6", "Deleted",
+                        "The save is in the Trash. Options on the home screen, then Trash, puts it back.", "Couldn't Delete");
+            g_act_delete = true;
+            open_dialog("Delete This Save?",
+                        "The save goes to the Trash for 30 days, or until 40 newer saves are there. Options on the home screen, then "
+                        "Trash, puts it back.",
+                        "Delete", "Cancel", DialogAction::RunJob);
+            g_modal_reopened = true;
+        }
+        else
+        {
+            start_save_log();
         }
         return true;
     }
@@ -5294,7 +5889,9 @@ void input_dialog(unsigned p)
     }
     if (cancel || action == DialogAction::Dismiss || action == DialogAction::None)
     {
-        play(cancel ? Cue::No : Cue::Yes);
+        // Cross on an "OK" button (a failure's message) is an answer, not a cancel.
+        const bool ok_button = (p & kBtnCross) && same_text(g.dialog_buttons[g.dialog_focus], "OK");
+        play(cancel && !ok_button ? Cue::No : Cue::Yes);
         return;
     }
     if (action == DialogAction::Discard)
@@ -5314,6 +5911,21 @@ void input_dialog(unsigned p)
     {
         play(Cue::Yes);
         run_pending("Copying the save\xE2\x80\xA6");
+    }
+    else if (action == DialogAction::SaveLog)
+    {
+        play(Cue::Yes);
+        start_save_log();
+    }
+    else if (action == DialogAction::RunJob)
+    {
+        play(Cue::Yes);
+        run_pending(g_pending_busy);
+    }
+    else if (action == DialogAction::PcCheck)
+    {
+        play(Cue::Yes);
+        start_fetch(ListFor::Computers);
     }
 }
 
@@ -5338,6 +5950,20 @@ void input_main(unsigned p)
             char v[136];
             append_json_string(v, v + sizeof v, g_text_kb.text);
             raw_stage(g_rb.items[g_text_raw], v);
+        }
+        if (r != 0 && g_text_search)
+        {
+            g_text_search = false;
+            if (r == 1 && g_text_kb.text[0])
+            {
+                copy_text(g_rb.query, sizeof g_rb.query, g_text_kb.text);
+                g_rb.found = true;
+                g_rb.sections = false;
+                g_rb.focus = -1;
+                if (!submit_raw("?find", g_rb.query, 0)) { g_rb.found = false; g_rb.sections = true; g_rb.reopen = true; }
+            }
+            else g_rb.reopen = true;   // back to the file list
+            return;
         }
         if (r != 0)
         {
@@ -5379,6 +6005,11 @@ void input_main(unsigned p)
     if (!editor && (p & kBtnOptions) && selected_save())
     {
         open_save_options();
+        return;
+    }
+    if (!editor && (p & kBtnOptions) && g.loaded && !g.offline)
+    {
+        open_home_options();
         return;
     }
     if (!editor && (p & kBtnTriangle) && g.column == Column::Pane && g.home_pane >= 0 && g.home_pane < g.row_count &&
@@ -5515,6 +6146,71 @@ void input_main(unsigned p)
 // Job results
 // ---------------------------------------------------------------------------
 
+// For the support log: what the save list hides (the console's own backups, and per title the saves without a label
+// here), written when it differs from the last list.
+void log_list_summary()
+{
+    static unsigned long long last = 0;
+    unsigned long long sig = static_cast<unsigned long long>(g.saves.count) * 1000003ull + static_cast<unsigned>(g.game_count);
+    int backups = 0, hidden = 0;
+    for (int i = 0; i < g.saves.count; ++i)
+    {
+        const SaveEntry &e = g.saves.items[i];
+        if (e.backup) ++backups;
+        else if (!save_label(e.title_id, e.save_name).visible) { ++hidden; sig = sig * 31 + static_cast<unsigned>(i); }
+    }
+    if (sig == last) return;
+    last = sig;
+    char line[480];
+    char *end = line + sizeof line;
+    char *at = append_text(line, end, "save list: ");
+    at = append_int(at, end, g.saves.count);
+    at = append_text(at, end, " saves, ");
+    at = append_int(at, end, g.game_count);
+    at = append_text(at, end, " games shown; not shown: ");
+    at = append_int(at, end, backups);
+    at = append_text(at, end, " system backups, ");
+    at = append_int(at, end, hidden);
+    append_text(at, end, " others");
+    app_log(line);
+    // per title, the saves it hides by name
+    for (int i = 0; i < g.saves.count; ++i)
+    {
+        const SaveEntry &e = g.saves.items[i];
+        if (e.backup || save_label(e.title_id, e.save_name).visible) continue;
+        bool first = true;
+        for (int k = 0; k < i && first; ++k)
+        {
+            const SaveEntry &o = g.saves.items[k];
+            first = !(same_text(o.title_id, e.title_id) && !o.backup && !save_label(o.title_id, o.save_name).visible);
+        }
+        if (!first) continue;
+        bool shown = false;
+        for (int k = 0; k < g.game_count && !shown; ++k) shown = same_text(g.games[k].title_id, e.title_id);
+        at = append_text(line, end, e.title_id);
+        at = append_text(at, end, shown ? " hides: " : " (no save of it shown) hides: ");
+        int n = 0;
+        for (int k = i; k < g.saves.count; ++k)
+        {
+            const SaveEntry &o = g.saves.items[k];
+            if (!same_text(o.title_id, e.title_id) || o.backup || save_label(o.title_id, o.save_name).visible) continue;
+            if (n < 8)
+            {
+                if (n) at = append_text(at, end, ", ");
+                at = append_text(at, end, o.save_name);
+            }
+            ++n;
+        }
+        if (n > 8)
+        {
+            at = append_text(at, end, " and ");
+            at = append_int(at, end, n - 8);
+            append_text(at, end, " more");
+        }
+        app_log(line);
+    }
+}
+
 void handle_result(JobResult &r)
 {
     const JobKind kind = g.running;
@@ -5525,20 +6221,262 @@ void handle_result(JobResult &r)
     }
     switch (kind)
     {
+    case JobKind::SaveLog:
+        if (!r.ok)
+        {
+            play(Cue::Error);
+            open_dialog("Couldn't Save a Log", r.message, "OK", nullptr, DialogAction::Dismiss);
+            return;
+        }
+        play(Cue::Yes);
+        open_dialog("Log Saved", r.message, "OK", nullptr, DialogAction::Dismiss);
+        return;
     case JobKind::ExportUsb:
         if (!r.ok)
         {
             play(Cue::Error);
-            open_dialog("Couldn't Export", r.message, "OK", nullptr, DialogAction::Dismiss);
+            fail_dialog("Couldn't Export", r.message);
             return;
         }
         {
             char text[320];
-            append_text(append_text(text, text + sizeof text, "The save is on the USB drive in "), text + sizeof text,
-                        r.message[0] ? r.message : "PS5/FLAN-SAVES");
+            tr_fill(text, sizeof text, "The save is on the USB drive in {path}", "{path}", r.message[0] ? r.message : "PS5/FLAN-SAVES");
             play(Cue::Yes);
             open_dialog("Exported to USB", text, "OK", nullptr, DialogAction::Dismiss);
         }
+        return;
+    case JobKind::ExportAll:
+    case JobKind::InstallAll:
+    case JobKind::PcImport:
+        if (r.saves.online && r.saves.count > 0)
+        {
+            g.saves = r.saves;
+            g.game_count = build_games(g.saves, g.games, kMaxGames);
+            if (r.users.count) g_users = r.users;
+            g_opt_save = -1;
+        }
+        if (!r.ok)
+        {
+            play(Cue::Error);
+            fail_dialog(r.kind == JobKind::ExportAll ? "Couldn't Back Up" : "Couldn't Install", r.message);
+            return;
+        }
+        play(Cue::Yes);
+        open_dialog(r.kind == JobKind::ExportAll ? "Backed Up" : "Installed", r.message, "OK", nullptr, DialogAction::Dismiss);
+        return;
+    case JobKind::ShareUsb:
+        if (!r.ok)
+        {
+            play(Cue::Error);
+            fail_dialog("Couldn't Share", r.message);
+            return;
+        }
+        {
+            char text[480];
+            tr_fill(text, sizeof text, "The save is one file on the USB drive: {path}. To install it on another PS5, copy the file into "
+                                       "PS5/FLAN-SAVES on a USB drive and refresh the list there.", "{path}",
+                    r.message[0] ? r.message : "PS5/FLAN-SAVES/Shared");
+            play(Cue::Yes);
+            open_dialog("Shared as One File", text, "OK", nullptr, DialogAction::Dismiss);
+        }
+        return;
+    case JobKind::BringSources:
+    {
+        if (!r.ok)
+        {
+            play(Cue::Error);
+            fail_dialog("Couldn't Bring In", r.message);
+            return;
+        }
+        // lines "id<TAB>label"
+        g_bring_count = 0;
+        g.choice_count = 0;
+        for (const char *at = r.raw; *at && g_bring_count < 15;)
+        {
+            const char *tab = at, *nl;
+            while (*tab && *tab != '\t' && *tab != '\n') ++tab;
+            nl = tab;
+            while (*nl && *nl != '\n') ++nl;
+            if (*tab == '\t' && tab - at < 2200)
+            {
+                char *id = g_bring_ids[g_bring_count];
+                int k = 0;
+                for (const char *c = at; c < tab; ++c) id[k++] = *c;
+                id[k] = 0;
+                char *label = g.choice_labels[g.choice_count];
+                k = 0;
+                for (const char *c = tab + 1; c < nl && k < 47; ++c) label[k++] = *c;
+                label[k] = 0;
+                ++g_bring_count;
+                ++g.choice_count;
+            }
+            at = *nl ? nl + 1 : nl;
+        }
+        if (!g_bring_count)
+        {
+            play(Cue::Error);
+            open_dialog("Nothing to Bring In",
+                        "Put the files in PS5/FLAN-SAVES/Bring In on a USB drive (a folder of a PC save's files, or the files "
+                        "themselves) and try again, or use Bring In Files in the web UI. A PS4 save on this console or a USB drive "
+                        "can be brought in too.",
+                        "OK", nullptr, DialogAction::Dismiss);
+            return;
+        }
+        options_menu(ChoiceMode::BringSource);
+        return;
+    }
+    case JobKind::BringPlan:
+        if (!r.ok)
+        {
+            play(Cue::Error);
+            fail_dialog("Couldn't Bring In", r.message);
+            return;
+        }
+        g_pending.kind = JobKind::BringIn;
+        g_pending_busy = "Bringing the files in\xE2\x80\xA6";
+        play(Cue::OpenDialog);
+        open_dialog("Bring In Files?", r.raw, "Bring In", "Cancel", DialogAction::RunJob);
+        return;
+    case JobKind::BringIn:
+        if (!r.ok)
+        {
+            play(Cue::Error);
+            fail_dialog("Couldn't Bring In", r.message);
+            return;
+        }
+        play(Cue::Yes);
+        open_dialog("Brought In", r.raw, "OK", nullptr, DialogAction::Dismiss);
+        return;
+    case JobKind::Fetch:
+    {
+        if (!r.ok)
+        {
+            play(Cue::Error);
+            fail_dialog("Couldn't Load the List", r.message);
+            return;
+        }
+        if (g_list_for == ListFor::Computers)
+        {
+            pc_computers_result(r);
+            return;
+        }
+        const bool trash = g_list_for == ListFor::Trash;
+        g_list_count = 0;
+        g.choice_count = 0;
+        const char *limit = r.raw + r.raw_len;
+        const char *at = find_array(r.raw, limit, "\"items\"");
+        while (at && at < limit && g_list_count < (trash ? 15 : 16))
+        {
+            while (at < limit && (*at == ' ' || *at == ',' || *at == '\n')) ++at;
+            if (at >= limit || *at != '{') break;
+            // the object's own closing brace: a '}' inside a name (in quotes) doesn't end it
+            const char *close = nullptr;
+            bool in_str = false;
+            for (const char *c = at + 1; c < limit && !close; ++c)
+            {
+                if (in_str) { if (*c == '\\') ++c; else if (*c == '"') in_str = false; }
+                else if (*c == '"') in_str = true;
+                else if (*c == '}') close = c;
+            }
+            if (!close) break;
+            char id[700], title[120], save[160], uid[40];
+            unsigned long long when = 0;
+            if (read_string(at, close + 1, "\"id\":", id, sizeof id) && read_string(at, close + 1, "\"save\":", save, sizeof save))
+            {
+                if (!read_string(at, close + 1, "\"title_name\":", title, sizeof title)) title[0] = 0;
+                if (!read_string(at, close + 1, "\"uid\":", uid, sizeof uid)) uid[0] = 0;
+                read_uint(at, close + 1, "\"time\":", &when);
+                char date[48], datey[48];
+                fmt_date(date, sizeof date, static_cast<long long>(when), false);
+                fmt_date(datey, sizeof datey, static_cast<long long>(when), true);
+                copy_text(g_list_ids[g_list_count], sizeof g_list_ids[0], id);
+                // "Game · save · date", shortened at a whole character to fit the menu
+                char line[200];
+                char *w = line;
+                if (title[0]) w = append_text(append_text(w, line + sizeof line, title), line + sizeof line, "  \xC2\xB7  ");
+                w = append_text(append_text(append_text(w, line + sizeof line, save), line + sizeof line, "  \xC2\xB7  "), line + sizeof line, date);
+                int keep = text_length(line);
+                if (keep > 47)
+                {
+                    keep = 47;
+                    while (keep > 0 && (static_cast<unsigned char>(line[keep]) & 0xC0) == 0x80) --keep;
+                }
+                char *label = g.choice_labels[g.choice_count];
+                for (int k = 0; k < keep; ++k) label[k] = line[k];
+                label[keep] = 0;
+                char *t = g_list_text[g_list_count];
+                char *te = t + sizeof g_list_text[0];
+                // "save · game · user · date": the same in every language
+                char *q = append_text(t, te, save);
+                if (title[0]) q = append_text(append_text(q, te, "  \xC2\xB7  "), te, title);
+                for (int u = 0; u < g_users.count; ++u)
+                    if (same_text(g_users.items[u].id, uid) && g_users.items[u].name[0])
+                        q = append_text(append_text(q, te, "  \xC2\xB7  "), te, g_users.items[u].name);
+                q = append_text(append_text(q, te, "  \xC2\xB7  "), te, datey);
+                ++g_list_count;
+                ++g.choice_count;
+            }
+            at = close + 1;
+        }
+        if (!g_list_count)
+        {
+            play(Cue::Error);
+            if (trash)
+                open_dialog("The Trash Is Empty", "A save deleted from this console stays in the Trash for 30 days, so it can be put back.",
+                            "OK", nullptr, DialogAction::Dismiss);
+            else
+                open_dialog("No Replaced Saves",
+                            "When an install, a copy or Bring In Files replaces a save, the old one is kept here so it can be swapped back.",
+                            "OK", nullptr, DialogAction::Dismiss);
+            return;
+        }
+        if (trash) copy_text(g.choice_labels[g.choice_count++], 48, "Empty the Trash");
+        g_opt_save = -1;
+        options_menu(trash ? ChoiceMode::TrashList : ChoiceMode::ReplacedList);
+        return;
+    }
+    case JobKind::PcBackup:
+        if (r.ok)
+        {
+            play(Cue::Yes);
+            open_dialog("Backed Up", r.message, "OK", nullptr, DialogAction::Dismiss);
+        }
+        else if (same_text(r.message, "The backup was stopped."))
+        {
+            play(Cue::No);
+            open_dialog("Backup Stopped", "The backup was stopped. The file on the computer isn't complete: delete it.", "OK",
+                        nullptr, DialogAction::Dismiss);
+        }
+        else
+        {
+            play(Cue::Error);
+            fail_dialog("Couldn't Back Up", r.message);
+        }
+        return;
+    case JobKind::Act:
+        if (r.saves.online && r.saves.count >= 0 && (r.saves.count > 0 || g_act_delete))
+        {
+            g.saves = r.saves;
+            g.game_count = build_games(g.saves, g.games, kMaxGames);
+            if (r.users.count) g_users = r.users;
+            g_opt_save = -1;
+            if (g_act_delete)
+            {
+                g.column = Column::Nav;
+                g.home_pane = 0;
+            }
+            if (g.home_nav >= g.game_count) g.home_nav = g.game_count > 0 ? g.game_count - 1 : 0;
+            if (g.game_count == 0) g.column = Column::Nav;
+            build_rows();
+        }
+        if (!r.ok)
+        {
+            play(Cue::Error);
+            fail_dialog(g_act_fail, r.message);
+            return;
+        }
+        play(Cue::Yes);
+        open_dialog(g_act_done, r.message[0] ? r.message : g_act_text, "OK", nullptr, DialogAction::Dismiss);
         return;
     case JobKind::Transfer:
         if (r.saves.online && r.saves.count > 0)
@@ -5551,7 +6489,7 @@ void handle_result(JobResult &r)
         if (!r.ok)
         {
             play(Cue::Error);
-            open_dialog("Couldn't Copy", r.message, "OK", nullptr, DialogAction::Dismiss);
+            fail_dialog("Couldn't Copy", r.message);
             return;
         }
         play(Cue::Yes);
@@ -5568,6 +6506,7 @@ void handle_result(JobResult &r)
             g_users = r.users;
             g_opt_save = -1;
             g.game_count = build_games(g.saves, g.games, kMaxGames);
+            log_list_summary();
             bool changed = false;
             for (int i = 0; i < g.saves.count; ++i)
             {
@@ -5604,7 +6543,7 @@ void handle_result(JobResult &r)
         if (!r.ok)
         {
             play(Cue::Error);
-            open_dialog("Can't Read the Save Data", r.message, "OK", nullptr, DialogAction::Dismiss);
+            fail_dialog("Can't Read the Save Data", r.message);
             return;
         }
         raw_parse(r.raw, r.raw_len);
@@ -5614,7 +6553,7 @@ void handle_result(JobResult &r)
         if (!r.ok)
         {
             play(Cue::Error);
-            open_dialog("Can't Open This Save", r.message, "OK", nullptr, DialogAction::Dismiss);
+            fail_dialog("Can't Open This Save", r.message);
             return;
         }
         g.gta = r.gta;
@@ -5634,8 +6573,7 @@ void handle_result(JobResult &r)
         if (!r.ok)
         {
             play(Cue::Error);
-            open_dialog(kind == JobKind::Restore ? "Couldn't Restore" : "Couldn't Save", r.message, "OK",
-                        nullptr, DialogAction::Dismiss);
+            fail_dialog(kind == JobKind::Restore ? "Couldn't Restore" : "Couldn't Save", r.message);
             return;
         }
         if (r.generic.ok)
@@ -5780,6 +6718,8 @@ void draw_nav(Surface &s)
 
 void draw_pane_message(Surface &s, const char *title, const char *text, bool spinner_on)
 {
+    title = tr(title);
+    text = text ? tr(text) : text;
     const float cx = (theme::kPaneLabelX + theme::kPaneRight) * 0.5f;
     float y = 470.0f;
     if (spinner_on)
@@ -5940,7 +6880,7 @@ void draw_footer(Surface &s)
     const float bx = theme::kPaneRight - bw;
     button(s, X(bx), kFooterY, bw, bh, "Save", g.column == Column::Footer, changes > 0);
     const Hint hints[] = {{PadGlyph::Triangle, "Save"}, {PadGlyph::Circle, "Back"}};
-    hint_bar(s, X(bx) - 36.0f, baseline, hints, 2);
+    hint_bar_tr(s, X(bx) - 36.0f, baseline, hints, 2);
 }
 
 // the open-source credits at the foot of the home screen (Save Garage's line as its licence asks: whole)
@@ -5962,7 +6902,8 @@ void draw_home_hints(Surface &s)
     const Hint hints[] = {{PadGlyph::Options, "Options"}, {PadGlyph::Triangle, "Note"}, {PadGlyph::Cross, "Open"}, {PadGlyph::Square, "Refresh"}};
     const bool on_save = g.column == Column::Pane && g.home_pane >= 0 && g.home_pane < g.row_count &&
                          g.rows[g.home_pane].id == RowId::Save;
-    hint_bar(s, X(theme::kPaneRight), 1048.0f, on_save ? hints : hints + 2, on_save ? 4 : 2);
+    const Hint off_save[] = {{PadGlyph::Options, "Options"}, {PadGlyph::Cross, "Open"}, {PadGlyph::Square, "Refresh"}};
+    hint_bar_tr(s, X(theme::kPaneRight), 1048.0f, on_save ? hints : off_save, on_save ? 4 : 3);
     keyboard_draw(s, g_note_kb);
     keyboard_draw(s, g_id_kb);
     keyboard_draw(s, g_text_kb);
@@ -6056,7 +6997,7 @@ void draw_number_modal(Surface &s)
     draw_text_center(s, theme::kDescWeight, theme::kDescSize, x + w * 0.5f, base + 50.0f, range, with_alpha(theme::kDesc, a));
     const Hint hints[] = {{PadGlyph::Triangle, "Max"}, {PadGlyph::Square, g.number_min == 0 ? "Zero" : "Min"},
                           {PadGlyph::Cross, "OK"}, {PadGlyph::Circle, "Cancel"}};
-    hint_bar(s, x + w - 32.0f, y + yo + h - 30.0f, hints, 4);
+    hint_bar_tr(s, x + w - 32.0f, y + yo + h - 30.0f, hints, 4);
 }
 
 void draw_choice_modal(Surface &s)
@@ -6067,7 +7008,7 @@ void draw_choice_modal(Surface &s)
     float widest = 0.0f;
     for (int i = 0; i < g.choice_count; ++i)
     {
-        const float tw = text_width(theme::kLabelWeight, theme::kLabelSize, g.choice_labels[i]);
+        const float tw = text_width(theme::kLabelWeight, theme::kLabelSize, tr(g.choice_labels[i]));
         widest = tw > widest ? tw : widest;
     }
     const float w = widest + 120.0f;
@@ -6088,7 +7029,7 @@ void draw_choice_modal(Surface &s)
             check_mark(s, x + 28.0f, top + pitch * 0.5f, 18.0f, with_alpha(theme::kText, a));
         }
         draw_text(s, theme::kLabelWeight, theme::kLabelSize, x + 70.0f, top + pitch * 0.5f + 10.0f,
-                  g.choice_labels[i], with_alpha(theme::kText, a));
+                  tr(g.choice_labels[i]), with_alpha(theme::kText, a));
     }
 }
 
@@ -6108,12 +7049,13 @@ void draw_dialog(Surface &s)
         while (*p)
         {
             int n = 0;
-            while (*p && *p != ' ' && n < 94)
+            while (*p && *p != ' ' && *p != '\n' && n < 94)
             {
                 word[n++] = *p++;
             }
             word[n] = '\0';
-            while (*p == ' ')
+            const bool breaks = *p == '\n';    // a line of its own after this word
+            while (*p == ' ' || *p == '\n')
             {
                 ++p;
             }
@@ -6124,14 +7066,20 @@ void draw_dialog(Surface &s)
                 line = 0.0f;
             }
             line += ww;
+            if (breaks && *p)
+            {
+                ++lines;
+                line = 0.0f;
+            }
         }
+        if (lines > 9) lines = 9;
     }
     const float h = 250.0f + lines * 38.0f;
     const float y = (1080.0f - h) * 0.5f + (1.0f - a) * 16.0f;
     draw_panel(s, x, y, w, h, a);
     draw_text(s, theme::kTitleWeight, 36.0f, x + 60.0f, y + 78.0f, g.dialog_title, with_alpha(theme::kText, a));
     draw_text_wrapped(s, theme::kDescWeight, 26.0f, x + 60.0f, y + 132.0f, text_w, 38.0f, g.dialog_text,
-                      with_alpha(theme::kDesc, a), 6);
+                      with_alpha(theme::kDesc, a), 9);
     const float bw = g.dialog_button_count == 3 ? 236.0f : 300.0f, bh = 62.0f, gap = 24.0f;
     const float total = g.dialog_button_count * bw + (g.dialog_button_count - 1) * gap;
     float bx = x + w - 60.0f - total;
@@ -6147,18 +7095,20 @@ void draw_busy(Surface &s)
 {
     dim(s, 0.55f);
     char text[96];
-    copy_text(text, sizeof text, g.busy_text);
+    copy_text(text, sizeof text, tr(g.busy_text));
     if (g.platform.progress)
     {
         char live[96] = {0};
         g.platform.progress(live, sizeof live);
         if (live[0])
         {
-            copy_text(text, sizeof text, live);
+            copy_text(text, sizeof text, tr(live));
         }
     }
     spinner(s, 960.0f, 500.0f, 30.0f, g.time);
     draw_text_center(s, theme::kLabelWeight, 30.0f, 960.0f, 585.0f, text, theme::kText);
+    if (g.running == JobKind::PcBackup || (g.running == JobKind::PcImport && pc_backup_can_stop()))
+        draw_text_center(s, theme::kLabelWeight, 24.0f, 960.0f, 640.0f, tr("Press Circle to stop."), theme::kDim);
 }
 
 void draw_toast(Surface &s)
@@ -6288,6 +7238,11 @@ void editor_input(unsigned pressed)
     switch (g.modal)
     {
     case Modal::Busy:
+        if ((pressed & kBtnCircle) && (g.running == JobKind::PcBackup || (g.running == JobKind::PcImport && pc_backup_can_stop())))
+        {
+            pc_backup_stop();
+            play(Cue::No);
+        }
         return;
     case Modal::Number:
         input_number(pressed);
@@ -6509,7 +7464,7 @@ void editor_draw(Surface &s, const Surface &background)
         }
         else if (g.game_count == 0)
         {
-            draw_pane_message(s, "No saves found", "Play a game to create a save, then press Square to refresh.", false);
+            draw_pane_message(s, "No saves found", "Play a game to create a save, then press Square to refresh. If saves are missing, press Options and save a log.", false);
         }
         draw_nav(s);
         if (g.loaded && (g.offline || g.game_count > 0))
@@ -6560,6 +7515,9 @@ void editor_draw(Surface &s, const Surface &background)
         {
             draw_footer(s); // the change count, Save, and Triangle to save: every game's editor
         }
+        // a text value's keyboard (a name field, a Save Data text, the Save Data search) is opened from the editor too
+        keyboard_draw(s, g_id_kb);
+        keyboard_draw(s, g_text_kb);
     }
     g_dx = 0.0f;
     g_alpha = 1.0f;
