@@ -5298,7 +5298,7 @@ void pc_setup_dialog()
         return;
     }
     tr_fill(text, sizeof text, "1. On a computer on the same network as this PS5, open a web browser (Chrome, Edge, Safari or "
-                               "Firefox).\n2. Type this address and press Enter:\n{address}\n3. Give the computer a name, choose "
+                               "Firefox).\n2. Type this whole address, with /pc at the end, and press Enter:\n{address}\n3. Give the computer a name, choose "
                                "Connect and leave the page open.\n\nThen choose Check Again. Next time, just open that page.",
             "{address}", g_pc_address);
     open_dialog("Set Up a Computer", text, "Check Again", "Cancel", DialogAction::PcCheck);
@@ -7000,8 +7000,36 @@ void draw_number_modal(Surface &s)
     hint_bar_tr(s, x + w - 32.0f, y + yo + h - 30.0f, hints, 4);
 }
 
+// the computers to back up to (or install from): a dialog of its own in the middle, like the steps before it
+void draw_computer_list(Surface &s)
+{
+    const float a = ease_out_cubic(g.modal_t);
+    dim(s, 0.62f * a);
+    const float w = 900.0f, pitch = 72.0f;
+    const float x = (1920.0f - w) * 0.5f;
+    const float h = 220.0f + pitch * g.choice_count;
+    const float y = (1080.0f - h) * 0.5f + (1.0f - a) * 16.0f;
+    draw_panel(s, x, y, w, h, a);
+    draw_text(s, theme::kTitleWeight, 36.0f, x + 60.0f, y + 78.0f,
+              tr(g_pc_import ? "Install from Which Computer?" : "Back Up to Which Computer?"), with_alpha(theme::kText, a));
+    draw_text(s, theme::kDescWeight, 26.0f, x + 60.0f, y + 128.0f, tr("Keep the Flan Saves page open on the computer."),
+              with_alpha(theme::kDesc, a));
+    for (int i = 0; i < g.choice_count; ++i)
+    {
+        const float top = y + 164.0f + i * pitch;
+        if (i == g.choice_focus) focus_frame(s, x + 40.0f, top, w - 80.0f, pitch, 0.0f, a);
+        draw_text(s, theme::kLabelWeight, theme::kLabelSize, x + 70.0f, top + pitch * 0.5f + 10.0f, tr(g.choice_labels[i]),
+                  with_alpha(theme::kText, a));
+    }
+}
+
 void draw_choice_modal(Surface &s)
 {
+    if (g_choice_mode == ChoiceMode::Computers)
+    {
+        draw_computer_list(s);
+        return;
+    }
     const float a = ease_out_cubic(g.modal_t);
     dim(s, 0.5f * a);
     const float pitch = 72.0f;

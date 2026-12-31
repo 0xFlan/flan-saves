@@ -558,7 +558,12 @@
     }
     .user-dd div:hover { background: var(--gl) }
     .user-dd div.active { color: var(--ac); font-weight: 700 }
-  </style>
+  .pcbar{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:14px 20px;margin:0;
+  background:linear-gradient(90deg,rgba(0,112,255,.22),rgba(0,187,255,.10));border-bottom:1px solid var(--bd);color:var(--tx);text-decoration:none}
+.pcbar:hover{background:linear-gradient(90deg,rgba(0,112,255,.32),rgba(0,187,255,.16))}
+.pcbar-t{font-size:15px}
+.pcbar-b{background:var(--ac);color:#fff;font-weight:600;font-size:14px;padding:9px 18px;border-radius:999px;white-space:nowrap}
+</style>
 </head>
 <body>
 
@@ -593,6 +598,12 @@
   <button class="shut" data-i18n="nav.kill" onclick="shutdown()">Stop Flan Saves</button>
   <span style="font-size:10px;color:#ffeb3b">__VERSION__</span>
 </div>
+
+<!-- ── Back Up Everything to a Computer: the page for it ── -->
+<a class="pcbar" href="/pc">
+  <span class="pcbar-t">Back up every save to this computer, or put them back</span>
+  <span class="pcbar-b">Back Up to This Computer &rarr;</span>
+</a>
 
 <!-- ── Main layout ─────────────────────────────────── -->
 <div class="main" id="mn">
