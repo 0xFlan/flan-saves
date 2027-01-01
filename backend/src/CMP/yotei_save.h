@@ -1,4 +1,4 @@
-/* Ghost of Yotei (PPSA26344) save editor: money, materials and ammunition.
+/* Ghost of Yotei (PPSA26344) save editor: money, materials, ammunition and skills.
  *
  * Every save holds one file of 616,448 bytes: dis.dat in suckerpunchUser0-9 (manual saves) and suckerpunchAuto0-4
  * (autosaves), memory.dat in sce_sdmemory (the newest autosave). It isn't encrypted or compressed. Little-endian:
@@ -17,9 +17,13 @@
  *   +13 8 bytes not understood
  * A second table further on has the same names with 16-byte records, all zero in every save seen. It is left alone.
  *
+ * Skills are 92 records of 12 bytes: 02, uint16 0x2BAA (the list), uint16 the skill, its state, five zero bytes. States:
+ * 00 00 locked, 01 40 available (an altar can teach it), 02 C0 learned. Which skill is which isn't known.
+ *
  * Worked out from the saves of one playthrough. Changed money, materials and ammunition were loaded by the game and were
  * still there in its later saves, 99 arrows where 10 were carried before included. Shinobi steel, gun parts and viper
- * rations showed in the game when they were given to a player who had never had any. */
+ * rations showed in the game when they were given to a player who had never had any, and
+ * available skills made learned were open in the game. */
 #ifndef GARLIC_YOTEI_SAVE_H
 #define GARLIC_YOTEI_SAVE_H
 

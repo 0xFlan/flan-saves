@@ -16,7 +16,8 @@ static int failed;
 
 #define SIZE 8192
 static uint8_t F[SIZE];
-static size_t at_mon, at_arrow, at_steel, at_second_table;
+static size_t at_mon, at_arrow, at_steel, at_second_table, at_skills;
+#define SKILL_COUNT 92
 
 static void fix(uint8_t *d) {
     uint32_t used = rd_le32(d + 8), sum = rd_le32(d) + used;
@@ -65,6 +66,16 @@ static void make_save(void) {
             if (!pass && !strcmp(IT[i].name, "NVCurrency")) at_steel = p - 16;
         }
         for (int i = 0; i < 77; i++) F[p++] = (uint8_t)(i * 3);
+    }
+    /* the skills: every third learned, every third available, the rest locked; another list's record between them */
+    at_skills = p;
+    for (int i = 0; i < SKILL_COUNT; i++) {
+        static const uint8_t ST[3][2] = {{2, 0xC0}, {1, 0x40}, {0, 0}};
+        uint8_t *r = F + p;
+        r[0] = 2; r[1] = 0xAA; r[2] = 0x2B; r[3] = (uint8_t)(i + 0x2D);
+        memcpy(r + 5, ST[i % 3], 2);
+        p += 12;
+        if (i == 16) { static const uint8_t OTHER[12] = {2, 0xAE, 0x2B, 0xBB, 0, 1, 0x40}; memcpy(F + p, OTHER, 12); p += 12; }
     }
     rd_put32(F + 8, (uint32_t)p);
     fix(F);
@@ -149,6 +160,49 @@ static void test_apply(void) {
     refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.Mon\",\"value\":1},{\"id\":\"yotei.item.ArrowNormal\",\"value\":5000}]}", "out_of_range");
 }
 
+static size_t skill_at(int i) { return at_skills + (size_t)i * 12 + (i > 16 ? 12 : 0); }
+
+static int offers_skills(uint8_t *d) {
+    rd_file f = {"dis.dat", d, SIZE};
+    gj_buf j;
+    char err[256];
+    gj_buf_init(&j);
+    int has = yotei_inspect_json(&f, &j, err, sizeof err) == 0 && strstr(j.data, "\"yotei.skills.learn\"");
+    gj_buf_free(&j);
+    return has;
+}
+
+static void test_skills(void) {
+    static const char LEARN[] = "{\"confirm\":true,\"edits\":[{\"id\":\"yotei.skills.learn\",\"value\":true},{\"id\":\"yotei.item.Mon\",\"value\":5}]}";
+    rd_file o;
+    gj_buf j;
+    char err[256];
+    uint8_t d[SIZE], want[SIZE];
+    CHECK(offers_skills(F));
+    CHECK(apply(F, SIZE, LEARN, &o, &j, err) == 0);
+    memcpy(want, F, SIZE);
+    for (int i = 1; i < SKILL_COUNT; i += 3) { want[skill_at(i) + 5] = 2; want[skill_at(i) + 6] = 0xC0; }
+    rd_put32(want + at_mon, 5);
+    fix(want);
+    if (o.data) {
+        CHECK(!memcmp(want, o.data, SIZE));         /* locked ones and the other list are as they were */
+        CHECK(!offers_skills(o.data));              /* none left to learn */
+    } else printf("  %s\n", err);
+    done(&o, &j);
+    /* a list that isn't as it is understood is left alone, and the rest of the save can still be edited */
+    for (int k = 0; k < 4; k++) {
+        memcpy(d, F, SIZE);
+        if (k == 0) d[skill_at(40) + 1] = 0xAB;     /* one missing */
+        if (k == 1) d[skill_at(40) + 5] = 3;        /* a state never seen */
+        if (k == 2) d[skill_at(40) + 9] = 1;        /* more in the record than a state */
+        if (k == 3) d[skill_at(40) + 3] = d[skill_at(41) + 3];      /* one twice */
+        fix(d);
+        CHECK(yotei_is_save(d, SIZE) && !offers_skills(d));
+        CHECK(apply(d, SIZE, LEARN, &o, &j, err) != 0 && !strncmp(err, "unknown_field", 13));
+        done(&o, &j);
+    }
+}
+
 static void test_not_a_save(void) {
     uint8_t d[SIZE];
     memset(d, 0, SIZE);
@@ -201,7 +255,7 @@ static void test_fuzz(int rounds) {
         uint8_t *d = malloc(n ? n : 1);                             /* its own size, so a read past it is seen */
         memcpy(d, F, n);
         for (int k = 1 + (int)(rnd() % 4); k > 0 && n > 16; k--) {
-            size_t at = rnd() % 3 ? 1000 + rnd() % 600 : rnd() % n;
+            size_t at = rnd() % 3 ? 1000 + rnd() % 600 : rnd() % 2 ? at_skills + rnd() % 1100 : rnd() % n;
             if (at + 4 > n) continue;
             if (rnd() % 2) d[at] = (uint8_t)rnd(); else rd_put32(d + at, rnd() % 2 ? 0xffffffffu : rnd() % 64);
         }
@@ -217,6 +271,9 @@ static void test_fuzz(int rounds) {
         }
         gj_buf_free(&j);
         if (apply(d, n, "{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.Mon\",\"value\":77},{\"id\":\"yotei.item.ArrowFire\",\"value\":9}]}", &o, &j, err) == 0)
+            CHECK(yotei_is_save(o.data, o.len));
+        done(&o, &j);
+        if (apply(d, n, "{\"confirm\":true,\"edits\":[{\"id\":\"yotei.skills.learn\",\"value\":true}]}", &o, &j, err) == 0)
             CHECK(yotei_is_save(o.data, o.len));
         done(&o, &j);
         free(d);
@@ -251,6 +308,7 @@ int main(int argc, char **argv) {
     make_save();
     test_inspect();
     test_apply();
+    test_skills();
     test_not_a_save();
     test_split();
     test_fuzz(20000);
