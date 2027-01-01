@@ -1,4 +1,5 @@
-/* Ghost of Yotei (PPSA26344) save editor: money, materials, ammunition and skills.
+/* Ghost of Yotei (PPSA26344) save editor: money, materials, ammunition, health, spirit and
+ * skills.
  *
  * Every save holds one file of 616,448 bytes: dis.dat in suckerpunchUser0-9 (manual saves) and suckerpunchAuto0-4
  * (autosaves), memory.dat in sce_sdmemory (the newest autosave). It isn't encrypted or compressed. Little-endian:
@@ -17,13 +18,17 @@
  *   +13 8 bytes not understood
  * A second table further on has the same names with 16-byte records, all zero in every save seen. It is left alone.
  *
- * Skills are 92 records of 12 bytes: 02, uint16 0x2BAA (the list), uint16 the skill, its state, five zero bytes. States:
- * 00 00 locked, 01 40 available (an altar can teach it), 02 C0 learned. Which skill is which isn't known.
+ * What the player has learned is kept in lists of 12-byte records: 02, uint16 the list, uint16 the entry, its state, five
+ * zero bytes. States: 00 00 locked, 01 40 available, 02 C0 learned.
+ *   0x2BAA  92 skills. Which is which isn't known. The game opens the next ones itself when it loads a save
+ *   0x2BA9  26 entries: health and spirit upgrades (0x14 to 0x2B), and one before and after them always learned. Which
+ *           of the later ones are health isn't known. The save's own counts of them (HealthPiece, SamuraiPoint) don't
+ *           change what the player has
  *
  * Worked out from the saves of one playthrough. Changed money, materials and ammunition were loaded by the game and were
  * still there in its later saves, 99 arrows where 10 were carried before included. Shinobi steel, gun parts and viper
- * rations showed in the game when they were given to a player who had never had any, and
- * available skills made learned were open in the game. */
+ * rations showed in the game when they were given to a player who had never had any. Available skills made learned were
+ * open in the game, and health and spirit went up with their upgrades; both were still there in its later saves. */
 #ifndef GARLIC_YOTEI_SAVE_H
 #define GARLIC_YOTEI_SAVE_H
 

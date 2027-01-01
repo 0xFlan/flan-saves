@@ -16,7 +16,8 @@ static int failed;
 
 #define SIZE 8192
 static uint8_t F[SIZE];
-static size_t at_mon, at_arrow, at_steel, at_second_table, at_skills;
+static size_t at_mon, at_arrow, at_steel, at_second_table, at_growth, at_skills;
+#define GROWTH_COUNT 26
 #define SKILL_COUNT 92
 
 static void fix(uint8_t *d) {
@@ -67,6 +68,13 @@ static void make_save(void) {
         }
         for (int i = 0; i < 77; i++) F[p++] = (uint8_t)(i * 3);
     }
+    /* health and spirit: the first eight done, the next two open, the rest locked */
+    at_growth = p;
+    for (int i = 0; i < GROWTH_COUNT; i++, p += 12) {
+        uint8_t *r = F + p;
+        r[0] = 2; r[1] = 0xA9; r[2] = 0x2B; r[3] = (uint8_t)(i + 0x13);
+        if (i < 8) { r[5] = 2; r[6] = 0xC0; } else if (i < 10) { r[5] = 1; r[6] = 0x40; }
+    }
     /* the skills: every third learned, every third available, the rest locked; another list's record between them */
     at_skills = p;
     for (int i = 0; i < SKILL_COUNT; i++) {
@@ -107,6 +115,8 @@ static void test_inspect(void) {
     CHECK(yotei_inspect_json(&f, &j, err, sizeof err) == 0);
     gj_span v;
     CHECK(j.data && gj_value((const uint8_t *)j.data, j.len, 0, &v) == 0 && v.e == j.len);
+    /* the app shows at most 127 bytes of a description */
+    for (const char *p = j.data; p && (p = strstr(p, "\"desc\":\"")); p += 8) CHECK(strcspn(p + 8, "\"") <= 127);
     if (j.data) {
         CHECK(strstr(j.data, "\"yotei.item.Mon\"") && strstr(j.data, "6571"));
         CHECK(strstr(j.data, "\"yotei.item.IngredComMetal\"") && strstr(j.data, "\"yotei.item.ArrowNormal\""));
@@ -162,15 +172,17 @@ static void test_apply(void) {
 
 static size_t skill_at(int i) { return at_skills + (size_t)i * 12 + (i > 16 ? 12 : 0); }
 
-static int offers_skills(uint8_t *d) {
+static int offers(uint8_t *d, const char *id) {
     rd_file f = {"dis.dat", d, SIZE};
     gj_buf j;
     char err[256];
     gj_buf_init(&j);
-    int has = yotei_inspect_json(&f, &j, err, sizeof err) == 0 && strstr(j.data, "\"yotei.skills.learn\"");
+    int has = yotei_inspect_json(&f, &j, err, sizeof err) == 0 && strstr(j.data, id);
     gj_buf_free(&j);
     return has;
 }
+static int offers_skills(uint8_t *d) { return offers(d, "\"yotei.skills.learn\""); }
+static int offers_growth(uint8_t *d) { return offers(d, "\"yotei.growth.max\""); }
 
 static void test_skills(void) {
     static const char LEARN[] = "{\"confirm\":true,\"edits\":[{\"id\":\"yotei.skills.learn\",\"value\":true},{\"id\":\"yotei.item.Mon\",\"value\":5}]}";
@@ -201,6 +213,30 @@ static void test_skills(void) {
         CHECK(apply(d, SIZE, LEARN, &o, &j, err) != 0 && !strncmp(err, "unknown_field", 13));
         done(&o, &j);
     }
+}
+
+static void test_growth(void) {
+    static const char MAX[] = "{\"confirm\":true,\"edits\":[{\"id\":\"yotei.growth.max\",\"value\":true}]}";
+    rd_file o;
+    gj_buf j;
+    char err[256];
+    uint8_t d[SIZE], want[SIZE];
+    CHECK(offers_growth(F));
+    CHECK(apply(F, SIZE, MAX, &o, &j, err) == 0);
+    memcpy(want, F, SIZE);
+    for (int i = 0; i < GROWTH_COUNT; i++) { want[at_growth + (size_t)i * 12 + 5] = 2; want[at_growth + (size_t)i * 12 + 6] = 0xC0; }
+    fix(want);
+    if (o.data) {
+        CHECK(!memcmp(want, o.data, SIZE));         /* locked steps too, and no skill with them */
+        CHECK(!offers_growth(o.data) && offers_skills(o.data));
+    } else printf("  %s\n", err);
+    done(&o, &j);
+    memcpy(d, F, SIZE);
+    d[at_growth + 1] = 0xAB;                        /* one missing: this list is left alone, the skills aren't */
+    fix(d);
+    CHECK(!offers_growth(d) && offers_skills(d));
+    CHECK(apply(d, SIZE, MAX, &o, &j, err) != 0 && !strncmp(err, "unknown_field", 13));
+    done(&o, &j);
 }
 
 static void test_not_a_save(void) {
@@ -255,7 +291,7 @@ static void test_fuzz(int rounds) {
         uint8_t *d = malloc(n ? n : 1);                             /* its own size, so a read past it is seen */
         memcpy(d, F, n);
         for (int k = 1 + (int)(rnd() % 4); k > 0 && n > 16; k--) {
-            size_t at = rnd() % 3 ? 1000 + rnd() % 600 : rnd() % 2 ? at_skills + rnd() % 1100 : rnd() % n;
+            size_t at = rnd() % 3 ? 1000 + rnd() % 600 : rnd() % 2 ? at_growth + rnd() % 1400 : rnd() % n;
             if (at + 4 > n) continue;
             if (rnd() % 2) d[at] = (uint8_t)rnd(); else rd_put32(d + at, rnd() % 2 ? 0xffffffffu : rnd() % 64);
         }
@@ -273,7 +309,7 @@ static void test_fuzz(int rounds) {
         if (apply(d, n, "{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.Mon\",\"value\":77},{\"id\":\"yotei.item.ArrowFire\",\"value\":9}]}", &o, &j, err) == 0)
             CHECK(yotei_is_save(o.data, o.len));
         done(&o, &j);
-        if (apply(d, n, "{\"confirm\":true,\"edits\":[{\"id\":\"yotei.skills.learn\",\"value\":true}]}", &o, &j, err) == 0)
+        if (apply(d, n, "{\"confirm\":true,\"edits\":[{\"id\":\"yotei.skills.learn\",\"value\":true},{\"id\":\"yotei.growth.max\",\"value\":true}]}", &o, &j, err) == 0)
             CHECK(yotei_is_save(o.data, o.len));
         done(&o, &j);
         free(d);
@@ -309,6 +345,7 @@ int main(int argc, char **argv) {
     test_inspect();
     test_apply();
     test_skills();
+    test_growth();
     test_not_a_save();
     test_split();
     test_fuzz(20000);

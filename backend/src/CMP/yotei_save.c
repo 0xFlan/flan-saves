@@ -10,8 +10,8 @@
 #define NAME_MAX_LEN 40
 #define ITEMS_MAX 256
 #define FIRST_ITEM "ArrowNormal"
-#define SKILLS 92
-#define SKILL_RECORD 12
+#define STEP_RECORD 12
+#define STEPS_MAX 92
 
 typedef struct {
     const char *name;
@@ -20,13 +20,18 @@ typedef struct {
     int owned;
 } yt_item;
 
+/* a list of things to learn, each locked, available or learned */
+typedef struct {
+    size_t at[STEPS_MAX];       /* where each state is */
+    size_t n;                   /* 0 when the list isn't as it is understood */
+    size_t available, learned;
+} yt_steps;
+
 typedef struct {
     yt_item v[ITEMS_MAX];
     size_t n;
     size_t used;
-    size_t skill[SKILLS];   /* where each skill's state is */
-    size_t n_skills;        /* SKILLS, or 0 when the list isn't as it is understood */
-    size_t n_available;
+    yt_steps skills, growth;    /* growth: health and spirit, in one list */
 } yt_save;
 
 static const uint8_t LOCKED[2] = {0, 0}, AVAILABLE[2] = {1, 0x40}, LEARNED[2] = {2, 0xC0};
@@ -99,23 +104,25 @@ static int read_table(rd_arena *a, const uint8_t *d, size_t p, yt_save *s) {
     return mon;
 }
 
-/* the skills, all of them or none */
-static void read_skills(const uint8_t *d, yt_save *s) {
-    size_t n = 0, available = 0;
-    for (size_t p = HEADER; p + SKILL_RECORD <= s->used; p++) {
+/* the list's count records, all of them or none */
+static void read_steps(const uint8_t *d, size_t used, uint16_t list, size_t count, yt_steps *s) {
+    static const uint8_t NOTHING[5];
+    size_t n = 0, available = 0, learned = 0;
+    for (size_t p = HEADER; p + STEP_RECORD <= used; p++) {
         const uint8_t *r = d + p;
-        if (r[0] != 2 || r[1] != 0xAA || r[2] != 0x2B) continue;
-        static const uint8_t NOTHING[5];
-        if (n == SKILLS || memcmp(r + 7, NOTHING, 5)) return;
-        if (memcmp(r + 5, LOCKED, 2) && memcmp(r + 5, AVAILABLE, 2) && memcmp(r + 5, LEARNED, 2)) return;
-        for (size_t k = 0; k < n; k++) if (!memcmp(d + s->skill[k] - 2, r + 3, 2)) return;
-        available += !memcmp(r + 5, AVAILABLE, 2);
-        s->skill[n++] = p + 5;
-        p += SKILL_RECORD - 1;
+        if (r[0] != 2 || r[1] != (uint8_t)list || r[2] != (uint8_t)(list >> 8)) continue;
+        if (n == count || memcmp(r + 7, NOTHING, 5)) return;
+        if (!memcmp(r + 5, AVAILABLE, 2)) available++;
+        else if (!memcmp(r + 5, LEARNED, 2)) learned++;
+        else if (memcmp(r + 5, LOCKED, 2)) return;
+        for (size_t k = 0; k < n; k++) if (!memcmp(d + s->at[k] - 2, r + 3, 2)) return;
+        s->at[n++] = p + 5;
+        p += STEP_RECORD - 1;
     }
-    if (n != SKILLS) return;
-    s->n_skills = n;
-    s->n_available = available;
+    if (n != count) return;
+    s->n = n;
+    s->available = available;
+    s->learned = learned;
 }
 
 static int load(rd_arena *a, const uint8_t *d, size_t len, yt_save *s, char *err, size_t err_sz) {
@@ -135,7 +142,8 @@ static int load(rd_arena *a, const uint8_t *d, size_t len, yt_save *s, char *err
     }
     if (found != 1) return rd_fail(err, err_sz, "not_yotei: the save's item table wasn't found");
     read_table(a, d, at, s);        /* a later place that wasn't a table may have written over it */
-    read_skills(d, s);
+    read_steps(d, used, 0x2BAA, 92, &s->skills);
+    read_steps(d, used, 0x2BA9, 26, &s->growth);
     return 0;
 }
 
@@ -173,6 +181,24 @@ static int add_item(rd_arena *a, gf_list *l, const yt_item *it, const char *labe
     return 0;
 }
 
+static int add_action(rd_arena *a, gf_list *l, const char *id, const char *group, const char *label, const char *desc) {
+    gf_field *f = gf_add(a, l, id, group, label, NULL);
+    if (!f) return -1;
+    f->kind = GF_ACTION;
+    f->vkind = GV_ACTION;
+    f->desc = desc;
+    f->experimental = 1;
+    return 0;
+}
+
+/* whether the action changes the state at p: the skills' only what is available, the growth's everything */
+static int action_changes(const char *id, const uint8_t *d, size_t p) {
+    return !strcmp(id, "yotei.growth.max") ? memcmp(d + p, LEARNED, 2) != 0 : !memcmp(d + p, AVAILABLE, 2);
+}
+static const yt_steps *action_steps(const yt_save *s, const char *id) {
+    return !strcmp(id, "yotei.growth.max") ? &s->growth : !strcmp(id, "yotei.skills.learn") ? &s->skills : NULL;
+}
+
 static int build_fields(rd_arena *a, const yt_save *s, gf_list *l) {
     static const struct { yt_kind kind; const char *group; } GROUPS[] = {
         {YT_MONEY, "Money"}, {YT_CURRENCY, "Upgrade Materials"}, {YT_MATERIAL, "Materials"}, {YT_AMMO, "Ammunition"}};
@@ -190,15 +216,13 @@ static int build_fields(rd_arena *a, const yt_save *s, gf_list *l) {
             } else rc = add_item(a, l, it, KNOWN[i].label, GROUPS[g].group, 999, "count", rd_printf(a, "The save calls it %s.", it->name), 0);
             if (rc < 0) return -1;
         }
-    if (s->n_available) {
-        gf_field *f = gf_add(a, l, "yotei.skills.learn", "Skills", "Learn Every Available Skill", NULL);
-        if (!f) return -1;
-        f->kind = GF_ACTION;
-        f->vkind = GV_ACTION;
-        f->desc = rd_printf(a, "Learns the %zu skill%s an altar could teach now. Locked skills stay locked.", s->n_available,
-                            s->n_available == 1 ? "" : "s");
-        f->experimental = 1;
-    }
+    if (s->growth.n > s->growth.learned &&
+        add_action(a, l, "yotei.growth.max", "Health and Spirit", "Max Out Health and Spirit",
+                   "Every upgrade of both. Hot springs and bamboo strikes still on the map may give nothing more.") < 0) return -1;
+    if (s->skills.available &&
+        add_action(a, l, "yotei.skills.learn", "Skills", "Learn Every Available Skill",
+                   rd_printf(a, "Learns the %zu skill%s an altar could teach now. Load it and save in the game to open the next ones.",
+                             s->skills.available, s->skills.available == 1 ? "" : "s")) < 0) return -1;
     /* what the player has that isn't named above */
     for (size_t i = 0; i < s->n; i++) {
         const yt_item *it = &s->v[i];
@@ -246,9 +270,10 @@ int yotei_apply_json(const rd_file *f, const char *body, size_t body_len, rd_fil
     if (!rc && !(d = malloc(f->len))) rc = rd_fail(err, err_sz, "out_of_memory");
     if (!rc) memcpy(d, f->data, f->len);
     for (size_t i = 0; !rc && i < ed.n; i++) {
-        if (!strcmp(ed.v[i].id, "yotei.skills.learn")) {
-            for (size_t k = 0; k < s->n_skills; k++)
-                if (!memcmp(d + s->skill[k], AVAILABLE, 2)) memcpy(d + s->skill[k], LEARNED, 2);
+        const yt_steps *st = action_steps(s, ed.v[i].id);
+        if (st) {
+            for (size_t k = 0; k < st->n; k++)
+                if (action_changes(ed.v[i].id, f->data, st->at[k])) memcpy(d + st->at[k], LEARNED, 2);
             continue;
         }
         const gf_field *fd = gf_find(&before, ed.v[i].id);
@@ -274,9 +299,10 @@ int yotei_apply_json(const rd_file *f, const char *body, size_t body_len, rd_fil
             if (d[i] == f->data[i] || (i >= 12 && i < 16)) continue;
             int asked = 0;
             for (size_t k = 0; k < ed.n && !asked; k++) {
-                if (!strcmp(ed.v[k].id, "yotei.skills.learn")) {
-                    for (size_t q = 0; q < s->n_skills && !asked; q++)
-                        asked = i >= s->skill[q] && i < s->skill[q] + 2 && !memcmp(f->data + s->skill[q], AVAILABLE, 2);
+                const yt_steps *st = action_steps(s, ed.v[k].id);
+                if (st) {
+                    for (size_t q = 0; q < st->n && !asked; q++)
+                        asked = i >= st->at[q] && i < st->at[q] + 2 && action_changes(ed.v[k].id, f->data, st->at[q]);
                     continue;
                 }
                 const yt_item *it = item_named(s, ed.v[k].id + strlen("yotei.item."));
