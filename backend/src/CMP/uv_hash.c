@@ -1,4 +1,4 @@
-/* Checksums for the value finder: see uv_hash.h. Compact CRC32, Adler-32, MD5, SHA-1 and SHA-256. */
+/* Checksums for the value finder: see uv_hash.h. Compact CRC32, Adler-32, MD5, SHA-1 and SHA-256, and a byte sum. */
 #include <stdio.h>
 #include <string.h>
 
@@ -164,6 +164,10 @@ static void put32(uint8_t *p, uint32_t v, int be) {
     for (int i = 0; i < 4; i++) p[i] = (uint8_t)(be ? v >> (24 - 8 * i) : v >> (8 * i));
 }
 
+static uint32_t get32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
 /* the checksum c describes, over d as it is now */
 static void compute(const uint8_t *d, size_t n, const uv_csum *c, uint8_t out[32]) {
     const uint8_t *s = d + c->start;
@@ -190,6 +194,12 @@ static void compute(const uint8_t *d, size_t n, const uv_csum *c, uint8_t out[32
     case UVH_MD5: md5(s, len, out); break;
     case UVH_SHA1: sha1(s, len, out); break;
     case UVH_SHA256: sha256(s, len, out); break;
+    case UVH_BYTESUM: {
+        uint32_t sum = get32(d) + get32(d + 8);     /* the version and the used length, from the header */
+        for (size_t i = 0; i < len; i++) sum += s[i];
+        put32(out, sum, 0);
+        break;
+    }
     default: break;
     }
 }
@@ -233,6 +243,14 @@ int uv_checksum_find(const uint8_t *d, size_t n, uv_csum *out) {
             }
         }
     }
+    /* a byte sum in a 16-byte header that says how much of the file is used */
+    uint32_t used = get32(d + 8);
+    if (used > 16 && used <= n) {
+        uv_csum c = {.kind = UVH_BYTESUM, .pos = 12, .size = 4, .start = 16, .end = used};
+        uint8_t want[32];
+        compute(d, n, &c, want);
+        if (!memcmp(want, d + c.pos, c.size)) { *out = c; return 1; }
+    }
     return 0;
 }
 
@@ -244,7 +262,7 @@ void uv_checksum_fix(uint8_t *d, size_t n, const uv_csum *c) {
 }
 
 const char *uv_checksum_name(const uv_csum *c, char *buf, size_t cap) {
-    static const char *const N[] = {"", "CRC32", "Adler-32", "MD5", "SHA-1", "SHA-256"};
+    static const char *const N[] = {"", "CRC32", "Adler-32", "MD5", "SHA-1", "SHA-256", "byte sum"};
     const char *where = c->pos == 0 ? "at the start" : c->start == 0 && c->end == c->pos ? "at the end" : "after the header";
     snprintf(buf, cap, "%s %s", N[c->kind], where);
     return buf;
