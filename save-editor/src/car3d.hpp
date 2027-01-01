@@ -52,6 +52,7 @@ enum CarView : int
 struct CarLook
 {
     int shape = 0;                         // car_shape_of_class()
+    unsigned model = 0;                    // the garage model: its own shape when the drawing knows it
     ps5ui::Color paint = ps5ui::rgb(160, 164, 172);
     // the paint finish: 0 gloss, 1 metallic, 2 matte, 3 satin, 4 chrome, 5 brushed metal, 6 colour shift
     int finish = 0;
@@ -74,6 +75,11 @@ struct CarLook
 constexpr int kCarHlWheels = kCarParts, kCarHlLightsF = kCarParts + 1, kCarHlLightsR = kCarParts + 2,
               kCarHlCalipers = kCarParts + 3;
 
+// Whether the drawing has the model's own shape (car_models.inc); false: none (it draws its class's) or photo only.
+bool car_model_known(unsigned model, bool *photo_only);
+// The style a part slot's option draws in (CarLook::part), from the option's catalogue name ("Single Bash Bar", "GT Wing",
+// "Folded Away Roof", "Dual Square Exhausts"); by its place in the list when the name says nothing; 0 for a removal.
+int car_part_style(int part, const char *name, int index);
 // The drawing's shape for a garage.hpp class name ("Sports", "Pickups"), or -1 for one it doesn't draw (bikes, boats).
 int car_shape_of_class(const char *class_name);
 // What a mod slot ("bumper_f", "respray_ext_bonnet") shows as: *part a CarPart or -1, *hl what to light up, *rear true

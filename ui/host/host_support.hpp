@@ -36,8 +36,16 @@ inline bool load_fonts(const char *dir)
     return any;
 }
 
+#ifdef PS5UI_CHECK
+} // namespace ps5ui_host
+namespace ps5ui { namespace check { int report(const char *label); } }
+namespace ps5ui_host {
+#endif
 inline bool write_ppm(const char *path, const ps5ui::Surface &s)
 {
+#ifdef PS5UI_CHECK
+    ps5ui::check::report(path);
+#endif
     FILE *f = std::fopen(path, "wb");
     if (!f) return false;
     std::fprintf(f, "P6\n%d %d\n255\n", s.width, s.height);

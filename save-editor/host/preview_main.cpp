@@ -381,6 +381,9 @@ int main(int argc, char **argv)
             go(kBtnCross, "o6-keyboard");
             go(kBtnCircle, nullptr); go(kBtnCircle, nullptr);
             go(kBtnOptions, nullptr); go(kBtnCross, "o7-exported");
+            go(kBtnDown, nullptr); go(kBtnCross, "o8-usb");
+            for (int i = 0; i < 90; ++i) editor_update(1.0f / 60.0f);
+            go(0, "o9-usb-done");
             return 0;
         }
         go(kBtnCross, "nav");

@@ -135,6 +135,12 @@ float draw_text_center(Surface &s, Weight w, float size, float cx, float y, cons
 // Word-wraps into lines no wider than width; returns the number of lines.
 int draw_text_wrapped(Surface &s, Weight w, float size, float x, float y, float width,
                       float line_height, const char *utf8, Color c, int max_lines = 8);
+// How many lines draw_text_wrapped would use (words wider than a line break between characters).
+int count_wrapped_lines(Weight w, float size, float width, const char *utf8, int max_lines = 8);
+// Draws one line no wider than max_width: smaller (down to min_size) when it's too wide, then cut with an ellipsis.
+// align: 0 from x, 1 centred on x, 2 ending at x. Returns the width drawn.
+float draw_text_fit(Surface &s, Weight w, float size, float min_size, float x, float y, float max_width,
+                    const char *utf8, Color c, int align = 0);
 
 // ---------------------------------------------------------------------------
 // Motion

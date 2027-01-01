@@ -352,8 +352,67 @@ void surface_free(Surface &surface)
     surface.pixels = nullptr;
 }
 
+#ifdef PS5UI_CHECK
+// host-only layout check: every frame records the filled panels and each run of text, so a screenshot can report text that
+// runs outside the box it starts in, off the screen, or gets cut short
+namespace check
+{
+struct Rect { float x0, y0, x1, y1; int order; };
+struct Run { float x0, y0, x1, y1; int order, kind; char text[120]; };   // kind: 0 drawn, 1 cut with an ellipsis, 2 a wrapped
+                                                                          // paragraph cut short
+Rect g_rects[8192];
+Run g_runs[8192];
+int g_nr = 0, g_nrun = 0, g_order = 0, g_in_wrap = 0;
+void begin() { g_nr = g_nrun = g_order = 0; }
+// prints the runs of text that leave the panel they start in (or the screen), and the ones cut short; returns their count
+int report(const char *label)
+{
+    int bad = 0;
+    for (int i = 0; i < g_nrun; ++i)
+    {
+        const Run &t = g_runs[i];
+        bool dup = false;
+        for (int j = 0; j < i && !dup; ++j) dup = g_runs[j].kind == t.kind && __builtin_strcmp(g_runs[j].text, t.text) == 0;
+        if (dup) continue;
+        const float px = t.x0 + 2.0f, py = (t.y0 + t.y1) * 0.5f;
+        const Rect *in = nullptr;
+        for (int k = 0; k < g_nr; ++k)
+        {
+            const Rect &r = g_rects[k];
+            if (r.order > t.order || px < r.x0 || px > r.x1 || py < r.y0 || py > r.y1) continue;
+            if (!in || (r.x1 - r.x0) * (r.y1 - r.y0) < (in->x1 - in->x0) * (in->y1 - in->y0)) in = &r;
+        }
+        const float bx0 = in ? in->x0 : 0.0f, bx1 = in ? in->x1 : 1920.0f, by0 = in ? in->y0 : 0.0f, by1 = in ? in->y1 : 1080.0f;
+        const bool out = t.x1 > bx1 + 1.0f || t.x0 < bx0 - 1.0f || t.y0 < by0 - 3.0f || t.y1 > by1 + 3.0f;
+        if (!out && t.kind == 0) continue;
+        __builtin_printf("%s\t%s\t%.0f,%.0f-%.0f,%.0f\tbox %.0f,%.0f-%.0f,%.0f\t%s\n", label,
+                    out ? "OUTSIDE" : t.kind == 2 ? "PARAGRAPH-CUT" : "CUT", t.x0, t.y0, t.x1, t.y1, bx0, by0, bx1, by1, t.text);
+        ++bad;
+    }
+    return bad;
+}
+void rect(float x, float y, float w, float h, Color c)
+{
+    if (c.a < 200 || w < 60.0f || h < 40.0f || g_nr >= 8192) return;
+    g_rects[g_nr++] = Rect{x, y, x + w, y + h, g_order++};
+}
+void run(float x0, float y0, float x1, float y1, const char *t, int kind)
+{
+    if (g_nrun >= 8192) return;
+    Run &r = g_runs[g_nrun++];
+    r = Run{x0, y0, x1, y1, g_order++, kind, {0}};
+    int i = 0;
+    for (; t && t[i] && i < 119; ++i) r.text[i] = t[i];
+    r.text[i] = 0;
+}
+}
+#endif
+
 void copy_surface(Surface &dst, const Surface &src)
 {
+#ifdef PS5UI_CHECK
+    if (dst.width >= 1920) check::begin();
+#endif
     const int h = m::imin(dst.height, src.height);
     const int w = m::imin(dst.width, src.width);
     for (int y = 0; y < h; ++y)
@@ -402,6 +461,9 @@ void fill_rect(Surface &s, float x, float y, float w, float h, Color c)
 
 void fill_round_rect(Surface &s, float x, float y, float w, float h, float radius, Color c)
 {
+#ifdef PS5UI_CHECK
+    check::rect(x, y, w, h, c);
+#endif
     if (w <= 0.0f || h <= 0.0f)
     {
         return;
@@ -1125,6 +1187,13 @@ float draw_text(Surface &s, Weight w, float size, float x, float y, const char *
         return 0.0f;
     }
     FontImpl *f = impl_for(w);
+#ifdef PS5UI_CHECK
+    {
+        const float full = text_width(w, size, utf8);
+        const bool cut = max_width > 0.0f && full > max_width;
+        check::run(x, y - size * 0.78f, x + (cut ? max_width : full), y + size * 0.22f, utf8, cut ? (check::g_in_wrap ? 2 : 1) : 0);
+    }
+#endif
     if (max_width > 0.0f)
     {
         const float full = text_width(w, size, utf8);
@@ -1188,8 +1257,12 @@ float draw_text_center(Surface &s, Weight w, float size, float cx, float y, cons
     return width;
 }
 
-int draw_text_wrapped(Surface &s, Weight w, float size, float x, float y, float width,
-                      float line_height, const char *utf8, Color c, int max_lines)
+namespace
+{
+// Wraps utf8 into lines no wider than width and draws them when s is set; returns the number of lines. A word wider than
+// a whole line is broken between characters; when text is left over after max_lines, the last line ends in an ellipsis.
+int wrap_text(Surface *s, Weight w, float size, float x, float y, float width, float line_height, const char *utf8,
+              Color c, int max_lines)
 {
     if (!utf8)
     {
@@ -1198,13 +1271,16 @@ int draw_text_wrapped(Surface &s, Weight w, float size, float x, float y, float 
     char line[512];
     int lines = 0;
     const char *p = utf8;
+    while (*p == ' ')
+    {
+        ++p;
+    }
     while (*p && lines < max_lines)
     {
-        // Greedy fill: add words while they fit.
         int len = 0;
+        const char *end = p;   // where this line's text stops
         const char *scan = p;
-        const char *best_end = nullptr;
-        while (*scan)
+        while (*scan && *scan != '\n')
         {
             const char *word_end = scan;
             while (*word_end && *word_end != ' ' && *word_end != '\n')
@@ -1221,38 +1297,120 @@ int draw_text_wrapped(Surface &s, Weight w, float size, float x, float y, float 
                 line[candidate++] = *q;
             }
             line[candidate] = '\0';
-            if (len > 0 && text_width(w, size, line) > width)
+            if (text_width(w, size, line) > width)
             {
-                line[len] = '\0';
+                if (len > 0)
+                {
+                    break;
+                }
+                // one word wider than the line: keep as many of its characters as fit
+                int cut = 0;
+                const char *q = scan;
+                while (q < word_end)
+                {
+                    const char *nq = q;
+                    utf8_next(nq);
+                    int k = cut;
+                    for (const char *r = q; r < nq && k < 500; ++r)
+                    {
+                        line[k++] = *r;
+                    }
+                    line[k] = '\0';
+                    if (cut > 0 && text_width(w, size, line) > width)
+                    {
+                        break;
+                    }
+                    cut = k;
+                    q = nq;
+                }
+                len = cut;
+                end = q;
                 break;
             }
             len = candidate;
-            best_end = word_end;
+            end = word_end;
             scan = word_end;
-            if (*scan == '\n')
-            {
-                break;
-            }
             while (*scan == ' ')
             {
                 ++scan;
             }
         }
-        if (!best_end)
+        line[len] = '\0';
+        const char *next = end;
+        while (*next == ' ')
+        {
+            ++next;
+        }
+        if (*next == '\n')
+        {
+            ++next;
+        }
+        const bool last = lines == max_lines - 1 && *next;
+        if (s)
+        {
+            if (last && len < 496)
+            {
+                // text is left over: end the last line in an ellipsis
+                line[len] = '\xE2';
+                line[len + 1] = '\x80';
+                line[len + 2] = '\xA6';
+                line[len + 3] = '\0';
+            }
+#ifdef PS5UI_CHECK
+            check::g_in_wrap = last ? 1 : 0;
+#endif
+            draw_text(*s, w, size, x, y + lines * line_height, line, c, last ? width : 0.0f);
+#ifdef PS5UI_CHECK
+            check::g_in_wrap = 0;
+#endif
+        }
+        ++lines;
+        if (next == p)
         {
             break;
         }
-        line[len] = '\0';
-        const bool last = lines == max_lines - 1 && *best_end;
-        draw_text(s, w, size, x, y + lines * line_height, line, c, last ? width : 0.0f);
-        ++lines;
-        p = best_end;
-        while (*p == ' ' || *p == '\n')
-        {
-            ++p;
-        }
+        p = next;
     }
     return lines;
+}
+} // namespace
+
+int draw_text_wrapped(Surface &s, Weight w, float size, float x, float y, float width,
+                      float line_height, const char *utf8, Color c, int max_lines)
+{
+    return wrap_text(&s, w, size, x, y, width, line_height, utf8, c, max_lines);
+}
+
+int count_wrapped_lines(Weight w, float size, float width, const char *utf8, int max_lines)
+{
+    return wrap_text(nullptr, w, size, 0.0f, 0.0f, width, 0.0f, utf8, Color{}, max_lines);
+}
+
+float draw_text_fit(Surface &s, Weight w, float size, float min_size, float x, float y, float max_width,
+                    const char *utf8, Color c, int align)
+{
+    if (!utf8 || !utf8[0])
+    {
+        return 0.0f;
+    }
+    float sz = size;
+    float width = text_width(w, sz, utf8);
+    while (width > max_width && sz > min_size)
+    {
+        sz -= 1.0f;
+        if (sz < min_size)
+        {
+            sz = min_size;
+        }
+        width = text_width(w, sz, utf8);
+    }
+    if (width > max_width)
+    {
+        width = max_width;
+    }
+    const float at = align == 1 ? x - width * 0.5f : align == 2 ? x - width : x;
+    draw_text(s, w, sz, at, y, utf8, c, max_width);
+    return width;
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,17 +1518,20 @@ void button(Surface &s, float x, float y, float w, float h, const char *label, b
     using namespace theme;
     const float radius = h * 0.5f;
     const float baseline = y + h * 0.5f + text_ascent(Weight::Medium, 25.0f) * 0.5f;
+#ifdef PS5UI_CHECK
+    check::rect(x, y, w, h, rgb(0, 0, 0));
+#endif
     if (focused && enabled)
     {
         fill_round_rect(s, x, y, w, h, radius, rgb(242, 242, 246));
-        draw_text_center(s, Weight::Medium, 25.0f, x + w * 0.5f, baseline, label, rgb(18, 18, 26));
+        draw_text_fit(s, Weight::Medium, 25.0f, 19.0f, x + w * 0.5f, baseline, w - 28.0f, label, rgb(18, 18, 26), 1);
     }
     else
     {
         fill_round_rect(s, x, y, w, h, radius, rgba(255, 255, 255, enabled ? 26 : 10));
         stroke_round_rect(s, x, y, w, h, radius, 2.0f, rgba(255, 255, 255, enabled ? 90 : 30));
-        draw_text_center(s, Weight::Medium, 25.0f, x + w * 0.5f, baseline, label,
-                         enabled ? kText : kDisabled);
+        draw_text_fit(s, Weight::Medium, 25.0f, 19.0f, x + w * 0.5f, baseline, w - 28.0f, label,
+                      enabled ? kText : kDisabled, 1);
     }
 }
 

@@ -46,6 +46,15 @@ void copy_text(char *destination, int capacity, const char *source)
         destination[index] = source[index];
         ++index;
     }
+    // Cut short: don't leave half of a multi-byte character at the end.
+    if (source && source[index] && index > 0)
+    {
+        int lead = index - 1;
+        while (lead > 0 && (static_cast<unsigned char>(destination[lead]) & 0xC0) == 0x80) --lead;
+        const unsigned char b = static_cast<unsigned char>(destination[lead]);
+        const int need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+        if (index - lead < need) index = lead;
+    }
     destination[index] = '\0';
 }
 

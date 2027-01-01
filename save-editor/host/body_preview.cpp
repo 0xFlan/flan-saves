@@ -16,7 +16,7 @@ int main(int argc, char **argv)
     copy_surface(s, bg);
     se::BodyLook look;
     look.female = !std::strcmp(argv[2], "f");
-    if (!look.female) { look.skin = rgb(206, 156, 122); look.hair = rgb(52, 40, 32); }
+    if (!look.female) { look.skin = rgb(200, 150, 118); look.hair = rgb(62, 46, 34); }
     for (int i = 3; i < argc; ++i)
     {
         char name[64];

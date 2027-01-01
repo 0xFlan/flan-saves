@@ -617,7 +617,25 @@ void run_job_inner(const Job &job, JobResult &r, void (*progress)(const char *))
         {
             say_step(progress, "Installing ", t + 1, total);
             // installing adds saves to the list, so each one is found again by where it is
-            if (!api_list_saves(list)) break;
+            bool listed = api_list_saves(list);
+            for (int tries = 0; !listed && tries < 3; ++tries)
+            {
+                sleep_ms(1000);
+                listed = api_list_saves(list);
+            }
+            if (!listed)
+            {
+                // the rest can't be found: they count as not installed, and the summary says why
+                const int left = total - t;
+                if (!failed)
+                {
+                    copy_text(first_name, sizeof first_name, g_paths[t]);
+                    copy_text(first_error, sizeof first_error, "Flan Saves stopped answering");
+                }
+                failed += left;
+                app_log("install everything: the save list couldn't be read; the rest weren't installed");
+                break;
+            }
             int at_index = -1;
             for (int i = 0; i < list.count && at_index < 0; ++i)
                 if (list.items[i].usb && same_text(list.items[i].path, g_paths[t])) at_index = i;

@@ -51,14 +51,16 @@ struct BodyLook
 {
     bool female = true;
     float amount[kBodyControls]{};   // each slider's amount, -1..1 (0 where the character has none)
-    ps5ui::Color skin = ps5ui::rgb(196, 140, 108);
-    ps5ui::Color hair = ps5ui::rgb(40, 30, 26);
+    ps5ui::Color skin = ps5ui::rgb(178, 122, 90);
+    ps5ui::Color hair = ps5ui::rgb(36, 25, 21);
     int highlight = -1;              // a BodyControl to light up, or -1
     float yaw = 0.0f;                // turn, in radians (0 faces the viewer)
 };
 
 // The control a slider name means ("Muscle: biceps"), or -1.
 int body_control(const char *name);
+// Whether the part a control changes is seen best from behind (the butt, the back, the calves).
+bool body_control_at_back(int control);
 // Draws the figure in the rectangle (it keeps its last picture while nothing changes).
 void body_draw(ps5ui::Surface &s, int x, int y, int w, int h, const BodyLook &look, float alpha);
 } // namespace se

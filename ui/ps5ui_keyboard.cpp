@@ -209,7 +209,25 @@ void keyboard_draw(Surface &s, const Keyboard &k)
     // the text field, with a caret
     fill_round_rect(s, px + 48.0f, py + 66.0f, pw - 96.0f, 60.0f, 8.0f, with_alpha(rgba(255, 255, 255, 18), a));
     const float tx = px + 66.0f;
-    const float w = draw_text(s, Weight::Light, 30.0f, tx, py + 107.0f, k.text, with_alpha(kText, a), pw - 140.0f);
+    // Longer than the field: show the end, where the caret is, after an ellipsis.
+    const float room = pw - 140.0f;
+    const char *shown = k.text;
+    float w = 0.0f;
+    if (text_width(Weight::Light, 30.0f, shown) > room)
+    {
+        const float dots = text_width(Weight::Light, 30.0f, "\xE2\x80\xA6");
+        while (*shown && text_width(Weight::Light, 30.0f, shown) > room - dots)
+        {
+            ++shown;
+            while ((static_cast<unsigned char>(*shown) & 0xC0) == 0x80) ++shown;
+        }
+        draw_text(s, Weight::Light, 30.0f, tx, py + 107.0f, "\xE2\x80\xA6", with_alpha(kText, a));
+        w = dots + draw_text(s, Weight::Light, 30.0f, tx + dots, py + 107.0f, shown, with_alpha(kText, a), room - dots);
+    }
+    else
+    {
+        w = draw_text(s, Weight::Light, 30.0f, tx, py + 107.0f, shown, with_alpha(kText, a), room);
+    }
     fill_rect(s, tx + w + 3.0f, py + 80.0f, 2.0f, 34.0f, with_alpha(kText, a));
     float y = py + 150.0f;
     for (int r = 0; r < 5; ++r)

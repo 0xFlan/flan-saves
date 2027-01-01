@@ -621,6 +621,8 @@ input:focus, select:focus, textarea:focus { outline:none !important; border:2px 
 .dh { opacity:.5 }
 nav > * { white-space:nowrap; flex-shrink:0 }
 nav { padding:0 32px; overflow:hidden }
+/* the user menu floats over the page: the nav clips what hangs below it */
+.user-dd { position:fixed; z-index:1000; max-height:60vh; overflow-y:auto; margin-top:0 }
 .logo { font-size:26px; margin-right:18px }
 .tab, .mob-menu .tab { font-size:16px; padding:6px 12px }
 .shut { font-size:13px; padding:5px 14px }
@@ -1085,6 +1087,9 @@ async function loadUsers() {
 function toggleUserDD() {
   if (users.length <= 1) return;
   const dd = $('userdd');
+  const r = $('usersel').querySelector('.user-btn').getBoundingClientRect();
+  dd.style.left = Math.round(r.left) + 'px';
+  dd.style.top = Math.round(r.bottom + 4) + 'px';
   dd.classList.toggle('open');
   dd.innerHTML = users.map(u =>
     '<div class="' + (u.id === curUid ? 'active' : '') + '" onclick="selectUser(\'' + u.id + '\')">' + esc(u.name) + '</div>'
@@ -1106,6 +1111,7 @@ function selectUser(uid) {
 document.addEventListener('click', e => {
   if (!e.target.closest('.user-sel')) $('userdd').classList.remove('open');
 });
+window.addEventListener('resize', () => $('userdd').classList.remove('open'));
 
 /* ── Tab switching ─────────────────────────────────── */
 function switchTab(t) {

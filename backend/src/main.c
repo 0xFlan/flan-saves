@@ -2256,6 +2256,15 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
   * renamed over it. A copy that stops halfway (a full disk, a removed drive, the console turned off) leaves dst as it
   * was, never half written. */
  static void recursive_mkdir(const char *path);
+ /* a save put in a user's folder gets the modes the console gives its own saves (file -rw-------, folder drwx------):
+  * saves left -rw-r--r-- in a drwxrwxrwx folder were followed by a console stuck at "Please wait" on the next boot */
+ static void save_perms(const char *file) {
+     chmod(file, 0600);
+     char dir[1024];
+     snprintf(dir, sizeof dir, "%s", file);
+     char *sl = strrchr(dir, '/');
+     if (sl && sl != dir) { *sl = 0; chmod(dir, 0700); }
+ }
  static int replace_file(const char *src, const char *dst) {
      char tmp[MAX_PATH_LEN];
      if (snprintf(tmp, sizeof(tmp), "%s.flan-new", dst) >= (int)sizeof(tmp)) { errno = ENAMETOOLONG; return -1; }
@@ -9039,7 +9048,7 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
              if (copy_file(kd, kold) < 0) { unlink(kold); snprintf(err, err_sz, "Couldn't keep the save's key file, so nothing was changed."); return -1; }
          }
          if (replace_file(key, kd) < 0) { if (kold[0]) unlink(kold); snprintf(err, err_sz, "Couldn't write the save's key file."); return -1; }
-         chmod(kd, 0644);
+         chmod(kd, 0600);
      }
      if (replace_file(img, dst) < 0) {
          if (kold[0] && replace_file(kold, kd) < 0) logprintf("[Flan Saves] put back: the old key file is kept as %s\n", kold);
@@ -9048,7 +9057,7 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
          return -1;
      }
      if (kold[0]) unlink(kold);
-     chmod(dst, 0644);
+     save_perms(dst);
      if (icon) {
          char id[MAX_PATH_LEN], ip[MAX_PATH_LEN];
          snprintf(id, sizeof id, "/user/home/%s/savedata_prospero_meta/user/%s", uid, title);
@@ -14542,7 +14551,7 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
                  http_json(sock, "{\"error\":\"Failed to copy save\"}"); return;
              }
              if (!from_usb) unlink(tmp_path);
-             chmod(sd_dst, 0644);
+             save_perms(sd_dst);
 
              /* PS4: copy .bin key */
              if (g_enc_ps4 && strncmp(s->save_name, "sdimg_", 6) == 0) {
@@ -15005,7 +15014,7 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
              http_json(sock, "{\"error\":\"Failed to copy save\"}"); return;
          }
          unlink(tmp);
-         chmod(sd_dst, 0644);
+         save_perms(sd_dst);
 
          /* PS4: write .bin sealed key companion */
          if (is_ps4) {
@@ -15487,7 +15496,7 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
              return;
          }
          if (!from_usb) unlink(tmp_path);
-         chmod(sd_dst, 0644);
+         save_perms(sd_dst);
 
          /* PS4: also copy the .bin sealed key companion */
          if (g_enc_ps4) {
@@ -15497,7 +15506,7 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
              snprintf(bin_src, sizeof(bin_src), "/data/save_files/_tmp_import.bin");
              snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", sd_dir, sfo.dir_name);
              if (copy_file(bin_src, bin_dst) == 0) {
-                 chmod(bin_dst, 0644);
+                 chmod(bin_dst, 0600);
                  printf("[Flan Saves] import: PS4 .bin key -> %s\n", bin_dst);
              } else {
                  logprintf("[Flan Saves] import: failed to copy .bin key %s -> %s (errno=%d)\n", bin_src, bin_dst, errno);

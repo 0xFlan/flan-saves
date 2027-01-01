@@ -142,7 +142,14 @@ int http_request_raw(const char *method, const char *path, const char *body, cha
         at = append_text(at, request_limit, "\r\n");
     }
 
-    const int socket = open_socket(kBackendPort, false);
+    // Flan Saves can refuse a connection for a moment right after a long answer (hundreds of saves in a list):
+    // nothing is sent yet, so try again for up to about 3 s
+    int socket = open_socket(kBackendPort, false);
+    for (int tries = 0; socket < 0 && tries < 12; ++tries)
+    {
+        sceKernelUsleep(250000);
+        socket = open_socket(kBackendPort, false);
+    }
     if (socket < 0)
     {
         g_http_note = "can't connect to Flan Saves on port 8082";

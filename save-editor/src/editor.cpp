@@ -2,6 +2,7 @@
 // ps5ui; this file owns navigation, the editor model and the screens.
 
 #include "editor.hpp"
+#include "body3d.hpp"
 #include "car3d.hpp"
 #include "looks_ui.hpp"
 #include "picker_ui.hpp"
@@ -1942,7 +1943,7 @@ void mp_part_look(const GarModCat &c, const char *slot, int part, unsigned word,
     }
     else if (part >= 0)
     {
-        look.part[part] = static_cast<unsigned char>(1 + index % 250);
+        look.part[part] = static_cast<unsigned char>(car_part_style(part, n, index));
         if (part == kCarLivery)
             look.livery = coloured ? col : (look.paint.r + look.paint.g + look.paint.b > 384 ? rgb(24, 24, 28) : rgb(240, 240, 240));
     }
@@ -1953,10 +1954,13 @@ float mp_art(void *, int t, int i, Surface &s, float x, float y, float w, float 
     if (gv.model < 0) return 0.0f;
     const unsigned model = gar_model(gv.model).model;
     const int shape = car_shape_of_class(gar_class_name(gar_model(gv.model).cls));
-    if (shape < 0) return car_photo_art(model, s, x, y, w, a);
+    bool photo_only = false;
+    const bool drawn = car_model_known(model, &photo_only);
+    if (photo_only || (shape < 0 && !drawn)) return car_photo_art(model, s, x, y, w, a);
     const GarModCat &c = *gar_cat(g.gta);
     CarLook look;
-    look.shape = shape;
+    look.shape = shape < 0 ? 7 : shape;
+    look.model = model;
     int pw = 0, ph = 0;
     const unsigned char *photo = car_photo(model, &pw, &ph);
     if (photo) look.paint = car_photo_colour(photo, pw, ph);
@@ -1984,7 +1988,8 @@ float mp_art(void *, int t, int i, Surface &s, float x, float y, float w, float 
                 word = mp_word(t, i, &none);
                 st = none ? -1 : 1;
                 look.highlight = shows ? hl : kViewNone;
-                look.yaw = rear ? 3.14159265f - 0.6f : 0.6f;
+                // a winch is the one towing part on the front
+                look.yaw = rear ? 3.14159265f + 0.6f : 0.6f;
             }
             else st = mp_state(tt, true, &word);
             if (!shows || st != 1) continue;
@@ -3715,16 +3720,24 @@ void build_editor_rows()
                 o.on = o.edited = reset;
                 copy_text(o.desc, sizeof o.desc, "The body goes back to the build the game gives the character. Everything else stays.");
             }
+            // the waist comes first, under its plain name: it is the game's "Weight: obliques" control
+            int waist = -1;
             for (int k = 0; k < s.slider_count; ++k)
-            {
+                if (same_text(s.sliders[k].name, "Weight: obliques")) waist = k;
+            auto slider_row = [&](int k, const char *label, const char *help) {
                 const GtaState::BodySlider &b = s.sliders[k];
-                Row &r = add_row(RowKind::Slider, RowId::Shape, who * kSliders + k, b.name);
+                Row &r = add_row(RowKind::Slider, RowId::Shape, who * kSliders + k, label);
                 const int at = reset ? -1 : slider_shown(s, e, who, k);
                 fmt_amount(r.value, sizeof r.value, at < 0 ? 0 : b.amount[at], at < 0);
                 r.edited = !reset && shape_changes(s, e, who, k);
                 r.enabled = !reset;
-                copy_text(r.desc, sizeof r.desc, slider_help(b.name));
-            }
+                copy_text(r.desc, sizeof r.desc, help);
+            };
+            if (waist >= 0)
+                slider_row(waist, "Waist",
+                           "Makes the waist slimmer and smaller (-1.0) or fuller (+1.0). The game keeps it as Weight: obliques.");
+            for (int k = 0; k < s.slider_count; ++k)
+                if (k != waist) slider_row(k, s.sliders[k].name, slider_help(s.sliders[k].name));
         }
         Row &n = add_row(RowKind::Info, RowId::None, 0, "Experimental");
         copy_text(n.desc, sizeof n.desc,
@@ -6622,6 +6635,15 @@ void handle_result(JobResult &r)
 
 float pane_bottom() { return g.page == Page::Editor ? kPaneBottomEditor : kPaneBottomHome; }
 
+// Body Shape shows the figure to the right of its rows, so its rows stop short
+constexpr float kBodyPaneRight = 1400.0f;
+bool body_pane()
+{
+    return g.page == Page::Editor && g.category_count > 0 && g.editor_nav >= 0 && g.editor_nav < g.category_count &&
+           g.categories[g.editor_nav] == Category::BodyShape && g.gta.looks_ok && g.gta.slider_count > 0;
+}
+float pane_right() { return body_pane() ? kBodyPaneRight : theme::kPaneRight; }
+
 constexpr float kHeaderHeight = 66.0f;
 
 float row_height(int i)
@@ -6764,11 +6786,11 @@ void draw_rows(Surface &s)
         const bool after_header = i > 0 && g.rows[i - 1].kind == RowKind::Header;
         if (i > 0 && !focused && !prev_focused && !after_header)
         {
-            divider(s, X(theme::kPaneLabelX), X(theme::kPaneRight), top - 1.0f);
+            divider(s, X(theme::kPaneLabelX), X(pane_right()), top - 1.0f);
         }
         const Color label_color = r.enabled || r.kind == RowKind::Open ? theme::kText : theme::kDisabled;
-        const float value_right = X(theme::kPaneRight) - 4.0f;
-        float label_room = theme::kPaneRight - theme::kPaneLabelX - 40.0f;
+        const float value_right = X(pane_right()) - 4.0f;
+        float label_room = pane_right() - theme::kPaneLabelX - 40.0f;
         if (r.kind == RowKind::Toggle)
         {
             label_room -= theme::kToggleW + 20.0f;
@@ -6792,9 +6814,9 @@ void draw_rows(Surface &s)
         if (g.expand[i] > 0.02f && r.desc[0])
         {
             const Color dc = A(with_alpha(theme::kDesc, clamp01(g.expand[i] * 1.6f - 0.4f)));
-            const float dw = draw_text(s, theme::kDescWeight, theme::kDescSize, X(theme::kPaneLabelX),
-                                       top + theme::kRowDescBaseline, r.desc, dc,
-                                       theme::kPaneRight - theme::kPaneLabelX - 30.0f);
+            const float dw = draw_text_fit(s, theme::kDescWeight, theme::kDescSize, theme::kDescSize * 0.82f,
+                                           X(theme::kPaneLabelX), top + theme::kRowDescBaseline,
+                                           pane_right() - theme::kPaneLabelX - 30.0f, r.desc, dc);
             if (r.code[0])
             {
                 dpad_sequence(s, X(theme::kPaneLabelX) + dw + 14.0f, top + theme::kRowDescBaseline - 8.0f, r.code, 17.0f, dc);
@@ -6804,11 +6826,11 @@ void draw_rows(Surface &s)
         const float control_y = top + theme::kRowPitch * 0.5f;
         if (r.kind == RowKind::Toggle)
         {
-            toggle(s, X(theme::kPaneRight) - 2.0f, control_y, g.knob[i] < 0 ? (r.on ? 1.0f : 0.0f) : g.knob[i], r.enabled);
+            toggle(s, X(pane_right()) - 2.0f, control_y, g.knob[i] < 0 ? (r.on ? 1.0f : 0.0f) : g.knob[i], r.enabled);
         }
         else if (r.kind == RowKind::Slider)
         {
-            slider_track(s, r, X(theme::kPaneRight) - 2.0f, top + theme::kRowBaseline - 9.0f, focused);
+            slider_track(s, r, X(pane_right()) - 2.0f, top + theme::kRowBaseline - 9.0f, focused);
         }
         else if (r.value[0])
         {
@@ -6828,14 +6850,54 @@ void draw_rows(Surface &s)
         }
         if (r.kind == RowKind::Toggle && r.edited)
         {
-            fill_circle(s, X(theme::kPaneRight) - theme::kToggleW - 18.0f, control_y, 4.0f, A(rgb(120, 180, 255)));
+            fill_circle(s, X(pane_right()) - theme::kToggleW - 18.0f, control_y, 4.0f, A(rgb(120, 180, 255)));
         }
     }
     reset_clip(s);
 
     const float visible = bottom_clip - theme::kPaneTop;
-    scrollbar(s, X(theme::kScrollbarX), theme::kPaneTop + 2.0f, visible - 4.0f, g.scroll, visible,
+    scrollbar(s, X(pane_right() + (theme::kScrollbarX - theme::kPaneRight)), theme::kPaneTop + 2.0f, visible - 4.0f, g.scroll, visible,
               content_height());
+}
+
+// The Body Shape figure: the character whose rows are focused, built from the amounts shown, the focused slider's part lit
+void draw_body_figure(Surface &s)
+{
+    const GtaState &st = g.gta;
+    const GtaEdits &e = g.edits;
+    const int sel = pane_index();
+    int who = 0, highlight = -1;
+    for (int i = 0; i < g.row_count && i <= (sel < 0 ? 0 : sel); ++i)
+    {
+        const Row &r = g.rows[i];
+        if (r.kind == RowKind::Header) who = same_text(r.label, "Jason") ? 1 : 0;
+    }
+    if (sel >= 0 && sel < g.row_count && g.rows[sel].id == RowId::Shape && g.column == Column::Pane)
+    {
+        who = g.rows[sel].index / kSliders;
+        highlight = body_control(st.sliders[g.rows[sel].index % kSliders].name);
+    }
+    BodyLook look;
+    look.female = who == 0;
+    if (!look.female)
+    {
+        look.skin = rgb(200, 150, 118);
+        look.hair = rgb(62, 46, 34);
+    }
+    const bool reset = e.shape_reset[who] && !e.look_set[who];
+    for (int k = 0; k < st.slider_count; ++k)
+    {
+        const int c = body_control(st.sliders[k].name);
+        const int at = reset ? -1 : slider_shown(st, e, who, k);
+        if (c >= 0 && at >= 0) look.amount[c] = st.sliders[k].amount[at] / 10.0f;
+    }
+    look.highlight = highlight;
+    // a little turned; round to the back for the parts seen from behind
+    look.yaw = highlight >= 0 && body_control_at_back(highlight) ? 3.14159265f - 0.35f : 0.35f;
+    const float top = theme::kPaneTop, bottom = kPaneBottomEditor;
+    const float h = bottom - top, w = h * 0.58f;
+    const float cx = (kBodyPaneRight + 60.0f + 1890.0f) * 0.5f;
+    body_draw(s, static_cast<int>(X(cx - w * 0.5f)), static_cast<int>(top), static_cast<int>(w), static_cast<int>(h), look, g_alpha);
 }
 
 void draw_focus(Surface &s)
@@ -6927,7 +6989,8 @@ void draw_number_modal(Surface &s)
     y = y < 150.0f ? 150.0f : (y + h > 1040.0f ? 1040.0f - h : y);
     const float yo = (1.0f - a) * 14.0f;
     draw_panel(s, x, y + yo, w, h, a);
-    draw_text(s, theme::kLabelWeight, 27.0f, x + 36.0f, y + yo + 58.0f, g.number_label, with_alpha(theme::kValue, a));
+    draw_text_fit(s, theme::kLabelWeight, 27.0f, 21.0f, x + 36.0f, y + yo + 58.0f, w - 72.0f, g.number_label,
+                  with_alpha(theme::kValue, a));
 
     // Digits, most significant first, grouped with thin commas.
     const float size = 62.0f;
@@ -7068,46 +7131,14 @@ void draw_dialog(Surface &s)
     const float w = 900.0f;
     const float x = (1920.0f - w) * 0.5f;
     const float text_w = w - 120.0f;
-    // Measure the message height by wrapping into a scratch pass (cheap).
-    int lines = 1;
-    {
-        float line = 0.0f;
-        const char *p = g.dialog_text;
-        char word[96];
-        while (*p)
-        {
-            int n = 0;
-            while (*p && *p != ' ' && *p != '\n' && n < 94)
-            {
-                word[n++] = *p++;
-            }
-            word[n] = '\0';
-            const bool breaks = *p == '\n';    // a line of its own after this word
-            while (*p == ' ' || *p == '\n')
-            {
-                ++p;
-            }
-            const float ww = text_width(theme::kDescWeight, 26.0f, word) + 8.0f;
-            if (line + ww > text_w && line > 0.0f)
-            {
-                ++lines;
-                line = 0.0f;
-            }
-            line += ww;
-            if (breaks && *p)
-            {
-                ++lines;
-                line = 0.0f;
-            }
-        }
-        if (lines > 9) lines = 9;
-    }
+    const int lines = count_wrapped_lines(theme::kDescWeight, 26.0f, text_w, g.dialog_text, 16);
     const float h = 250.0f + lines * 38.0f;
     const float y = (1080.0f - h) * 0.5f + (1.0f - a) * 16.0f;
     draw_panel(s, x, y, w, h, a);
-    draw_text(s, theme::kTitleWeight, 36.0f, x + 60.0f, y + 78.0f, g.dialog_title, with_alpha(theme::kText, a));
+    draw_text_fit(s, theme::kTitleWeight, 36.0f, 28.0f, x + 60.0f, y + 78.0f, text_w, g.dialog_title,
+                  with_alpha(theme::kText, a));
     draw_text_wrapped(s, theme::kDescWeight, 26.0f, x + 60.0f, y + 132.0f, text_w, 38.0f, g.dialog_text,
-                      with_alpha(theme::kDesc, a), 9);
+                      with_alpha(theme::kDesc, a), 16);
     const float bw = g.dialog_button_count == 3 ? 236.0f : 300.0f, bh = 62.0f, gap = 24.0f;
     const float total = g.dialog_button_count * bw + (g.dialog_button_count - 1) * gap;
     float bx = x + w - 60.0f - total;
@@ -7134,7 +7165,7 @@ void draw_busy(Surface &s)
         }
     }
     spinner(s, 960.0f, 500.0f, 30.0f, g.time);
-    draw_text_center(s, theme::kLabelWeight, 30.0f, 960.0f, 585.0f, text, theme::kText);
+    draw_text_fit(s, theme::kLabelWeight, 30.0f, 22.0f, 960.0f, 585.0f, 1700.0f, text, theme::kText, 1);
     if (g.running == JobKind::PcBackup || (g.running == JobKind::PcImport && pc_backup_can_stop()))
         draw_text_center(s, theme::kLabelWeight, 24.0f, 960.0f, 640.0f, tr("Press Circle to stop."), theme::kDim);
 }
@@ -7146,14 +7177,20 @@ void draw_toast(Surface &s)
         return;
     }
     const float a = clamp01(g.toast_t / 0.35f) * clamp01((2.6f - g.toast_t) / 0.2f + 0.0f);
-    const float tw = text_width(theme::kLabelWeight, 27.0f, g.toast);
+    float ts = 27.0f, tw = text_width(theme::kLabelWeight, ts, g.toast);
+    while (tw > 1690.0f && ts > 21.0f)
+    {
+        ts -= 1.0f;
+        tw = text_width(theme::kLabelWeight, ts, g.toast);
+    }
+    if (tw > 1690.0f) tw = 1690.0f;
     const float w = tw + 110.0f, h = 66.0f;
     const float x = (1920.0f - w) * 0.5f;
     const float y = 870.0f + (1.0f - a) * 20.0f;
     fill_round_rect(s, x, y, w, h, h * 0.5f, with_alpha(rgba(38, 39, 50, 250), a));
     stroke_round_rect(s, x, y, w, h, h * 0.5f, 1.5f, rgba(255, 255, 255, static_cast<int>(40 * a)));
     check_mark(s, x + 34.0f, y + h * 0.5f, 20.0f, with_alpha(rgb(140, 220, 160), a));
-    draw_text(s, theme::kLabelWeight, 27.0f, x + 72.0f, y + h * 0.5f + 9.0f, g.toast, with_alpha(theme::kText, a));
+    draw_text_fit(s, theme::kLabelWeight, ts, ts, x + 72.0f, y + h * 0.5f + ts / 3.0f, tw, g.toast, with_alpha(theme::kText, a));
 }
 
 // ---------------------------------------------------------------------------
@@ -7186,7 +7223,7 @@ void focus_target(float &x, float &y, float &w, float &h, bool &valid)
         }
         x = theme::kPaneFocusX;
         y = row_top(sel) - g.scroll;
-        w = theme::kPaneFocusRight - theme::kPaneFocusX;
+        w = pane_right() + (theme::kPaneFocusRight - theme::kPaneRight) - theme::kPaneFocusX;
         h = row_height(sel);
         valid = true;
     }
@@ -7539,6 +7576,10 @@ void editor_draw(Surface &s, const Surface &background)
         }
         draw_rows(s);
         draw_focus(s);
+        if (body_pane())
+        {
+            draw_body_figure(s);
+        }
         if (game)
         {
             draw_footer(s); // the change count, Save, and Triangle to save: every game's editor
