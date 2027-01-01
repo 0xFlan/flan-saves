@@ -180,7 +180,7 @@ for (const legacy of [false, true]) {
     await openApp(page, {
       '/api/encrypt_upload': async route => {
         uploaded = true;
-        expect(route.request().headers()['x-garlic-transfer']).toBe('0123456789abcdef');
+        expect(route.request().headers()['x-flan-transfer']).toBe('0123456789abcdef');
         await json(route, { ok: true, size: 21626880, warning: '',
           ...(legacy ? {} : { encrypted_name: 'sdimg_DATA' }) });
       },
