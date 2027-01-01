@@ -158,6 +158,21 @@ test('batch decrypt preserves HTOS folders without duplicate root sidecars', asy
   ]);
 });
 
+test('closing the page cancels its running job', async ({ page }) => {
+  let cancelled = '';
+  await openApp(page, {
+    '/api/decrypt_upload': () => {},
+    '/api/transfer_cancel': route => {
+      cancelled = route.request().headers()['x-flan-transfer'];
+      return json(route, { ok: true, cancelled: true });
+    },
+  });
+  await page.evaluate(() => { decDrop([new File([new Uint8Array([2, 0, 0, 0])], 'sdimg_DATA')]); });
+  await page.waitForFunction(() => activeSaveTransfer && activeSaveTransfer.xhrs.size === 1);
+  await page.evaluate(() => { dispatchEvent(new Event('pagehide')); });
+  await expect.poll(() => cancelled).toBe('0123456789abcdef');
+});
+
 const oldChives = {
   schema_version: 1,
   platform: 'PS5',
