@@ -59,6 +59,11 @@ static void test_byte_sum(void) {
         put32(d + 8, BAD[i]);
         CHECK(uv_checksum_find(d, sizeof d, &(uv_csum){0}) == 0);
     }
+    /* another game's small file, where the numbers add up by chance (2 + 64 + 90 + 5 + 1), isn't one of these */
+    static const uint32_t CHANCE[] = {2, 1, 64, 162, 90, 5, 1};
+    memset(d, 0, sizeof d);
+    for (size_t i = 0; i < sizeof CHANCE / sizeof CHANCE[0]; i++) put32(d + 4 * i, CHANCE[i]);
+    CHECK(uv_checksum_find(d, 64, &(uv_csum){0}) == 0);
     memset(d, 0, sizeof d);                 /* an empty slot */
     CHECK(uv_checksum_find(d, sizeof d, &(uv_csum){0}) == 0);
 }

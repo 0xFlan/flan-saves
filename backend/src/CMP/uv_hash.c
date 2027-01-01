@@ -243,9 +243,10 @@ int uv_checksum_find(const uint8_t *d, size_t n, uv_csum *out) {
             }
         }
     }
-    /* a byte sum in a 16-byte header that says how much of the file is used */
+    /* a byte sum in a 16-byte header that says how much of the file is used. A small sum is left out: the four numbers a
+     * small file begins with can add up like that by chance */
     uint32_t used = get32(d + 8);
-    if (used > 16 && used <= n) {
+    if (used > 16 && used <= n && get32(d + 12) >= 0x10000) {
         uv_csum c = {.kind = UVH_BYTESUM, .pos = 12, .size = 4, .start = 16, .end = used};
         uint8_t want[32];
         compute(d, n, &c, want);
