@@ -25,17 +25,20 @@ typedef struct {
 } yt_save;
 
 /* the items with a name here; any other the player has goes to Other Items under the save's own name */
-typedef enum { YT_MONEY, YT_MATERIAL, YT_AMMO } yt_kind;
+typedef enum { YT_MONEY, YT_CURRENCY, YT_MATERIAL, YT_AMMO } yt_kind;
 static const struct { const char *name, *label; yt_kind kind; } KNOWN[] = {
     {"Mon", "Mon", YT_MONEY},
-    {"CVCurrency", "Oni Raider Mask Pieces", YT_MONEY},
+    {"CVCurrency", "Oni Raider Mask Pieces", YT_CURRENCY},
+    {"NVCurrency", "Shinobi Steel", YT_CURRENCY},
+    {"GVCurrency", "Gun Parts", YT_CURRENCY},
+    {"SVCurrency", "Viper Rations", YT_CURRENCY},
     {"IngredComMetal", "Metal (Common)", YT_MATERIAL},
     {"IngredRarMetal", "Metal (Rare)", YT_MATERIAL},
     {"IngredComWood", "Wood (Common)", YT_MATERIAL},
     {"IngredRarWood", "Wood (Rare)", YT_MATERIAL},
     {"IngredComCloth", "Cloth (Common)", YT_MATERIAL},
     {"IngredComPlant", "Plants (Common)", YT_MATERIAL},
-    {"IngredUncPowder", "Powder (Uncommon)", YT_MATERIAL},
+    {"IngredUncPowder", "Black Powder", YT_MATERIAL},
     {"IngredComFood", "Food (Common)", YT_MATERIAL},
     {"IngredUncfood", "Food (Uncommon)", YT_MATERIAL},
     {"Flowers", "Flowers", YT_MATERIAL},
@@ -144,11 +147,13 @@ static int add_item(rd_arena *a, gf_list *l, const yt_item *it, const char *labe
 }
 
 static int build_fields(rd_arena *a, const yt_save *s, gf_list *l) {
-    static const struct { yt_kind kind; const char *group; } GROUPS[] = {{YT_MONEY, "Money"}, {YT_MATERIAL, "Materials"}, {YT_AMMO, "Ammunition"}};
+    static const struct { yt_kind kind; const char *group; } GROUPS[] = {
+        {YT_MONEY, "Money"}, {YT_CURRENCY, "Upgrade Materials"}, {YT_MATERIAL, "Materials"}, {YT_AMMO, "Ammunition"}};
     for (size_t g = 0; g < sizeof GROUPS / sizeof GROUPS[0]; g++)
         for (size_t i = 0; i < N_KNOWN; i++) {
             const yt_item *it = item_named(s, KNOWN[i].name);
-            if (KNOWN[i].kind != GROUPS[g].kind || !it || !it->owned) continue;
+            /* a currency can be given before the player has found the first; anything else only once they have had it */
+            if (KNOWN[i].kind != GROUPS[g].kind || !it || (!it->owned && KNOWN[i].kind != YT_CURRENCY)) continue;
             int rc;
             if (!strcmp(it->name, "Mon")) rc = add_item(a, l, it, KNOWN[i].label, GROUPS[g].group, 999999, "money", "The money the player carries.", 0);
             else if (KNOWN[i].kind == YT_AMMO) {
@@ -171,7 +176,7 @@ static int build_fields(rd_arena *a, const yt_save *s, gf_list *l) {
 
 static const char *const NOTES[] = {
     "To see a change, open this save from the game's Load Game menu: an autosave is a save of its own and isn't changed with it.",
-    "Only items the player has had are listed. Amounts are changed in place and the save's checksum is made again, with a backup first.",
+    "Items the player hasn't had yet are left out, upgrade materials aside. Amounts are changed in place and the save's checksum is made again, with a backup first.",
 };
 
 int yotei_inspect_json(const rd_file *f, gj_buf *out, char *err, size_t err_sz) {
@@ -214,6 +219,7 @@ int yotei_apply_json(const rd_file *f, const char *body, size_t body_len, rd_fil
             break;
         }
         rd_put32(d + it->amount, (uint32_t)v);
+        if (v) d[it->amount - 1] = 1;       /* the player has it */
         if (is_ammo(it->name)) rd_put32(d + it->amount + 4, (uint32_t)v);
     }
     if (!rc && !memcmp(d, f->data, f->len)) rc = rd_fail(err, err_sz, "no_change: nothing to write");
@@ -228,7 +234,7 @@ int yotei_apply_json(const rd_file *f, const char *body, size_t body_len, rd_fil
             int asked = 0;
             for (size_t k = 0; k < ed.n && !asked; k++) {
                 const yt_item *it = item_named(s, ed.v[k].id + strlen("yotei.item."));
-                asked = i >= it->amount && i < it->amount + (is_ammo(it->name) ? 8 : 4);
+                asked = i >= it->amount - !it->owned && i < it->amount + (is_ammo(it->name) ? 8 : 4);
             }
             if (!asked) rc = rd_fail(err, err_sz, "verify_failed: a byte outside the changed values is different");
         }

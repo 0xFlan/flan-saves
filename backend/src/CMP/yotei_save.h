@@ -18,7 +18,8 @@
  * A second table further on has the same names with 16-byte records, all zero in every save seen. It is left alone.
  *
  * Worked out from the saves of one playthrough. Changed money, materials and ammunition were loaded by the game and were
- * still there in its later saves, 99 arrows where 10 were carried before included. */
+ * still there in its later saves, 99 arrows where 10 were carried before included. Shinobi steel, gun parts and viper
+ * rations showed in the game when they were given to a player who had never had any. */
 #ifndef GARLIC_YOTEI_SAVE_H
 #define GARLIC_YOTEI_SAVE_H
 

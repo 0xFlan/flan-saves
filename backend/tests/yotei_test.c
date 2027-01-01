@@ -16,7 +16,7 @@ static int failed;
 
 #define SIZE 8192
 static uint8_t F[SIZE];
-static size_t at_mon, at_arrow, at_second_table;
+static size_t at_mon, at_arrow, at_steel, at_second_table;
 
 static void fix(uint8_t *d) {
     uint32_t used = rd_le32(d + 8), sum = rd_le32(d) + used;
@@ -62,6 +62,7 @@ static void make_save(void) {
             p = put_item(p, IT[i].name, IT[i].owned, IT[i].amount, IT[i].second, rec);
             if (!pass && !strcmp(IT[i].name, "Mon")) at_mon = p - 16;
             if (!pass && !strcmp(IT[i].name, "ArrowNormal")) at_arrow = p - 16;
+            if (!pass && !strcmp(IT[i].name, "NVCurrency")) at_steel = p - 16;
         }
         for (int i = 0; i < 77; i++) F[p++] = (uint8_t)(i * 3);
     }
@@ -100,7 +101,8 @@ static void test_inspect(void) {
         CHECK(strstr(j.data, "\"yotei.item.IngredComMetal\"") && strstr(j.data, "\"yotei.item.ArrowNormal\""));
         CHECK(strstr(j.data, "\"yotei.item.AmmoMetsubushi\""));     /* had before, none left */
         CHECK(strstr(j.data, "\"yotei.item.AinuArtifact\"") && strstr(j.data, "\"Other Items\""));
-        CHECK(!strstr(j.data, "ArrowPoison") && !strstr(j.data, "IngredRarMetal") && !strstr(j.data, "NVCurrency"));
+        CHECK(!strstr(j.data, "ArrowPoison") && !strstr(j.data, "IngredRarMetal"));
+        CHECK(strstr(j.data, "\"yotei.item.NVCurrency\"") && strstr(j.data, "Shinobi Steel"));    /* offered before the first one */
         CHECK(!strstr(j.data, "yotei.item.AmmoSake"));              /* its second number isn't the amount */
     }
     gj_buf_free(&j);
@@ -123,13 +125,25 @@ static void test_apply(void) {
         CHECK(j.data && strstr(j.data, "\"ok\":true") && strstr(j.data, "Mon") && strstr(j.data, "Arrows"));
     } else printf("  %s\n", err);
     done(&o, &j);
+    /* the first of a currency: the player has it from now on */
+    CHECK(apply(F, SIZE, "{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.NVCurrency\",\"old\":0,\"value\":11}]}", &o, &j, err) == 0);
+    if (o.data) {
+        uint8_t want[SIZE];
+        memcpy(want, F, SIZE);
+        want[at_steel - 1] = 1;
+        rd_put32(want + at_steel, 11);
+        fix(want);
+        CHECK(!memcmp(want, o.data, SIZE));
+    } else printf("  %s\n", err);
+    done(&o, &j);
+    refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.NVCurrency\",\"value\":0}]}", "no_change");
     refused("{\"edits\":[{\"id\":\"yotei.item.Mon\",\"value\":1}]}", "confirm_required");
     refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.Mon\",\"old\":5,\"value\":1}]}", "stale_value");
     refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.Mon\",\"value\":6571}]}", "no_change");
     refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.Mon\",\"value\":-1}]}", "out_of_range");
     refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.Mon\",\"value\":1000000}]}", "out_of_range");
     refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.Mon\",\"value\":\"lots\"}]}", "out_of_range");
-    refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.NVCurrency\",\"value\":5}]}", "unknown_field");
+    refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.IngredRarMetal\",\"value\":5}]}", "unknown_field");
     refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.AmmoSake\",\"value\":5}]}", "unknown_field");
     /* one bad value: nothing is written */
     refused("{\"confirm\":true,\"edits\":[{\"id\":\"yotei.item.Mon\",\"value\":1},{\"id\":\"yotei.item.ArrowNormal\",\"value\":5000}]}", "out_of_range");
