@@ -239,6 +239,36 @@ static void test_growth(void) {
     done(&o, &j);
 }
 
+/* bytes in other data that begin like a record of the lists don't hide them */
+static void test_stray(void) {
+    static const uint8_t SKILL[12] = {2, 0xAA, 0x2B, 7, 7, 7, 7, 7, 7, 7, 7, 7}, GROWTH[12] = {2, 0xA9, 0x2B, 1, 0, 3, 0};
+    uint8_t d[SIZE];
+    memcpy(d, F, SIZE);
+    memcpy(d + 100, SKILL, 12);
+    memcpy(d + 200, GROWTH, 12);
+    fix(d);
+    CHECK(offers_skills(d) && offers_growth(d));
+}
+
+/* every used length, each file exactly as long as it says: read from the end of the table on, and never past the file */
+static void test_cut(void) {
+    const size_t table_end = at_second_table - 77;
+    for (size_t used = 17; used <= rd_le32(F + 8); used++) {
+        uint8_t *d = malloc(used);
+        memcpy(d, F, used);
+        rd_put32(d + 8, (uint32_t)used);
+        fix(d);
+        rd_file f = {"dis.dat", d, used};
+        gj_buf j;
+        char err[256];
+        gj_buf_init(&j);
+        int ok = yotei_is_save(d, used), rc = yotei_inspect_json(&f, &j, err, sizeof err);
+        if (ok != (used >= table_end) || (rc == 0) != ok) { printf("FAIL cut at %zu: %d %d\n", used, ok, rc); failed++; }
+        gj_buf_free(&j);
+        free(d);
+    }
+}
+
 static void test_not_a_save(void) {
     uint8_t d[SIZE];
     memset(d, 0, SIZE);
@@ -255,6 +285,21 @@ static void test_not_a_save(void) {
     d[at_mon - 6] = '!';
     fix(d);
     CHECK(!yotei_is_save(d, SIZE));                                 /* no readable table */
+    memcpy(d, F, SIZE);
+    d[at_mon - 6] = 'm';
+    fix(d);
+    CHECK(!yotei_is_save(d, SIZE));                                 /* a table without Mon */
+    memcpy(d, F, SIZE);
+    d[at_steel - 15] = 'C';
+    fix(d);
+    CHECK(!yotei_is_save(d, SIZE));                                 /* CVCurrency twice */
+    const size_t table = at_arrow - 24, size = at_second_table - 77 - table, used = rd_le32(F + 8);
+    CHECK(used + size <= SIZE);
+    memcpy(d, F, SIZE);
+    memcpy(d + used, F + table, size);
+    rd_put32(d + 8, (uint32_t)(used + size));
+    fix(d);
+    CHECK(!yotei_is_save(d, SIZE));                                 /* two tables: which one counts isn't known */
 }
 
 static void test_split(void) {
@@ -346,6 +391,8 @@ int main(int argc, char **argv) {
     test_apply();
     test_skills();
     test_growth();
+    test_stray();
+    test_cut();
     test_not_a_save();
     test_split();
     test_fuzz(20000);

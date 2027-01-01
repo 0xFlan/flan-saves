@@ -111,10 +111,12 @@ static void read_steps(const uint8_t *d, size_t used, uint16_t list, size_t coun
     for (size_t p = HEADER; p + STEP_RECORD <= used; p++) {
         const uint8_t *r = d + p;
         if (r[0] != 2 || r[1] != (uint8_t)list || r[2] != (uint8_t)(list >> 8)) continue;
-        if (n == count || memcmp(r + 7, NOTHING, 5)) return;
-        if (!memcmp(r + 5, AVAILABLE, 2)) available++;
-        else if (!memcmp(r + 5, LEARNED, 2)) learned++;
-        else if (memcmp(r + 5, LOCKED, 2)) return;
+        /* the same three bytes in other data aren't a record. A record of the list that reads like this is missed by the count */
+        int open = !memcmp(r + 5, AVAILABLE, 2), done = !memcmp(r + 5, LEARNED, 2);
+        if (memcmp(r + 7, NOTHING, 5) || (!open && !done && memcmp(r + 5, LOCKED, 2))) continue;
+        if (n == count) return;
+        available += (size_t)open;
+        learned += (size_t)done;
         for (size_t k = 0; k < n; k++) if (!memcmp(d + s->at[k] - 2, r + 3, 2)) return;
         s->at[n++] = p + 5;
         p += STEP_RECORD - 1;
