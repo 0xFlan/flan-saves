@@ -210,7 +210,7 @@ static int build_fields(rd_arena *a, const yt_save *s, gf_list *l) {
             /* a currency can be given before the player has found the first; anything else only once they have had it */
             if (KNOWN[i].kind != GROUPS[g].kind || !it || (!it->owned && KNOWN[i].kind != YT_CURRENCY)) continue;
             int rc;
-            if (!strcmp(it->name, "Mon")) rc = add_item(a, l, it, KNOWN[i].label, GROUPS[g].group, 999999, "money", "The money the player carries.", 0);
+            if (!strcmp(it->name, "Mon")) rc = add_item(a, l, it, KNOWN[i].label, GROUPS[g].group, 999999, "money", "The money the player carries. To see a change, open this save from Load Game: autosaves are saves of their own.", 0);
             else if (KNOWN[i].kind == YT_AMMO) {
                 if (it->second != it->value) continue;      /* not as it is understood: left alone */
                 rc = add_item(a, l, it, KNOWN[i].label, GROUPS[g].group, 99, "count",

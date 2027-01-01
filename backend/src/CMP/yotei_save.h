@@ -1,10 +1,10 @@
 /* Ghost of Yotei (PPSA26344) save editor: money, materials, ammunition, health, spirit and
  * skills.
  *
- * Every save holds one file of 616,448 bytes: dis.dat in suckerpunchUser0-9 (manual saves) and suckerpunchAuto0-4
- * (autosaves), memory.dat in sce_sdmemory (the newest autosave). It isn't encrypted or compressed. Little-endian:
+ * Every save holds one file of 616,448 bytes: dis.dat in suckerpunchUser0-9 (manual saves), suckerpunchAuto0-4 and
+ * suckerpunchAutoE0-E1 (autosaves), memory.dat in sce_sdmemory (the newest autosave). It isn't encrypted or compressed. Little-endian:
  *   0x00  uint32  version (0x150)
- *   0x04  uint32  slot: 0-9 manual saves, 10-14 autosaves (not covered by the checksum)
+ *   0x04  uint32  slot: 0-9 manual saves, 10-16 autosaves (not covered by the checksum)
  *   0x08  uint32  used length, this header included; the rest of the file is zero
  *   0x0C  uint32  checksum: version + used length + every byte from 0x10 to the used length
  * An empty slot is all zero.

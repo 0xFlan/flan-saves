@@ -10809,7 +10809,7 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
          }
          if (rc == 0 && (n_rest || !n_mine)) {
              rc = game_finder(1, rest.data, rest.len, &uni, err, err_sz);
-             if (rc < 0 && n_mine) {
+             if (rc < 0 && n_mine && !strstr(err, "already written")) {
                  char *dot = strstr(err, " The save is as it was.");
                  if (dot) *dot = 0;
                  size_t l = strlen(err);
