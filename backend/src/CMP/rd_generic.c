@@ -277,3 +277,34 @@ int rd_generic_verify(const gf_list *before, const gf_list *after, const rd_edit
     rd_arena_free(&a);
     return rc;
 }
+
+int rd_split_edits(const char *body, size_t len, const char *prefix, gj_buf *mine, size_t *n_mine, gj_buf *rest,
+                   size_t *n_rest, char *err, size_t err_sz) {
+    const uint8_t *t = (const uint8_t *)body;
+    gj_span root, yes, ed;
+    size_t n = 0;
+    *n_mine = *n_rest = 0;
+    if (!body || gj_value(t, len, 0, &root) < 0 || t[root.s] != '{' || gj_member(t, len, root.s, "edits", &ed) != 0 ||
+        t[ed.s] != '[' || gj_array_len(t, len, ed.s, &n) < 0)
+        return rd_fail(err, err_sz, "bad_request: \"edits\" must be an array");
+    /* the caller's confirmation is passed on as it was given, never made up */
+    int confirmed = gj_member(t, len, root.s, "confirm", &yes) == 0 && yes.e - yes.s == 4 && !memcmp(t + yes.s, "true", 4);
+    gj_buf_printf(mine, "{\"confirm\":%s,\"edits\":[", confirmed ? "true" : "false");
+    gj_buf_printf(rest, "{\"confirm\":%s,\"edits\":[", confirmed ? "true" : "false");
+    for (size_t i = 0; i < n; i++) {
+        gj_span el, id;
+        char start[64] = {0};
+        if (gj_array_n(t, len, ed.s, i, &el) != 0 || t[el.s] != '{' || gj_member(t, len, el.s, "id", &id) != 0 || t[id.s] != '"')
+            return rd_fail(err, err_sz, "bad_request: edit %zu has no id", i);
+        size_t l = id.e - id.s - 1;
+        if (l >= sizeof start) l = sizeof start - 1;
+        memcpy(start, t + id.s + 1, l);
+        int m = !strncmp(start, prefix, strlen(prefix));
+        size_t *count = m ? n_mine : n_rest;
+        gj_buf *b = m ? mine : rest;
+        if ((*count)++) gj_buf_putc(b, ',');
+        gj_buf_put(b, t + el.s, el.e - el.s);
+    }
+    if (gj_buf_puts(mine, "]}") < 0 || gj_buf_puts(rest, "]}") < 0) return rd_fail(err, err_sz, "out_of_memory");
+    return 0;
+}
