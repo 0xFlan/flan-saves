@@ -4,6 +4,9 @@
 #include <strings.h>
 #include <sys/socket.h>
 
+#define TRANSFER_HEADER "X-Flan-Transfer:"
+#define TRANSFER_HEADER_BYTES (sizeof(TRANSFER_HEADER) - 1)
+
 int garlic_transfer_header(const char *req, size_t n, uint64_t *id) {
     const char *p = req, *end = req + n;
     int found = 0;
@@ -15,9 +18,9 @@ int garlic_transfer_header(const char *req, size_t n, uint64_t *id) {
         size_t len = (size_t)(p - line);
         if (!len)
             break;
-        if (len >= 18 && !strncasecmp(line, "X-Flan-Transfer:", 18)) {
+        if (len >= TRANSFER_HEADER_BYTES && !strncasecmp(line, TRANSFER_HEADER, TRANSFER_HEADER_BYTES)) {
             uint64_t value = 0;
-            size_t k = 18;
+            size_t k = TRANSFER_HEADER_BYTES;
             unsigned count = 0;
             if (found++)
                 return -1;

@@ -12986,6 +12986,8 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
          mkdir("/data/save_files", 0777);
          int is_ps4_dec = (strstr(url, "ps4=1") != NULL);
          const char *tmp = is_ps4_dec ? "/data/save_files/sdimg__tmp_dec" : "/data/save_files/_tmp_dec";
+         /* the last uploaded save may still be open from this file */
+         if (g_mounted && unmount_save() < 0) { http_json(sock, "{\"error\":\"Cannot finalize the previous mount; nothing was uploaded\"}"); return; }
          int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0755);
          if (fd < 0) { http_json(sock, "{\"error\":\"Cannot create temp file\"}"); return; }
          if (body_in_buf > clen) body_in_buf = clen;
@@ -13045,6 +13047,8 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
          int is_ps4_imp = (strstr(url, "ps4=1") != NULL);
          mkdir("/data/save_files", 0777);
          const char *tmp = is_ps4_imp ? "/data/save_files/sdimg__tmp_import" : "/data/save_files/_tmp_import";
+         /* the last uploaded save may still be open from this file */
+         if (g_mounted && unmount_save() < 0) { http_json(sock, "{\"error\":\"Cannot finalize the previous mount; nothing was uploaded\"}"); return; }
          int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0755);
          if (fd < 0) { http_json(sock, "{\"error\":\"Cannot create temp file\"}"); return; }
          if (body_in_buf > clen) body_in_buf = clen;

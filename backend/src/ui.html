@@ -854,6 +854,11 @@ function requestTransferCleanup(job) {
       return {ok: true};
     }).catch(e => ({ok: false, error: e.message}));
 }
+/* A closed or reloaded page can't finish its job: without this the PS5 would wait for it and refuse everything else. */
+addEventListener('pagehide', () => {
+  const job = activeSaveTransfer;
+  if (job && job.id) fetch('/api/transfer_cancel', {method: 'POST', headers: transferHeaders(job), keepalive: true}).catch(() => {});
+});
 function cancelSaveTransfer() {
   const job = activeSaveTransfer;
   if (!job || job.completing) return;
