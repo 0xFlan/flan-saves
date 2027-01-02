@@ -53,6 +53,7 @@
 #include "CMP/uv_hash.h"
 #include "CMP/ue_catalog.h"
 #include "CMP/ac6_save.h"
+#include "CMP/yotei_save.h"
 #include "CMP/pc_import.h"
 #include <strings.h>
 #include "app_install.h"
@@ -10756,6 +10757,89 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
      return rc;
  }
 
+ /* the inside of a JSON reply's array, without its brackets (empty when it has none) */
+ static void reply_array(const gj_buf *b, const char *key, const char **p, size_t *n) {
+     const uint8_t *t = (const uint8_t *)b->data;
+     gj_span root, v;
+     *p = "";
+     *n = 0;
+     if (!t || gj_value(t, b->len, 0, &root) < 0 || gj_member(t, b->len, root.s, key, &v) != 0 || t[v.s] != '[') return;
+     *p = b->data + v.s + 1;
+     *n = v.e - v.s - 2;
+ }
+
+ /* Ghost of Yotei: the save's one file, dis.dat (memory.dat in the newest autosave). Its editor's groups come before the
+  * universal editor's, so Find a Value stays at hand. 1 when it isn't a save the editor reads: the universal editor takes it. */
+ static int game_yotei(int apply, const char *body, size_t body_len, gj_buf *out, char *err, size_t err_sz) {
+     static const char *const NAMES[] = {"dis.dat", "memory.dat"};
+     char path[MAX_PATH_LEN];
+     const char *name = NULL;
+     uint8_t *d = NULL;
+     size_t len = 0;
+     for (size_t i = 0; i < 2 && !d; i++) {
+         name = NAMES[i];
+         snprintf(path, sizeof(path), "%s/%s", g_mount_point, name);
+         d = game_read_file(path, &len);
+         if (d && !yotei_is_save(d, len)) { free(d); d = NULL; }
+     }
+     if (!d) return 1;
+     rd_file f = {name, d, len};
+     gj_buf own, uni, mine, rest;
+     gj_buf_init(&own); gj_buf_init(&uni); gj_buf_init(&mine); gj_buf_init(&rest);
+     const char *a, *b;
+     size_t an, bn, n_mine = 0, n_rest = 0;
+     int rc;
+     if (!apply) {
+         rc = yotei_inspect_json(&f, &own, err, err_sz);
+         if (rc == 0) rc = game_finder(0, NULL, 0, &uni, err, err_sz);
+         if (rc == 0) {
+             reply_array(&own, "groups", &a, &an);
+             reply_array(&uni, "groups", &b, &bn);
+             if (bn) {
+                 size_t at = (size_t)(b - uni.data);
+                 gj_buf_put(out, uni.data, at);
+                 gj_buf_put(out, a, an);
+                 if (an) gj_buf_putc(out, ',');
+                 gj_buf_put(out, b, uni.len - at);
+             } else gj_buf_put(out, own.data, own.len);
+         }
+     } else {
+         rc = rd_split_edits(body, body_len, "yotei.", &mine, &n_mine, &rest, &n_rest, err, err_sz);
+         if (rc == 0 && n_mine) {
+             rd_file o;
+             rc = yotei_apply_json(&f, mine.data, mine.len, &o, &own, err, err_sz);
+             if (rc == 0) {
+                 game_backup(g_saves[g_mounted_idx].title_id, g_saves[g_mounted_idx].save_name, name, d, len);
+                 if (game_write_checked(path, o.data, o.len, d, len) < 0) { snprintf(err, err_sz, "Couldn't write %s (left as it was)", name); rc = -1; }
+                 else logprintf("[Flan Saves] Ghost of Yotei apply: %s written\n", name);
+             }
+             free((void *)o.key);
+             free(o.data);
+         }
+         if (rc == 0 && (n_rest || !n_mine)) {
+             rc = game_finder(1, rest.data, rest.len, &uni, err, err_sz);
+             if (rc < 0 && n_mine && !strstr(err, "already written")) {
+                 char *dot = strstr(err, " The save is as it was.");
+                 if (dot) *dot = 0;
+                 size_t l = strlen(err);
+                 snprintf(err + l, err_sz - l, " The changes asked for before it were already written.");
+             }
+         }
+         if (rc == 0) {
+             reply_array(&own, "changed", &a, &an);
+             reply_array(&uni, "changed", &b, &bn);
+             gj_buf_puts(out, "{\"ok\":true,\"snapshot\":null,\"changed\":[");
+             gj_buf_put(out, a, an);
+             if (an && bn) gj_buf_putc(out, ',');
+             gj_buf_put(out, b, bn);
+             gj_buf_puts(out, "]}");
+         }
+     }
+     gj_buf_free(&own); gj_buf_free(&uni); gj_buf_free(&mine); gj_buf_free(&rest);
+     free(d);
+     return rc;
+ }
+
  static void handle_request_inner(int sock, char *iobuf, char *req, int n) {
 
      char method[8] = {0}, url[2048] = {0};
@@ -10904,6 +10988,7 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
          int is_dd2 = !strcmp(mtid, DD2_TITLE_ID) || !strcmp(mtid, "PPSA09664") || !strcmp(mtid, "PPSA09665") ||
                       !strcmp(mtid, "PPSA18727");
          int is_ac6 = !strcmp(mtid, AC6_TITLE_ID) || !strcmp(mtid, "PPSA06773") || !strcmp(mtid, "PPSA06774");
+         int is_yotei = !strcmp(mtid, YOTEI_TITLE_ID);
          int is_gta = gta6_title_supported(g_saves[g_mounted_idx].title_id);
          if (is_gta) { gta6_send_error(sock, "not_offered: GTA VI has its own editor"); return; }
          if (g_ed_buf) { gta6_send_error(sock, "Close the open file editor first"); return; }
@@ -11032,6 +11117,7 @@ static auto_snapshot_t *auto_snapshot_for(const char *title_id) {
              rc = is_ron ? game_ron(apply, body, body_len, &out, err, sizeof(err))
                 : is_dd2 ? game_dd2(apply, body, body_len, &out, err, sizeof(err))
                 : is_ac6 ? game_ac6(apply, body, body_len, &out, err, sizeof(err))
+                : is_yotei ? game_yotei(apply, body, body_len, &out, err, sizeof(err))
                          : game_finder(apply, body, body_len, &out, err, sizeof(err));
              if (rc == 1) { gj_buf_free(&out); gj_buf_init(&out); rc = game_finder(apply, body, body_len, &out, err, sizeof(err)); }
          }

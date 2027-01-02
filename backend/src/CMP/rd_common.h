@@ -108,6 +108,10 @@ int rd_generic_inspect_lists(gj_buf *out, const char *game, const char *title, c
  * false are dropped. */
 int rd_generic_edits(rd_arena *a, const char *body, size_t len, const gf_list *fields, rd_edits *out,
                      char *err, size_t err_sz);
+/* An apply body split in two by what its edits' ids start with: *mine gets the edits with prefix, *rest the others, each a
+ * body of its own with "confirm":true (gj_buf_init'ed by the caller). n_mine / n_rest: how many edits each has. 0 ok */
+int rd_split_edits(const char *body, size_t len, const char *prefix, gj_buf *mine, size_t *n_mine, gj_buf *rest,
+                   size_t *n_rest, char *err, size_t err_sz);
 /* Every edit's field in the re-parsed document must show the requested value. Writes
  * "changed":["Label old -> new",...] entries (without the key) to out. */
 int rd_generic_verify(const gf_list *before, const gf_list *after, const rd_edits *edits, gj_buf *changed,
